@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Large video binaries & generated run artifacts
+*.mp4
+*.avi
+runs/
+
+# OS / IDE
+.DS_Store
+Thumbs.db

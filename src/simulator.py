@@ -98,6 +98,7 @@ class TrackEnvironment:
 
         self.centerline_px = self._generate_geometric_track(num_samples=1200)
         self.map_img = self._render_topdown_map()
+        self._mini_cache: dict[int, np.ndarray] = {}
 
         # Start/finish line at index 0 (middle of the main straight)
         self._start_pt = self.centerline_px[0].astype(np.float64)
@@ -305,7 +306,11 @@ class TrackEnvironment:
     ) -> np.ndarray:
         """Render a downscaled top-down mini-map with car pose and heading arrow."""
         scale = size / float(self.map_size_px)
-        vis = cv2.resize(self.map_img, (size, size), interpolation=cv2.INTER_AREA)
+        base = self._mini_cache.get(size)
+        if base is None:
+            base = cv2.resize(self.map_img, (size, size), interpolation=cv2.INTER_AREA)
+            self._mini_cache[size] = base
+        vis = base.copy()
 
         cx = int(round(x * self.px_per_meter * scale))
         cy = int(round(y * self.px_per_meter * scale))

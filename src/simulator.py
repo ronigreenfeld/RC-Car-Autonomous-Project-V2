@@ -1,0 +1,317 @@
+"""2D Kinematic Bicycle Simulator & Procedural FPV Renderer (Pure NumPy + OpenCV).
+
+Implements:
+1. RCVehicle: Ackermann / kinematic bicycle model with first-order motor lag
+   and realistic Gaussian steering noise.
+2. TrackEnvironment: Procedural 2000x2000 top-down race track generated from
+   2D waypoints via closed-loop Catmull-Rom spline interpolation (matching the
+   winding S-curves and hairpins of the physical lab mat).
+3. render_fpv(x, y, theta): Warps the forward 2D viewing trapezoid into a
+   640x360 low-angle FPV frame compatible with src/vision_core.py.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from typing import Optional
+
+import cv2
+import numpy as np
+
+
+@dataclass
+class VehicleConfig:
+    """Physical constants for the mini RC car."""
+
+    wheelbase_m: float = 0.10         # L = 0.1 m
+    max_steer_deg: float = 30.0       # delta_max = 30 deg
+    max_speed_mps: float = 2.0        # V_max = 2.0 m/s
+    speed_lag_tau_s: float = 0.15     # first-order motor lag time constant
+    steer_noise_std_pct: float = 1.2  # Gaussian mechanical steering noise (%)
+
+
+class RCVehicle:
+    """Kinematic bicycle model for a mini Ackermann-steered RC car."""
+
+    def __init__(
+        self,
+        x: float = 0.0,
+        y: float = 0.0,
+        theta: float = 0.0,
+        v: float = 0.0,
+        config: Optional[VehicleConfig] = None,
+        seed: int = 42,
+    ) -> None:
+        self.cfg = config or VehicleConfig()
+        self.x = float(x)          # meters
+        self.y = float(y)          # meters
+        self.theta = float(theta)  # radians
+        self.v = float(v)          # m/s
+        self.delta_rad = 0.0       # current steering angle (radians)
+        self._rng = np.random.default_rng(seed)
+
+    def update(self, wheel_pct: float, speed_pct: float, dt: float) -> None:
+        """Advance vehicle state by dt seconds given normalized [0..100] commands."""
+        noise = (
+            float(self._rng.normal(0.0, self.cfg.steer_noise_std_pct))
+            if self.cfg.steer_noise_std_pct > 0.0
+            else 0.0
+        )
+        wheel_clipped = float(np.clip(wheel_pct + noise, 0.0, 100.0))
+        speed_clipped = float(np.clip(speed_pct, 0.0, 100.0))
+
+        # Map wheel_pct [0..100] (50=straight) -> delta [-30 deg, +30 deg]
+        steer_norm = (wheel_clipped - 50.0) / 50.0
+        self.delta_rad = math.radians(steer_norm * self.cfg.max_steer_deg)
+
+        # Map speed_pct [0..100] -> V_target [0, 2.0] m/s with first-order lag
+        v_target = (speed_clipped / 100.0) * self.cfg.max_speed_mps
+        alpha = min(1.0, dt / max(1e-4, self.cfg.speed_lag_tau_s))
+        self.v = self.v + (v_target - self.v) * alpha
+
+        # Ackermann kinematic bicycle equations
+        self.x += self.v * math.cos(self.theta) * dt
+        self.y += self.v * math.sin(self.theta) * dt
+        self.theta += (self.v / self.cfg.wheelbase_m) * math.tan(self.delta_rad) * dt
+        self.theta = math.atan2(math.sin(self.theta), math.cos(self.theta))
+
+
+class TrackEnvironment:
+    """Procedural 2000x2000 spline-based winding track with FPV renderer."""
+
+    def __init__(
+        self,
+        map_size_px: int = 2000,
+        px_per_meter: float = 210.0,
+        road_width_px: int = 140,
+        fpv_width: int = 640,
+        fpv_height: int = 360,
+        horizon_y: int = 182,
+    ) -> None:
+        self.map_size_px = map_size_px
+        self.px_per_meter = px_per_meter
+        self.road_width_px = road_width_px
+        self.fpv_width = fpv_width
+        self.fpv_height = fpv_height
+        self.horizon_y = horizon_y
+
+        self.centerline_px = self._generate_geometric_track(num_samples=1200)
+        self.map_img = self._render_topdown_map()
+
+        # Start/finish line at index 0 (middle of the main straight)
+        self._start_pt = self.centerline_px[0].astype(np.float64)
+        tangent = self.centerline_px[2] - self.centerline_px[-2]
+        self._start_dir = tangent / (np.linalg.norm(tangent) + 1e-9)
+        self._prev_signed_dist: Optional[float] = None
+        self._lap_armed: bool = False
+        self.laps: int = 0
+
+    def spawn_pose(self) -> tuple[float, float, float]:
+        """Return initial (x_m, y_m, theta_rad) on the start/finish straight."""
+        sx, sy = self.centerline_px[0]
+        nx, ny = self.centerline_px[3]
+        theta = math.atan2(float(ny - sy), float(nx - sx))
+        return float(sx) / self.px_per_meter, float(sy) / self.px_per_meter, theta
+
+    def _generate_geometric_track(self, num_samples: int = 1200) -> np.ndarray:
+        """Construct a C1-continuous closed track from lines and constant-radius arcs.
+
+        Topology matches the physical lab mat: outer loop with folded inner
+        S-curves and hairpins. Minimum arc radius is 160 px (>= 85 px) so the
+        kinematic bicycle (max steer 30 deg) can physically clear every turn.
+        """
+        segments: list[np.ndarray] = []
+
+        def add_line(p0: tuple[float, float], p1: tuple[float, float], n: int = 60) -> None:
+            t = np.linspace(0.0, 1.0, n, endpoint=False)[:, None]
+            pts = np.array(p0, dtype=np.float64) * (1.0 - t) + np.array(p1, dtype=np.float64) * t
+            segments.append(pts)
+
+        def add_arc(
+            center: tuple[float, float], radius: float, start_deg: float, end_deg: float, n: int = 60
+        ) -> None:
+            angles = np.deg2rad(np.linspace(start_deg, end_deg, n, endpoint=False))
+            xs = center[0] + radius * np.cos(angles)
+            ys = center[1] + radius * np.sin(angles)
+            segments.append(np.stack([xs, ys], axis=1))
+
+        # Start at (360, 1000) on the left main straight heading UP (-y)
+        add_line((360.0, 1000.0), (360.0, 440.0), n=55)
+        add_arc((520.0, 440.0), 160.0, 180.0, 270.0, n=45)        # Top-left 90 deg CW
+        add_line((520.0, 280.0), (1480.0, 280.0), n=90)             # Top straight
+        add_arc((1480.0, 440.0), 160.0, -90.0, 90.0, n=80)        # Top-right 180 deg hairpin CW
+        add_line((1480.0, 600.0), (1020.0, 600.0), n=45)            # Upper S-straight (left)
+        add_arc((1020.0, 780.0), 180.0, -90.0, -270.0, n=90)      # Inner S-bend 180 deg CCW
+        add_line((1020.0, 960.0), (1480.0, 960.0), n=45)            # Mid S-straight (right)
+        add_arc((1480.0, 1140.0), 180.0, -90.0, 0.0, n=45)        # Lower-right 90 deg CW
+        add_line((1660.0, 1140.0), (1660.0, 1560.0), n=45)          # Right straight (down)
+        add_arc((1500.0, 1560.0), 160.0, 0.0, 90.0, n=45)         # Bottom-right 90 deg CW
+        add_line((1500.0, 1720.0), (520.0, 1720.0), n=90)           # Bottom straight (left)
+        add_arc((520.0, 1560.0), 160.0, 90.0, 180.0, n=45)        # Bottom-left 90 deg CW
+        add_line((360.0, 1560.0), (360.0, 1000.0), n=55)            # Return to start
+
+        dense = np.vstack(segments)
+        return self._resample_uniform(dense, num_samples).astype(np.int32)
+
+    @staticmethod
+    def _resample_uniform(pts: np.ndarray, num_samples: int) -> np.ndarray:
+        """Resample a closed curve at uniform arc-length intervals."""
+        closed = np.vstack([pts, pts[0:1]])
+        diffs = np.diff(closed, axis=0)
+        seg_lens = np.linalg.norm(diffs, axis=1)
+        cum_len = np.concatenate([[0.0], np.cumsum(seg_lens)])
+        total_len = cum_len[-1]
+
+        target_s = np.linspace(0.0, total_len, num_samples, endpoint=False)
+        xs = np.interp(target_s, cum_len, closed[:, 0])
+        ys = np.interp(target_s, cum_len, closed[:, 1])
+        return np.stack([xs, ys], axis=1)
+
+    def _render_topdown_map(self) -> np.ndarray:
+        """Render green background, curbs, dark-gray road, dashed line, and start line."""
+        S = self.map_size_px
+        img = np.zeros((S, S, 3), dtype=np.uint8)
+        img[:, :] = (0, 120, 0)  # Green background (BGR)
+
+        pts = self.centerline_px
+        n = len(pts)
+
+        # Unit normals along the dense uniform curve for inner/outer curbs
+        prev_pts = np.roll(pts, 1, axis=0).astype(np.float64)
+        next_pts = np.roll(pts, -1, axis=0).astype(np.float64)
+        tangents = next_pts - prev_pts
+        tangents /= np.linalg.norm(tangents, axis=1, keepdims=True) + 1e-9
+        normals = np.stack([-tangents[:, 1], tangents[:, 0]], axis=1)
+
+        half_w = self.road_width_px * 0.5
+        curb_offset = half_w + 8.0
+        outer_edge = (pts + normals * curb_offset).astype(np.int32)
+        inner_edge = (pts - normals * curb_offset).astype(np.int32)
+
+        # Alternating red & white curb blocks
+        seg_step = 7
+        for i in range(0, n, seg_step):
+            j = (i + seg_step) % n
+            color = (0, 0, 220) if (i // seg_step) % 2 == 0 else (245, 245, 245)
+            cv2.line(img, tuple(outer_edge[i]), tuple(outer_edge[j]), color, 18, cv2.LINE_AA)
+            cv2.line(img, tuple(inner_edge[i]), tuple(inner_edge[j]), color, 18, cv2.LINE_AA)
+
+        # Dark-gray asphalt road
+        cv2.polylines(
+            img,
+            [pts.reshape((-1, 1, 2))],
+            isClosed=True,
+            color=(60, 60, 60),
+            thickness=self.road_width_px,
+            lineType=cv2.LINE_AA,
+        )
+
+        # Dashed white centerline (4px thickness, uniform spacing)
+        dash_period = 16
+        dash_len = 9
+        for i in range(0, n, dash_period):
+            p0 = tuple(pts[i])
+            p1 = tuple(pts[(i + dash_len) % n])
+            cv2.line(img, p0, p1, (255, 255, 255), 4, cv2.LINE_AA)
+
+        # Checkered start/finish marker at index 0
+        p0 = pts[0].astype(np.float64)
+        n0 = normals[0]
+        t0 = tangents[0]
+        num_checks = 8
+        for k in range(num_checks):
+            f0 = -half_w + k * (self.road_width_px / num_checks)
+            f1 = -half_w + (k + 1) * (self.road_width_px / num_checks)
+            c1 = (p0 + n0 * f0 - t0 * 8).astype(np.int32)
+            c2 = (p0 + n0 * f1 + t0 * 8).astype(np.int32)
+            col = (240, 240, 240) if k % 2 == 0 else (25, 25, 25)
+            cv2.line(img, tuple(c1), tuple(c2), col, 14)
+
+        return img
+
+    def render_fpv(self, x: float, y: float, theta: float) -> np.ndarray:
+        """Render a 640x360 low-angle FPV camera image from pose (x, y, theta)."""
+        x_px = x * self.px_per_meter
+        y_px = y * self.px_per_meter
+
+        fwd_x, fwd_y = math.cos(theta), math.sin(theta)
+        right_x, right_y = -math.sin(theta), math.cos(theta)
+
+        d_near = 0.14 * self.px_per_meter
+        d_far = 2.40 * self.px_per_meter
+        w_near = 0.55 * self.px_per_meter
+        w_far = 1.85 * self.px_per_meter
+
+        tl = [x_px + fwd_x * d_far - right_x * w_far, y_px + fwd_y * d_far - right_y * w_far]
+        tr = [x_px + fwd_x * d_far + right_x * w_far, y_px + fwd_y * d_far + right_y * w_far]
+        br = [x_px + fwd_x * d_near + right_x * w_near, y_px + fwd_y * d_near + right_y * w_near]
+        bl = [x_px + fwd_x * d_near - right_x * w_near, y_px + fwd_y * d_near - right_y * w_near]
+
+        src_pts = np.float32([tl, tr, br, bl])
+        road_h = self.fpv_height - self.horizon_y
+        dst_pts = np.float32([
+            [0.0, 0.0],
+            [float(self.fpv_width), 0.0],
+            [float(self.fpv_width), float(road_h)],
+            [0.0, float(road_h)],
+        ])
+
+        M = cv2.getPerspectiveTransform(src_pts, dst_pts)
+        road_view = cv2.warpPerspective(
+            self.map_img,
+            M,
+            (self.fpv_width, road_h),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=(0, 120, 0),
+        )
+
+        fpv = np.empty((self.fpv_height, self.fpv_width, 3), dtype=np.uint8)
+        fpv[:self.horizon_y, :] = (165, 172, 180)
+        cv2.line(fpv, (0, self.horizon_y - 2), (self.fpv_width, self.horizon_y - 2), (110, 120, 130), 4)
+        fpv[self.horizon_y:, :] = road_view
+        return fpv
+
+    def check_state(self, x: float, y: float) -> tuple[bool, int]:
+        """Update lap counter and return (is_on_track, total_laps)."""
+        pos_px = np.array([x * self.px_per_meter, y * self.px_per_meter], dtype=np.float64)
+
+        dists = np.linalg.norm(self.centerline_px.astype(np.float64) - pos_px, axis=1)
+        min_dist = float(np.min(dists))
+        on_track = min_dist <= (self.road_width_px * 0.5 + 12.0)
+
+        rel = pos_px - self._start_pt
+        signed_d = float(np.dot(rel, self._start_dir))
+        lateral_d = float(np.linalg.norm(rel - signed_d * self._start_dir))
+
+        if signed_d > 150.0:
+            self._lap_armed = True
+
+        if (
+            self._lap_armed
+            and self._prev_signed_dist is not None
+            and self._prev_signed_dist < 0.0 <= signed_d
+            and lateral_d < self.road_width_px
+        ):
+            self.laps += 1
+            self._lap_armed = False
+
+        self._prev_signed_dist = signed_d
+        return on_track, self.laps
+
+    def render_global_map(
+        self, x: float, y: float, theta: float, size: int = 280
+    ) -> np.ndarray:
+        """Render a downscaled top-down mini-map with car pose and heading arrow."""
+        scale = size / float(self.map_size_px)
+        vis = cv2.resize(self.map_img, (size, size), interpolation=cv2.INTER_AREA)
+
+        cx = int(round(x * self.px_per_meter * scale))
+        cy = int(round(y * self.px_per_meter * scale))
+        hx = int(round(cx + 16.0 * math.cos(theta)))
+        hy = int(round(cy + 16.0 * math.sin(theta)))
+
+        cv2.circle(vis, (cx, cy), 6, (0, 255, 255), -1)
+        cv2.arrowedLine(vis, (cx, cy), (hx, hy), (0, 0, 255), 2, tipLength=0.4)
+        return vis

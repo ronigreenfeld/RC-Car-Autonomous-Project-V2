@@ -58,18 +58,21 @@ class VisionConfig:
     asphalt_erode_px: int = 15
 
     # --- 5. Temporal Smoothing (EMA) & Slope Limits ---
-    max_bev_slope: float = 1.6
+    max_bev_slope: float = 2.2
     line_ema_alpha: float = 0.65
     wheel_ema_alpha: float = 0.55
 
     # --- 6. Control & Speed ---
-    lookahead_from_bottom_ratio: float = 0.55
-    kp: float = 48.0
+    lookahead_from_bottom_ratio: float = 0.48
+    sharp_turn_lookahead_ratio: float = 0.25
+    sharp_turn_slope_thresh: float = 0.80
+    kp: float = 75.0
     ki: float = 0.0
-    kd: float = 10.0
+    kd: float = 12.0
+    slope_ff_gain: float = 25.0
     integral_limit: float = 1.0
-    min_speed: float = 30.0
-    max_speed: float = 90.0
+    min_speed: float = 25.0
+    max_speed: float = 68.0
     speed_curve_gamma: float = 0.85
     recovery_speed: float = 25.0
 
@@ -175,12 +178,20 @@ class LaneController:
             speed = self.cfg.recovery_speed
         else:
             slope, intercept = line_params
-            la_y = bh * (1.0 - self.cfg.lookahead_from_bottom_ratio)
+            # Dynamic Lookahead: pull gaze closer to car nose on sharp turns
+            la_ratio = (
+                self.cfg.sharp_turn_lookahead_ratio
+                if abs(slope) > self.cfg.sharp_turn_slope_thresh
+                else self.cfg.lookahead_from_bottom_ratio
+            )
+            la_y = bh * (1.0 - la_ratio)
             target_x = slope * la_y + intercept
             bev_center_x = bw * 0.5
             cte = float(np.clip((target_x - bev_center_x) / bev_center_x, -1.0, 1.0))
 
-            raw_wheel = self._compute_pid_wheel(cte, dt)
+            pid_wheel = self._compute_pid_wheel(cte, dt)
+            # Proactive Feed-Forward from BEV line slope (y increases downward)
+            raw_wheel = float(np.clip(pid_wheel - self.cfg.slope_ff_gain * slope, 0.0, 100.0))
             self._last_valid_wheel = raw_wheel
             speed = self._compute_speed(raw_wheel)
 

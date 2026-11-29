@@ -320,3 +320,51 @@ class TrackEnvironment:
         cv2.circle(vis, (cx, cy), 6, (0, 255, 255), -1)
         cv2.arrowedLine(vis, (cx, cy), (hx, hy), (0, 0, 255), 2, tipLength=0.4)
         return vis
+
+
+class LabTrackEnvironment(TrackEnvironment):
+    """Geometric track mimicking the physical lab mat (outer loop + inner S-folds).
+
+    Constructed purely from C1-continuous straight lines and constant-radius
+    circular arcs (R = 160 px >= 85 px) without splines.
+    """
+
+    def _generate_geometric_track(self, num_samples: int = 1600) -> np.ndarray:
+        """Build the physical lab mat centerline from lines and 160px-radius arcs."""
+        segments: list[np.ndarray] = []
+
+        def add_line(p0: tuple[float, float], p1: tuple[float, float], n: int = 50) -> None:
+            t = np.linspace(0.0, 1.0, n, endpoint=False)[:, None]
+            pts = np.array(p0, dtype=np.float64) * (1.0 - t) + np.array(p1, dtype=np.float64) * t
+            segments.append(pts)
+
+        def add_arc(
+            center: tuple[float, float], radius: float, start_deg: float, end_deg: float, n: int = 50
+        ) -> None:
+            angles = np.deg2rad(np.linspace(start_deg, end_deg, n, endpoint=False))
+            xs = center[0] + radius * np.cos(angles)
+            ys = center[1] + radius * np.sin(angles)
+            segments.append(np.stack([xs, ys], axis=1))
+
+        R = 160.0
+        # Start on the left main straight heading UP (-90 deg)
+        add_line((340.0, 1000.0), (340.0, 380.0), n=60)
+        add_arc((500.0, 380.0), R, 180.0, 270.0, n=45)         # Top-left 90 deg CW
+        add_line((500.0, 220.0), (1500.0, 220.0), n=90)          # Top straight (right)
+        add_arc((1500.0, 380.0), R, -90.0, 90.0, n=80)         # Top-right 180 deg CW
+        add_line((1500.0, 540.0), (1020.0, 540.0), n=45)         # Fold 1 straight (left)
+        add_arc((1020.0, 700.0), R, -90.0, -270.0, n=80)       # Inner 180 deg CCW
+        add_line((1020.0, 860.0), (1460.0, 860.0), n=45)         # Fold 2 straight (right)
+        add_arc((1460.0, 1020.0), R, -90.0, 90.0, n=80)        # Inner 180 deg CW
+        add_line((1460.0, 1180.0), (900.0, 1180.0), n=55)        # Fold 3 straight (left)
+        add_arc((900.0, 1340.0), R, -90.0, -180.0, n=45)       # 90 deg CCW (down)
+        add_line((740.0, 1340.0), (740.0, 1360.0), n=10)         # Short straight down
+        add_arc((900.0, 1360.0), R, 180.0, 90.0, n=45)         # 90 deg CCW (right)
+        add_line((900.0, 1520.0), (1500.0, 1520.0), n=55)        # Fold 4 straight (right)
+        add_arc((1500.0, 1680.0), R, -90.0, 90.0, n=80)        # Bottom-right 180 deg CW
+        add_line((1500.0, 1840.0), (500.0, 1840.0), n=90)        # Bottom straight (left)
+        add_arc((500.0, 1680.0), R, 90.0, 180.0, n=45)         # Bottom-left 90 deg CW
+        add_line((340.0, 1680.0), (340.0, 1000.0), n=60)         # Return up to start
+
+        dense = np.vstack(segments)
+        return self._resample_uniform(dense, num_samples).astype(np.int32)

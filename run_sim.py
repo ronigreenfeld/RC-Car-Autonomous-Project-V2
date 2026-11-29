@@ -16,7 +16,7 @@ import time
 import cv2
 import numpy as np
 
-from src.simulator import RCVehicle, TrackEnvironment
+from src.simulator import LabTrackEnvironment, RCVehicle, TrackEnvironment
 from src.vision_core import LaneController
 
 
@@ -60,12 +60,15 @@ def run_simulation(
     dt: float = 0.033,
     gui: bool = True,
     output_dir: str = "runs/sim_run",
+    track: str = "lab",
 ) -> dict[str, float | int]:
     """Run closed-loop autonomous driving in the FPV simulator."""
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
 
-    env = TrackEnvironment()
+    env: TrackEnvironment = (
+        LabTrackEnvironment() if track == "lab" else TrackEnvironment()
+    )
     sx, sy, stheta = env.spawn_pose()
     car = RCVehicle(x=sx, y=sy, theta=stheta, v=0.0)
     controller = LaneController()
@@ -118,8 +121,12 @@ def run_simulation(
             proc_times.append(res.processing_ms)
 
             if gui:
-                cv2.imshow("Autonomous RC Simulator (PiP)", pip_canvas)
-                if cv2.waitKey(1) & 0xFF == ord("q"):
+                win_name = "Autonomous RC Simulator (PiP)"
+                cv2.imshow(win_name, pip_canvas)
+                key = cv2.waitKey(1) & 0xFF
+                if key in (ord("q"), ord("Q"), ord("/"), 27):
+                    break
+                if cv2.getWindowProperty(win_name, cv2.WND_PROP_VISIBLE) < 1:
                     break
 
     raw_writer.release()
@@ -151,9 +158,21 @@ def main() -> None:
     parser.add_argument("--duration", type=float, default=60.0, help="Simulation seconds.")
     parser.add_argument("--headless", action="store_true", help="Run without cv2.imshow.")
     parser.add_argument("--out", type=str, default="runs/sim_run", help="Output folder.")
+    parser.add_argument(
+        "--track",
+        type=str,
+        choices=["lab", "original"],
+        default="lab",
+        help="Track layout: 'lab' (physical mat) or 'original'.",
+    )
     args = parser.parse_args()
 
-    run_simulation(duration_s=args.duration, gui=not args.headless, output_dir=args.out)
+    run_simulation(
+        duration_s=args.duration,
+        gui=not args.headless,
+        output_dir=args.out,
+        track=args.track,
+    )
 
 
 if __name__ == "__main__":

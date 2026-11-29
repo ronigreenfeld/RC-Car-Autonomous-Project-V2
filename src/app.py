@@ -30,7 +30,7 @@ from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 import numpy as np
 from pydantic import BaseModel
 
-from src.simulator import RCVehicle, TrackEnvironment
+from src.simulator import LabTrackEnvironment, RCVehicle, TrackEnvironment
 from src.vision_core import LaneController
 
 
@@ -165,8 +165,10 @@ def run_simulation_loop() -> None:
 
     log_q: queue.Queue = queue.Queue(maxsize=120)
 
-    if mode == "simulator":
-        env = TrackEnvironment()
+    if mode in ("simulator", "simulator:lab", "simulator:original"):
+        env: TrackEnvironment = (
+            TrackEnvironment() if mode == "simulator:original" else LabTrackEnvironment()
+        )
         sx, sy, stheta = env.spawn_pose()
         car = RCVehicle(x=sx, y=sy, theta=stheta, v=0.0)
         dt = 0.033
@@ -523,14 +525,18 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     function syncModes(videos, currentMode) {
       const sel = document.getElementById('modeSelect');
-      const expected = ['simulator', ...videos.map(v => 'video:' + v)];
-      const existing = Array.from(sel.options).map(o => o.value);
-      if (JSON.stringify(expected) !== JSON.stringify(existing)) {
-        sel.innerHTML = '';
-        const simOpt = document.createElement('option');
-        simOpt.value = 'simulator';
-        simOpt.textContent = 'Mode: FPV Simulator (Geometric Track)';
-        sel.appendChild(simOpt);
+        const expected = ['simulator', 'simulator:original', ...videos.map(v => 'video:' + v)];
+        const existing = Array.from(sel.options).map(o => o.value);
+        if (JSON.stringify(expected) !== JSON.stringify(existing)) {
+          sel.innerHTML = '';
+          const simLabOpt = document.createElement('option');
+          simLabOpt.value = 'simulator';
+          simLabOpt.textContent = 'Mode: FPV Simulator (Lab Mat)';
+          sel.appendChild(simLabOpt);
+          const simOrigOpt = document.createElement('option');
+          simOrigOpt.value = 'simulator:original';
+          simOrigOpt.textContent = 'Mode: FPV Simulator (Original Track)';
+          sel.appendChild(simOrigOpt);
         videos.forEach(v => {
           const opt = document.createElement('option');
           opt.value = 'video:' + v;
@@ -616,7 +622,7 @@ async def api_set_mode(req: ModeRequest) -> dict:
     """Switch between Simulator Mode and Recorded Video Mode."""
     global _cached_videos
     _cached_videos = _list_videos()
-    if req.mode != "simulator":
+    if req.mode not in ("simulator", "simulator:lab", "simulator:original"):
         if not req.mode.startswith("video:"):
             raise HTTPException(status_code=400, detail="Invalid mode")
         vid_name = req.mode.split(":", 1)[1]

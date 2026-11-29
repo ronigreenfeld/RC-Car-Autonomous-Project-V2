@@ -1,16 +1,18 @@
-"""Real-time FPV lane detection and autonomous PID control core (IPM + LAB + Histogram).
+"""Real-time FPV lane detection & Pure Pursuit control core (IPM + LAB + BEV).
 
 Pipeline:
-1. Inverse Perspective Mapping (IPM / Bird's-Eye View) via cv2.warpPerspective
-2. LAB color-space filtering (high Lightness + strict neutral A/B chroma)
-3. Column-wise histogram peak + vertical sliding-window pixel collection
-4. 1st-degree linear fit in BEV + EMA smoothing + Minv back-projection
-5. Magenta raw-detection overlay, yellow centerline, CTE -> PID Wheel & Speed
+1. Inverse Perspective Mapping (IPM / Bird's-Eye View) with widened FOV
+2. LAB color-space filtering + eroded primary asphalt corridor
+3. Nearest-Neighbor BEV dash chaining (preserves curved S-bends & hairpins)
+4. 2nd-degree polynomial fit x(y) = a*y^2 + b*y + c (deg=1 fallback for 2-3 pts)
+   + Asphalt Center-of-Mass fallback before triggering strict RECOVERY
+5. Pure Pursuit geometric steering + proactive curvature-based braking
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 import time
 from typing import Optional
 
@@ -20,7 +22,7 @@ import numpy as np
 
 @dataclass
 class VisionConfig:
-    """Tunable parameters for IPM geometry, LAB thresholds, and PID control."""
+    """Tunable parameters for IPM geometry, LAB filtering, chaining, and Pure Pursuit."""
 
     # --- 1. Processing & BEV Dimensions ---
     proc_width: int = 640
@@ -28,20 +30,14 @@ class VisionConfig:
     bev_width: int = 320
     bev_height: int = 240
 
-    # --- 2. IPM Source Trapezoid (normalized [0..1] on 640x360 FPV frame) ---
-    # Adjust these 4 ratios if the camera pitch or height changes:
-    #   top_y: just below the horizon (excludes classroom ceiling, doors, people)
-    #   bot_y: bottom of the road surface right in front of the car
+    # --- 2. IPM Source Trapezoid (widened BEV margin for tight turns) ---
     ipm_top_y_ratio: float = 0.54
     ipm_bot_y_ratio: float = 0.96
-    ipm_top_half_w_ratio: float = 0.22   # half-width at top_y  -> [0.28..0.72]
-    ipm_bot_half_w_ratio: float = 0.45   # half-width at bot_y  -> [0.05..0.95]
-    bev_side_margin_px: int = 40         # horizontal padding inside BEV rectangle
+    ipm_top_half_w_ratio: float = 0.24
+    ipm_bot_half_w_ratio: float = 0.46
+    bev_side_margin_px: int = 20
 
-    # --- 3. LAB Color Space Thresholds for White Dashed Centerline ---
-    # L (Lightness): [0..255]. Adaptive floor uses max(lab_l_min, road_median + delta)
-    # A (Green-Red): 128 is neutral. [115..140] rejects green grass & red curbs.
-    # B (Blue-Yellow): 128 is neutral. [115..140] rejects yellow '0000' zones.
+    # --- 3. LAB Color Space Thresholds ---
     lab_l_min: int = 115
     lab_l_contrast_delta: int = 26
     lab_a_min: int = 115
@@ -49,32 +45,38 @@ class VisionConfig:
     lab_b_min: int = 115
     lab_b_max: int = 140
 
-    # --- 4. BEV Dash Blob Filtering & RANSAC Parameters ---
-    min_bev_dash_area: int = 15
-    max_bev_dash_area: int = 450
-    max_bev_dash_dim: int = 50
-    ransac_inlier_px: float = 16.0
+    # --- 4. BEV Dash Blob Filtering & Nearest-Neighbor Chaining ---
+    min_bev_dash_area: int = 12
+    max_bev_dash_area: int = 480
+    max_bev_dash_dim: int = 55
+    asphalt_erode_px: int = 13
+    max_chain_dist_px: float = 95.0
     min_dash_count: int = 2
-    asphalt_erode_px: int = 15
+    min_asphalt_fallback_px: int = 220
 
-    # --- 5. Temporal Smoothing (EMA) & Slope Limits ---
-    max_bev_slope: float = 2.2
-    line_ema_alpha: float = 0.65
-    wheel_ema_alpha: float = 0.55
+    # --- 5. Polynomial Fit & Temporal Smoothing (EMA) ---
+    max_poly_curvature_a: float = 0.015
+    poly_ema_alpha: float = 0.65
+    target_x_ema_alpha: float = 0.72
+    wheel_ema_alpha: float = 0.85
 
-    # --- 6. Control & Speed ---
-    lookahead_from_bottom_ratio: float = 0.48
-    sharp_turn_lookahead_ratio: float = 0.25
-    sharp_turn_slope_thresh: float = 0.80
-    kp: float = 75.0
-    ki: float = 0.0
-    kd: float = 12.0
-    slope_ff_gain: float = 25.0
-    integral_limit: float = 1.0
-    min_speed: float = 25.0
-    max_speed: float = 68.0
-    speed_curve_gamma: float = 0.85
-    recovery_speed: float = 25.0
+    # --- 6. Damped Pure Pursuit Controller & Curvature Braking ---
+    wheelbase_m: float = 0.10
+    max_steer_deg: float = 30.0
+    bev_px_to_meters: float = 1.0 / 320.0
+    lookahead_from_bottom_ratio: float = 0.52
+    sharp_turn_lookahead_ratio: float = 0.28
+    sharp_curvature_thresh: float = 0.0022
+    steer_gain: float = 1.45
+    kd_cte: float = 6.5
+    steering_deadband_pct: float = 0.0
+
+    min_speed: float = 34.0
+    max_speed: float = 92.0
+    curvature_deadzone_a: float = 0.0018
+    curvature_brake_gain: float = 200.0
+    speed_curve_gamma: float = 1.75
+    recovery_speed: float = 28.0
 
 
 @dataclass
@@ -91,7 +93,7 @@ class FrameResult:
 
 
 class LaneController:
-    """Stateful IPM + LAB + Histogram lane detector and PID controller."""
+    """Stateful non-linear BEV lane tracker and Pure Pursuit controller."""
 
     def __init__(self, config: Optional[VisionConfig] = None) -> None:
         self.cfg = config or VisionConfig()
@@ -115,10 +117,10 @@ class LaneController:
         cx = 0.5 * pw
 
         src_pts = np.float32([
-            [cx - self.cfg.ipm_top_half_w_ratio * pw, top_y],  # top-left
-            [cx + self.cfg.ipm_top_half_w_ratio * pw, top_y],  # top-right
-            [cx + self.cfg.ipm_bot_half_w_ratio * pw, bot_y],  # bottom-right
-            [cx - self.cfg.ipm_bot_half_w_ratio * pw, bot_y],  # bottom-left
+            [cx - self.cfg.ipm_top_half_w_ratio * pw, top_y],
+            [cx + self.cfg.ipm_top_half_w_ratio * pw, top_y],
+            [cx + self.cfg.ipm_bot_half_w_ratio * pw, bot_y],
+            [cx - self.cfg.ipm_bot_half_w_ratio * pw, bot_y],
         ])
         dst_pts = np.float32([
             [margin, 0.0],
@@ -132,13 +134,30 @@ class LaneController:
         return M, Minv
 
     def reset(self) -> None:
-        """Reset EMA filters and PID state between runs."""
-        self._smooth_line: Optional[tuple[float, float]] = None  # (slope, intercept) in BEV
+        """Reset EMA filters and controller state between runs."""
+        self._smooth_poly: Optional[tuple[float, float, float]] = None  # (a, b, c)
+        self._smooth_target_x: Optional[float] = None
+        self._smooth_la_ratio: float = self.cfg.lookahead_from_bottom_ratio
         self._smooth_wheel: float = 50.0
-        self._prev_cte: float = 0.0
+        self._last_cte: float = 0.0
         self._has_prev_cte: bool = False
-        self._integral_cte: float = 0.0
+        self._last_fallback: bool = False
         self._last_valid_wheel: float = 50.0
+
+    def _compute_lookahead_ratio(self, curvature_a: float, using_fallback: bool) -> float:
+        """Smoothly blend lookahead ratio by curvature to prevent 1-frame target jumps."""
+        if using_fallback:
+            raw_ratio = self.cfg.sharp_turn_lookahead_ratio
+        else:
+            low_a = self.cfg.sharp_curvature_thresh * 0.65
+            high_a = self.cfg.sharp_curvature_thresh * 1.45
+            t = float(np.clip((abs(curvature_a) - low_a) / max(high_a - low_a, 1e-6), 0.0, 1.0))
+            raw_ratio = (
+                self.cfg.lookahead_from_bottom_ratio * (1.0 - t)
+                + self.cfg.sharp_turn_lookahead_ratio * t
+            )
+        self._smooth_la_ratio = 0.25 * raw_ratio + 0.75 * self._smooth_la_ratio
+        return self._smooth_la_ratio
 
     def process_frame(
         self,
@@ -157,62 +176,91 @@ class LaneController:
         small = cv2.resize(frame, (pw, ph), interpolation=cv2.INTER_AREA)
         bev = cv2.warpPerspective(small, self._M, (bw, bh), flags=cv2.INTER_LINEAR)
 
-        # 2. LAB Color Space Filtering (high L + neutral A/B)
+        # 2. LAB Filtering & Primary Eroded Asphalt Corridor
         bev_lab = cv2.cvtColor(bev, cv2.COLOR_BGR2LAB)
         bev_mask, asphalt_corridor = self._lab_masks(bev_lab)
 
-        # 3. Filter BEV blobs inside primary asphalt corridor + RANSAC collinearity
-        inlier_pts = self._detect_bev_dashes_ransac(bev_mask, asphalt_corridor)
+        # 3. Nearest-Neighbor Chaining along curved/straight dashes
+        chained_pts = self._chain_bev_dashes(bev_mask, asphalt_corridor)
+        dash_count = len(chained_pts)
 
-        track_lost = len(inlier_pts) < self.cfg.min_dash_count
-        confidence = min(1.0, len(inlier_pts) / 4.0) if not track_lost else 0.0
+        using_asphalt_fallback = False
+        asphalt_center_x: Optional[float] = None
+        if dash_count >= self.cfg.min_dash_count:
+            track_lost = False
+            confidence = min(1.0, dash_count / 4.0)
+            xs_px = np.array([p[0] for p in chained_pts], dtype=np.float64)
+            ys_px = np.array([p[1] for p in chained_pts], dtype=np.float64)
+            poly_coeffs = self._fit_and_smooth_bev_poly(xs_px, ys_px)
+        else:
+            # Asphalt Center-of-Mass fallback before going blind
+            asphalt_center_x = self._asphalt_mass_center(asphalt_corridor)
+            if asphalt_center_x is not None:
+                track_lost = False
+                using_asphalt_fallback = True
+                confidence = 0.25
+                poly_coeffs = (0.0, 0.0, asphalt_center_x)
+                self._smooth_poly = poly_coeffs
+            else:
+                track_lost = True
+                confidence = 0.0
+                poly_coeffs = self._smooth_poly
 
-        # 4. Linear Fit in BEV + EMA Smoothing
-        xs_px = np.array([p[0] for p in inlier_pts], dtype=np.float64)
-        ys_px = np.array([p[1] for p in inlier_pts], dtype=np.float64)
-        line_params = self._fit_and_smooth_bev_line(xs_px, ys_px, track_lost)
-
-        if track_lost or line_params is None:
-            cte = self._prev_cte
+        # 4. Pure Pursuit Geometric Steering & Proactive Curvature Braking
+        if track_lost or poly_coeffs is None:
+            cte = self._last_cte
+            self._has_prev_cte = False
             raw_wheel = self._last_valid_wheel
             speed = self.cfg.recovery_speed
         else:
-            slope, intercept = line_params
-            # Dynamic Lookahead: pull gaze closer to car nose on sharp turns
-            la_ratio = (
-                self.cfg.sharp_turn_lookahead_ratio
-                if abs(slope) > self.cfg.sharp_turn_slope_thresh
-                else self.cfg.lookahead_from_bottom_ratio
-            )
+            a, b, c = poly_coeffs
+            la_ratio = self._compute_lookahead_ratio(a, using_asphalt_fallback)
             la_y = bh * (1.0 - la_ratio)
-            target_x = slope * la_y + intercept
+            raw_target_x = a * (la_y ** 2) + b * la_y + c
+
+            # Stabilize target X directly so deg=1/deg=2 transitions never jerk steering
+            if self._smooth_target_x is None:
+                self._smooth_target_x = raw_target_x
+            else:
+                tx_alpha = self.cfg.target_x_ema_alpha
+                self._smooth_target_x = tx_alpha * raw_target_x + (1.0 - tx_alpha) * self._smooth_target_x
+            target_x = self._smooth_target_x
+
+            if using_asphalt_fallback != self._last_fallback:
+                self._has_prev_cte = False
+            self._last_fallback = using_asphalt_fallback
+
             bev_center_x = bw * 0.5
             cte = float(np.clip((target_x - bev_center_x) / bev_center_x, -1.0, 1.0))
+            d_cte = (cte - self._last_cte) / max(dt, 1e-3) if self._has_prev_cte else 0.0
+            self._last_cte = cte
+            self._has_prev_cte = True
 
-            pid_wheel = self._compute_pid_wheel(cte, dt)
-            # Proactive Feed-Forward from BEV line slope (y increases downward)
-            raw_wheel = float(np.clip(pid_wheel - self.cfg.slope_ff_gain * slope, 0.0, 100.0))
+            pp_wheel = self._compute_pure_pursuit_wheel(target_x, la_y)
+            d_term = float(np.clip(self.cfg.kd_cte * d_cte, -14.0, 14.0))
+            raw_wheel = float(np.clip(pp_wheel + d_term, 0.0, 100.0))
             self._last_valid_wheel = raw_wheel
-            speed = self._compute_speed(raw_wheel)
+            speed = self._compute_speed(raw_wheel, curvature_a=a, fallback=using_asphalt_fallback)
 
         alpha_w = self.cfg.wheel_ema_alpha
         self._smooth_wheel = alpha_w * raw_wheel + (1.0 - alpha_w) * self._smooth_wheel
         wheel = float(np.clip(self._smooth_wheel, 0.0, 100.0))
         speed = float(np.clip(speed, 0.0, 100.0))
 
-        # 5. Back-project detections & centerline to original FPV frame
+        # 5. Back-project detections & curved centerline to original FPV frame
         if draw_overlay:
             overlay = self._render_overlay(
                 frame=frame,
                 orig_w=orig_w,
                 orig_h=orig_h,
-                line_params=line_params,
-                raw_bev_pts=inlier_pts,
+                poly_coeffs=poly_coeffs,
+                raw_bev_pts=chained_pts,
                 wheel=wheel,
                 speed=speed,
                 confidence=confidence,
                 track_lost=track_lost,
-                dash_count=len(inlier_pts),
+                dash_count=dash_count,
+                using_fallback=using_asphalt_fallback,
             )
         else:
             overlay = frame
@@ -233,8 +281,12 @@ class LaneController:
         L, A, B = cv2.split(bev_lab)
         bh, bw = L.shape
 
-        # Adaptive lightness floor handles both shaded corners and doorway glare
         l_median = float(np.median(L))
+        # Reject completely blank / covered-lens frames
+        if float(np.std(L)) < 4.0:
+            empty = np.zeros_like(L)
+            return empty, empty
+
         l_thresh = min(210, max(self.cfg.lab_l_min, int(l_median + self.cfg.lab_l_contrast_delta)))
 
         neutral_a = (A >= self.cfg.lab_a_min) & (A <= self.cfg.lab_a_max)
@@ -244,7 +296,6 @@ class LaneController:
         white_mask = np.where(bright_l & neutral_a & neutral_b, np.uint8(255), np.uint8(0))
         white_mask = cv2.morphologyEx(white_mask, cv2.MORPH_OPEN, self._open_kernel)
 
-        # Dark neutral asphalt mask, closed over dashes and isolated to current lane
         dark_l = L < max(95, int(l_median + 15))
         asphalt_raw = np.where(dark_l & neutral_a & neutral_b, np.uint8(255), np.uint8(0))
         asphalt_closed = cv2.morphologyEx(asphalt_raw, cv2.MORPH_CLOSE, self._asphalt_close_kernel)
@@ -252,11 +303,11 @@ class LaneController:
         num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(asphalt_closed, 8)
         corridor = asphalt_closed
         if num_labels > 1:
-            anchor = labels[int(bh * 0.65):, int(bw * 0.20):int(bw * 0.80)]
+            anchor = labels[int(bh * 0.65):, int(bw * 0.15):int(bw * 0.85)]
             best_lid, best_score = 0, 0
             for lid in range(1, num_labels):
                 area = int(stats[lid, cv2.CC_STAT_AREA])
-                if area < 600:
+                if area < 500:
                     continue
                 overlap = int(np.count_nonzero(anchor == lid))
                 score = overlap * 10 + area
@@ -267,14 +318,13 @@ class LaneController:
             else:
                 corridor = np.zeros_like(asphalt_closed)
 
-        # Erode inward so outer white borders and red-and-white curbs are excluded
         corridor = cv2.erode(corridor, self._asphalt_erode_kernel)
         return white_mask, corridor
 
-    def _detect_bev_dashes_ransac(
+    def _chain_bev_dashes(
         self, bev_mask: np.ndarray, asphalt_corridor: np.ndarray
     ) -> list[tuple[float, float]]:
-        """Isolate physical dash-sized blobs inside the asphalt corridor and run RANSAC."""
+        """Chain dash blobs upwards via Nearest-Neighbor to preserve hairpin curves."""
         bh, bw = bev_mask.shape
         corridor_dashes = cv2.bitwise_and(bev_mask, asphalt_corridor)
         num_labels, _, stats, centroids = cv2.connectedComponentsWithStats(
@@ -292,72 +342,120 @@ class LaneController:
                 continue
             candidates.append((float(centroids[idx][0]), float(centroids[idx][1])))
 
-        if len(candidates) < self.cfg.min_dash_count:
+        if not candidates:
             return []
 
-        pts = np.array(candidates, dtype=np.float64)
-        n = len(pts)
-        best_inliers: list[int] = []
-        best_score = -1e9
-        half_bw = 0.5 * bw
+        # Start at the lowest Y blob (closest to car), preferring closer to center
+        half_bw = bw * 0.5
+        start_idx = max(
+            range(len(candidates)),
+            key=lambda i: candidates[i][1] - 0.35 * abs(candidates[i][0] - half_bw),
+        )
+        chain: list[tuple[float, float]] = [candidates[start_idx]]
+        visited = {start_idx}
 
-        for i in range(n):
-            for j in range(i + 1, n):
-                x1, y1 = pts[i]
-                x2, y2 = pts[j]
-                dy = y2 - y1
-                if abs(dy) < 12.0:
+        curr_x, curr_y = candidates[start_idx]
+        max_d2 = self.cfg.max_chain_dist_px ** 2
+
+        while True:
+            best_next = -1
+            best_d2 = max_d2
+            for i, (cx, cy) in enumerate(candidates):
+                if i in visited:
                     continue
-                slope = (x2 - x1) / dy
-                if abs(slope) > self.cfg.max_bev_slope:
+                # Chain upwards (allowing slight sideways/horizontal motion in hairpins)
+                if cy >= curr_y + 10.0:
                     continue
-                intercept = x1 - slope * y1
+                d2 = (cx - curr_x) ** 2 + (cy - curr_y) ** 2
+                if d2 <= best_d2:
+                    best_d2 = d2
+                    best_next = i
+            if best_next == -1:
+                break
+            visited.add(best_next)
+            curr_x, curr_y = candidates[best_next]
+            chain.append((curr_x, curr_y))
 
-                pred_x = slope * pts[:, 1] + intercept
-                dists = np.abs(pts[:, 0] - pred_x)
-                inlier_idx = np.where(dists <= self.cfg.ransac_inlier_px)[0]
-                if len(inlier_idx) < self.cfg.min_dash_count:
-                    continue
+        return chain
 
-                mid_x = float(np.mean(pts[inlier_idx, 0]))
-                center_dist = abs(mid_x - half_bw) / half_bw
-                score = len(inlier_idx) * 10.0 - 2.0 * center_dist
-                if score > best_score:
-                    best_score = score
-                    best_inliers = inlier_idx.tolist()
+    def _asphalt_mass_center(self, asphalt_corridor: np.ndarray) -> Optional[float]:
+        """Fallback: compute geometric X-center of asphalt in bottom half of BEV."""
+        bh, _ = asphalt_corridor.shape
+        bottom_half = asphalt_corridor[bh // 2:, :]
+        _, xs = np.where(bottom_half > 0)
+        if len(xs) < self.cfg.min_asphalt_fallback_px:
+            return None
+        return float(np.mean(xs))
 
-        if not best_inliers:
-            return []
+    def _fit_and_smooth_bev_poly(
+        self, xs: np.ndarray, ys: np.ndarray
+    ) -> Optional[tuple[float, float, float]]:
+        """Fit deg=2 parabola (>=4 pts) or deg=1 line (2-3 pts) in BEV + EMA."""
+        if len(xs) < 2:
+            return self._smooth_poly
 
-        selected = [(float(pts[k, 0]), float(pts[k, 1])) for k in best_inliers]
-        selected.sort(key=lambda p: p[1], reverse=True)
-        return selected
-
-    def _fit_and_smooth_bev_line(
-        self, xs: np.ndarray, ys: np.ndarray, track_lost: bool
-    ) -> Optional[tuple[float, float]]:
-        """Fit a 1st-degree line x(y) = slope*y + intercept in BEV and apply EMA."""
-        if track_lost or len(xs) < 2:
-            return self._smooth_line
-
-        mean_x = float(np.mean(xs))
-        mean_y = float(np.mean(ys))
-        slope, _ = np.polyfit(ys, xs, deg=1)
-        slope = float(np.clip(slope, -self.cfg.max_bev_slope, self.cfg.max_bev_slope))
-        # Recompute intercept around (mean_x, mean_y) so slope clipping never shifts the line!
-        intercept = mean_x - slope * mean_y
-
-        if self._smooth_line is None:
-            self._smooth_line = (slope, intercept)
+        y_span = float(np.max(ys) - np.min(ys))
+        if len(xs) >= 4 and y_span >= 35.0:
+            a, b, c = np.polyfit(ys, xs, deg=2)
+            a = float(np.clip(a, -self.cfg.max_poly_curvature_a, self.cfg.max_poly_curvature_a))
+            # Anti-bulge guard: if the parabola's vertex bulges far outside the
+            # actual detected dashes' X-range (e.g. 90-deg turn entry), fall back to deg=1.
+            ys_chk = np.linspace(float(np.min(ys)), float(np.max(ys)), 10)
+            xs_chk = a * (ys_chk ** 2) + b * ys_chk + c
+            if np.min(xs_chk) < float(np.min(xs)) - 14.0 or np.max(xs_chk) > float(np.max(xs)) + 14.0:
+                b_lin, c_lin = np.polyfit(ys, xs, deg=1)
+                coeffs = (0.0, float(b_lin), float(c_lin))
+            else:
+                coeffs = (a, float(b), float(c))
         else:
-            a = self.cfg.line_ema_alpha
-            prev_s, prev_b = self._smooth_line
-            self._smooth_line = (
-                a * slope + (1.0 - a) * prev_s,
-                a * intercept + (1.0 - a) * prev_b,
+            b, c = np.polyfit(ys, xs, deg=1)
+            coeffs = (0.0, float(b), float(c))
+
+        if self._smooth_poly is None:
+            self._smooth_poly = coeffs
+        else:
+            alpha = self.cfg.poly_ema_alpha
+            pa, pb, pc = self._smooth_poly
+            self._smooth_poly = (
+                alpha * coeffs[0] + (1.0 - alpha) * pa,
+                alpha * coeffs[1] + (1.0 - alpha) * pb,
+                alpha * coeffs[2] + (1.0 - alpha) * pc,
             )
 
-        return self._smooth_line
+        return self._smooth_poly
+
+    def _compute_pure_pursuit_wheel(self, target_x_bev: float, target_y_bev: float) -> float:
+        """Compute steering percentage [0..100] using Pure Pursuit geometry."""
+        bw = float(self.cfg.bev_width)
+        bh = float(self.cfg.bev_height)
+        scale = self.cfg.bev_px_to_meters
+
+        # Vehicle coordinates: origin at bottom-center of BEV, +Y forward, +X right
+        x_v = (target_x_bev - bw * 0.5) * scale
+        y_v = max(0.12, (bh - target_y_bev) * scale)
+        l_d_sq = max(0.04, x_v * x_v + y_v * y_v)
+
+        delta_rad = math.atan((2.0 * self.cfg.wheelbase_m * x_v) / l_d_sq)
+        max_rad = math.radians(self.cfg.max_steer_deg)
+        steer_norm = (delta_rad / max_rad) * self.cfg.steer_gain
+        wheel = float(np.clip(50.0 + steer_norm * 50.0, 0.0, 100.0))
+        if abs(wheel - 50.0) < self.cfg.steering_deadband_pct:
+            return 50.0
+        return wheel
+
+    def _compute_speed(
+        self, wheel: float, curvature_a: float = 0.0, fallback: bool = False
+    ) -> float:
+        """Proactively brake only when curvature |a| exceeds mild-curve deadzone."""
+        if fallback:
+            return self.cfg.min_speed
+
+        turn_ratio = abs(wheel - 50.0) / 50.0
+        excess_a = max(0.0, abs(curvature_a) - self.cfg.curvature_deadzone_a)
+        curv_penalty = min(1.0, excess_a * self.cfg.curvature_brake_gain)
+        combined = max(turn_ratio ** self.cfg.speed_curve_gamma, curv_penalty)
+        speed = self.cfg.max_speed - (self.cfg.max_speed - self.cfg.min_speed) * combined
+        return float(np.clip(speed, self.cfg.min_speed, self.cfg.max_speed))
 
     def _project_bev_to_orig(
         self, bev_pts: list[tuple[float, float]], orig_w: int, orig_h: int
@@ -378,73 +476,46 @@ class LaneController:
             out_pts.append((px, py))
         return out_pts
 
-    def _compute_pid_wheel(self, cte: float, dt: float) -> float:
-        """Compute steering percentage [0..100] from normalized CTE [-1..1]."""
-        safe_dt = max(dt, 1e-3)
-        self._integral_cte = float(
-            np.clip(
-                self._integral_cte + cte * safe_dt,
-                -self.cfg.integral_limit,
-                self.cfg.integral_limit,
-            )
-        )
-        derivative = (cte - self._prev_cte) / safe_dt if self._has_prev_cte else 0.0
-        self._prev_cte = cte
-        self._has_prev_cte = True
-
-        delta = (
-            self.cfg.kp * cte
-            + self.cfg.ki * self._integral_cte
-            + self.cfg.kd * derivative
-        )
-        return float(np.clip(50.0 + delta, 0.0, 100.0))
-
-    def _compute_speed(self, wheel: float) -> float:
-        """Reduce speed smoothly on sharper turns."""
-        turn_ratio = abs(wheel - 50.0) / 50.0
-        penalty = turn_ratio ** self.cfg.speed_curve_gamma
-        speed = self.cfg.max_speed - (self.cfg.max_speed - self.cfg.min_speed) * penalty
-        return float(np.clip(speed, self.cfg.min_speed, self.cfg.max_speed))
-
     def _render_overlay(
         self,
         frame: np.ndarray,
         orig_w: int,
         orig_h: int,
-        line_params: Optional[tuple[float, float]],
+        poly_coeffs: Optional[tuple[float, float, float]],
         raw_bev_pts: list[tuple[float, float]],
         wheel: float,
         speed: float,
         confidence: float,
         track_lost: bool,
         dash_count: int,
+        using_fallback: bool,
     ) -> np.ndarray:
-        """Draw magenta raw BEV detections, yellow centerline, and Wheel/Speed HUD."""
+        """Draw magenta chained dashes, curved yellow centerline, and HUD."""
         out = frame.copy()
         bh = float(self.cfg.bev_height)
 
-        # Raw detections projected back from BEV (Magenta) — ONLY shown when valid!
-        if not track_lost:
+        if not track_lost and raw_bev_pts:
             fpv_raw = self._project_bev_to_orig(raw_bev_pts, orig_w, orig_h)
             for px, py in fpv_raw:
                 cv2.circle(out, (px, py), max(6, int(orig_w * 0.006)), (255, 0, 255), -1)
                 cv2.circle(out, (px, py), max(10, int(orig_w * 0.010)), (255, 110, 255), 2)
 
-        # Computed EMA centerline projected back from BEV (Yellow)
-        if line_params is not None and not track_lost:
-            slope, intercept = line_params
-            bev_line_pts = [
-                (slope * (bh - 1.0) + intercept, bh - 1.0),
-                (slope * (bh * (1.0 - self.cfg.lookahead_from_bottom_ratio)) + intercept,
-                 bh * (1.0 - self.cfg.lookahead_from_bottom_ratio)),
-                (slope * 4.0 + intercept, 4.0),
-            ]
-            fpv_line = self._project_bev_to_orig(bev_line_pts, orig_w, orig_h)
-            thickness = max(4, int(orig_w * 0.006))
-            cv2.line(out, fpv_line[0], fpv_line[2], (0, 255, 255), thickness, cv2.LINE_AA)
-            cv2.circle(out, fpv_line[1], max(6, thickness + 2), (0, 180, 255), -1)
+        if poly_coeffs is not None and not track_lost:
+            a, b, c = poly_coeffs
+            ys = np.linspace(bh - 1.0, 4.0, 25)
+            bev_curve = [(float(a * (y ** 2) + b * y + c), float(y)) for y in ys]
+            fpv_curve = self._project_bev_to_orig(bev_curve, orig_w, orig_h)
 
-        # Telemetry HUD
+            thickness = max(4, int(orig_w * 0.006))
+            curve_np = np.array(fpv_curve, dtype=np.int32).reshape((-1, 1, 2))
+            cv2.polylines(out, [curve_np], isClosed=False, color=(0, 255, 255), thickness=thickness)
+
+            la_ratio = self._smooth_la_ratio
+            la_y = bh * (1.0 - la_ratio)
+            la_x = a * (la_y ** 2) + b * la_y + c
+            la_fpv = self._project_bev_to_orig([(la_x, la_y)], orig_w, orig_h)[0]
+            cv2.circle(out, la_fpv, max(6, thickness + 2), (0, 180, 255), -1)
+
         font = cv2.FONT_HERSHEY_SIMPLEX
         scale = max(0.6, orig_w / 1400.0)
         text_thick = max(2, int(round(scale * 2)))
@@ -480,18 +551,23 @@ class LaneController:
             cv2.LINE_AA,
         )
 
-        status_text = (
-            "TRACK LOST - RECOVERY"
-            if track_lost
-            else f"IPM+LAB | CONF: {confidence*100:.0f}% | DASHES: {dash_count}"
-        )
+        if track_lost:
+            status_text = "TRACK LOST - RECOVERY"
+            status_color = (0, 80, 255)
+        elif using_fallback:
+            status_text = "ASPHALT FALLBACK"
+            status_color = (0, 180, 255)
+        else:
+            status_text = f"PURE PURSUIT | CONF: {confidence*100:.0f}% | DASHES: {dash_count}"
+            status_color = (0, 255, 255)
+
         cv2.putText(
             out,
             status_text,
             (20, int(orig_h * 0.06)),
             font,
-            scale * 0.65,
-            (0, 80, 255) if track_lost else (0, 255, 255),
+            scale * 0.60,
+            status_color,
             max(1, text_thick - 1),
             cv2.LINE_AA,
         )

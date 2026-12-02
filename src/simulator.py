@@ -29,6 +29,9 @@ class VehicleConfig:
     max_speed_mps: float = 2.0        # V_max = 2.0 m/s
     speed_lag_tau_s: float = 0.15     # first-order motor lag time constant
     steer_noise_std_pct: float = 1.2  # Gaussian mechanical steering noise (%)
+    steer_ema_alpha: float = 0.60     # EMA low-pass filter on steering command
+    max_steer_rate_rps: float = 3.2   # RC servo slew-rate limit (rad/s)
+    steer_deadband_rad: float = 0.012 # Deadband threshold (~0.69 deg) to kill chatter
 
 
 class RCVehicle:
@@ -49,6 +52,7 @@ class RCVehicle:
         self.theta = float(theta)  # radians
         self.v = float(v)          # m/s
         self.delta_rad = 0.0       # current steering angle (radians)
+        self._filtered_delta_rad = 0.0
         self._rng = np.random.default_rng(seed)
 
     def update(self, wheel_pct: float, speed_pct: float, dt: float) -> None:
@@ -61,9 +65,26 @@ class RCVehicle:
         wheel_clipped = float(np.clip(wheel_pct + noise, 0.0, 100.0))
         speed_clipped = float(np.clip(speed_pct, 0.0, 100.0))
 
-        # Map wheel_pct [0..100] (50=straight) -> delta [-30 deg, +30 deg]
+        # Map wheel_pct [0..100] (50=straight) -> raw target delta [-30 deg, +30 deg]
         steer_norm = (wheel_clipped - 50.0) / 50.0
-        self.delta_rad = math.radians(steer_norm * self.cfg.max_steer_deg)
+        raw_target_delta = math.radians(steer_norm * self.cfg.max_steer_deg)
+
+        # 1. EMA Low-Pass Filter on steering command
+        s_alpha = self.cfg.steer_ema_alpha
+        self._filtered_delta_rad = (
+            s_alpha * raw_target_delta + (1.0 - s_alpha) * self._filtered_delta_rad
+        )
+
+        # 2. Deadband: ignore tiny sub-threshold steering chatter
+        if abs(self._filtered_delta_rad - self.delta_rad) < self.cfg.steer_deadband_rad:
+            target_delta = self.delta_rad
+        else:
+            target_delta = self._filtered_delta_rad
+
+        # 3. Slew Rate Limiting: realistic RC servo max angular speed (rad/s)
+        max_delta = self.cfg.max_steer_rate_rps * dt
+        delta_step = max(-max_delta, min(max_delta, target_delta - self.delta_rad))
+        self.delta_rad += delta_step
 
         # Map speed_pct [0..100] -> V_target [0, 2.0] m/s with first-order lag
         v_target = (speed_clipped / 100.0) * self.cfg.max_speed_mps
@@ -107,6 +128,9 @@ class TrackEnvironment:
         self._prev_signed_dist: Optional[float] = None
         self._lap_armed: bool = False
         self.laps: int = 0
+        self.off_track_events: int = 0
+        self.off_track_frames: int = 0
+        self._was_on_track: bool = True
 
     def spawn_pose(self) -> tuple[float, float, float]:
         """Return initial (x_m, y_m, theta_rad) on the start/finish straight."""
@@ -153,7 +177,21 @@ class TrackEnvironment:
         add_line((360.0, 1560.0), (360.0, 1000.0), n=55)            # Return to start
 
         dense = np.vstack(segments)
+        # 4. Clothoid-like C2 transition smoothing across straight-to-arc joins
+        dense = self._smooth_closed_curve(dense, passes=6)
         return self._resample_uniform(dense, num_samples).astype(np.int32)
+
+    @staticmethod
+    def _smooth_closed_curve(pts: np.ndarray, passes: int = 6) -> np.ndarray:
+        """Apply periodic B-spline kernel smoothing to soften straight-to-arc curvature jumps."""
+        out = pts.astype(np.float64).copy()
+        for _ in range(passes):
+            out = (
+                0.25 * np.roll(out, 1, axis=0)
+                + 0.50 * out
+                + 0.25 * np.roll(out, -1, axis=0)
+            )
+        return out
 
     @staticmethod
     def _resample_uniform(pts: np.ndarray, num_samples: int) -> np.ndarray:
@@ -281,6 +319,11 @@ class TrackEnvironment:
         dists = np.linalg.norm(self.centerline_px.astype(np.float64) - pos_px, axis=1)
         min_dist = float(np.min(dists))
         on_track = min_dist <= (self.road_width_px * 0.5 + 12.0)
+        if not on_track:
+            self.off_track_frames += 1
+            if self._was_on_track:
+                self.off_track_events += 1
+        self._was_on_track = on_track
 
         rel = pos_px - self._start_pt
         signed_d = float(np.dot(rel, self._start_dir))
@@ -367,4 +410,18 @@ class LabTrackEnvironment(TrackEnvironment):
         add_line((340.0, 1680.0), (340.0, 1000.0), n=60)         # Return up to start
 
         dense = np.vstack(segments)
+        # 4. Clothoid-like C2 transition smoothing across straight-to-arc joins
+        dense = self._smooth_closed_curve(dense, passes=6)
         return self._resample_uniform(dense, num_samples).astype(np.int32)
+
+    @staticmethod
+    def _smooth_closed_curve(pts: np.ndarray, passes: int = 6) -> np.ndarray:
+        """Apply periodic B-spline kernel smoothing to soften straight-to-arc curvature jumps."""
+        out = pts.astype(np.float64).copy()
+        for _ in range(passes):
+            out = (
+                0.25 * np.roll(out, 1, axis=0)
+                + 0.50 * out
+                + 0.25 * np.roll(out, -1, axis=0)
+            )
+        return out

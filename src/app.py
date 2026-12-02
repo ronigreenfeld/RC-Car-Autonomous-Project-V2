@@ -52,6 +52,7 @@ _state: dict = {
     "wheel": 50.0,
     "speed": 0.0,
     "laps": 0,
+    "off_track": 0,
     "elapsed_s": 0.0,
     "fps": 0.0,
     "frame": 0,
@@ -111,6 +112,7 @@ def _compose_fast_pip(
     mini_map: np.ndarray,
     laps: int,
     on_track: bool,
+    off_track_events: int = 0,
 ) -> np.ndarray:
     """Compose a fast 640x360 PiP frame."""
     canvas = fpv_overlay
@@ -121,10 +123,10 @@ def _compose_fast_pip(
     col = (0, 230, 120) if on_track else (0, 80, 255)
     cv2.putText(
         canvas,
-        f"LAPS: {laps}",
+        f"LAPS: {laps} | OFF: {off_track_events}",
         (x0, y0 + mh + 18),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.5,
+        0.48,
         col,
         2,
         cv2.LINE_AA,
@@ -202,7 +204,9 @@ def run_simulation_loop() -> None:
             on_track, laps = env.check_state(car.x, car.y)
 
             mini = env.render_global_map(car.x, car.y, car.theta, size=128)
-            pip = _compose_fast_pip(res.overlay_frame, mini, laps, on_track)
+            pip = _compose_fast_pip(
+                res.overlay_frame, mini, laps, on_track, env.off_track_events
+            )
 
             ok, buf = cv2.imencode(".jpg", pip, [cv2.IMWRITE_JPEG_QUALITY, 70])
             if ok:
@@ -225,6 +229,7 @@ def run_simulation_loop() -> None:
                 _state["wheel"] = round(res.wheel, 1)
                 _state["speed"] = round(res.speed, 1)
                 _state["laps"] = laps
+                _state["off_track"] = env.off_track_events
                 _state["elapsed_s"] = round(now - t_start, 1)
                 _state["fps"] = round(measured_fps, 1)
                 _state["frame"] = step
@@ -467,6 +472,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="stat"><div class="label">Wheel</div><div id="vWheel" class="val">50%</div></div>
       <div class="stat"><div class="label">Speed</div><div id="vSpeed" class="val">0%</div></div>
       <div class="stat"><div class="label">Laps</div><div id="vLaps" class="val">0</div></div>
+      <div class="stat"><div class="label">Off-Track</div><div id="vOffTrack" class="val">0</div></div>
       <div class="stat"><div class="label">Time</div><div id="vTime" class="val">0.0s</div></div>
     </div>
 
@@ -554,6 +560,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         document.getElementById('vWheel').textContent = data.wheel + '%';
         document.getElementById('vSpeed').textContent = data.speed + '%';
         document.getElementById('vLaps').textContent = data.laps;
+        document.getElementById('vOffTrack').textContent = data.off_track ?? 0;
         document.getElementById('vTime').textContent = data.elapsed_s.toFixed(1) + 's';
 
         const badge = document.getElementById('statusBadge');
@@ -645,6 +652,7 @@ async def api_start() -> dict:
         _stop_event.clear()
         _state["running"] = True
         _state["laps"] = 0
+        _state["off_track"] = 0
         _state["elapsed_s"] = 0.0
         _state["frame"] = 0
         _state["wheel"] = 50.0

@@ -26,6 +26,7 @@ def compose_pip_canvas(
     laps: int,
     sim_time_s: float,
     on_track: bool,
+    off_track_events: int = 0,
 ) -> np.ndarray:
     """Compose a unified 1280x720 Picture-in-Picture frame (FPV + Mini-map)."""
     canvas = cv2.resize(fpv_overlay, (1280, 720), interpolation=cv2.INTER_LINEAR)
@@ -44,10 +45,10 @@ def compose_pip_canvas(
     cv2.rectangle(canvas, (x0 - 3, y0 + mh + 8), (x0 + mw + 3, y0 + mh + 44), (20, 20, 20), -1)
     cv2.putText(
         canvas,
-        f"LAPS: {laps}  |  T: {sim_time_s:4.1f}s",
+        f"LAPS: {laps} | OFF: {off_track_events} | {sim_time_s:4.1f}s",
         (x0 + 8, y0 + mh + 33),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.65,
+        0.58,
         status_color,
         2,
         cv2.LINE_AA,
@@ -108,6 +109,7 @@ def run_simulation(
                 laps=laps,
                 sim_time_s=step * dt,
                 on_track=on_track,
+                off_track_events=env.off_track_events,
             )
 
             raw_writer.write(fpv_frame)
@@ -141,14 +143,15 @@ def run_simulation(
     summary = {
         "laps": env.laps,
         "frames": len(proc_times),
+        "off_track_events": env.off_track_events,
         "off_track_frames": off_track_frames,
         "avg_vision_ms": avg_proc_ms,
         "avg_loop_fps": sim_fps,
     }
     print(
         f"[SIM 60s] Laps: {summary['laps']} | Frames: {summary['frames']} | "
-        f"Off-track: {off_track_frames} | Avg Vision: {avg_proc_ms:.2f} ms | "
-        f"Avg Loop FPS: {sim_fps:.1f} | Output: {out_path}"
+        f"Off-track Events: {env.off_track_events} (Frames: {off_track_frames}) | "
+        f"Avg Vision: {avg_proc_ms:.2f} ms | Avg Loop FPS: {sim_fps:.1f} | Output: {out_path}"
     )
     return summary
 

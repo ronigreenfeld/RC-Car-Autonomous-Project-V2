@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 import numpy as np
 
 from src.app import app
-from src.simulator import RCVehicle, TrackEnvironment, VehicleConfig
+from src.simulator import RCVehicle, TrackEnvironment, VehicleConfig, WhiteLabTrackEnvironment
 from src.vision_core import LaneController, VisionConfig
 
 
@@ -98,6 +98,24 @@ class TestLaneController(unittest.TestCase):
         self.assertFalse(res.track_lost)
         self.assertGreater(res.wheel, 75.0)
 
+    def test_dynamic_polarity_auto_detection(self) -> None:
+        dark_env = TrackEnvironment()
+        dark_fpv = dark_env.render_fpv(*dark_env.spawn_pose())
+        ctrl_dark = LaneController(VisionConfig())
+        for _ in range(3):
+            res_d = ctrl_dark.process_frame(dark_fpv, dt=0.033, draw_overlay=False)
+        self.assertEqual(ctrl_dark._detected_polarity, "white_on_dark")
+        self.assertFalse(res_d.track_lost)
+
+        white_env = WhiteLabTrackEnvironment()
+        white_fpv = white_env.render_fpv(*white_env.spawn_pose())
+        ctrl_white = LaneController(VisionConfig())
+        for _ in range(3):
+            res_w = ctrl_white.process_frame(white_fpv, dt=0.033, draw_overlay=False)
+        self.assertEqual(ctrl_white._detected_polarity, "black_on_white")
+        self.assertFalse(res_w.track_lost)
+        self.assertAlmostEqual(res_w.wheel, 50.0, delta=10.0)
+
 
 class TestTrackEnvironment(unittest.TestCase):
     """Unit tests for procedural geometric track and FPV renderer."""
@@ -134,6 +152,31 @@ class TestTrackEnvironment(unittest.TestCase):
         post_px, post_py = env.centerline_px[5]
         _, laps = env.check_state(float(post_px) / ppm, float(post_py) / ppm)
         self.assertEqual(laps, 1)
+
+    def test_white_track_and_off_track_foul_counter(self) -> None:
+        env = WhiteLabTrackEnvironment()
+        sx, sy, stheta = env.spawn_pose()
+        on_track, laps = env.check_state(sx, sy)
+        self.assertTrue(on_track)
+        self.assertEqual(laps, 0)
+        self.assertEqual(env.off_track_events, 0)
+
+        fpv = env.render_fpv(sx, sy, stheta)
+        self.assertEqual(fpv.shape, (360, 640, 3))
+
+        # Two consecutive off-track frames count as 1 foul event and 2 off-track frames
+        on1, _ = env.check_state(0.0, 0.0)
+        on2, _ = env.check_state(0.0, 0.0)
+        self.assertFalse(on1)
+        self.assertFalse(on2)
+        self.assertEqual(env.off_track_events, 1)
+        self.assertEqual(env.off_track_frames, 2)
+
+        # Returning on-track and exiting again increments off_track_events to 2
+        env.check_state(sx, sy)
+        env.check_state(0.0, 0.0)
+        self.assertEqual(env.off_track_events, 2)
+        self.assertEqual(env.off_track_frames, 3)
 
 
 class TestWebAPI(unittest.TestCase):

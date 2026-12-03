@@ -1,71 +1,79 @@
 # Real-time Autonomous Control of RC Cars (Ex4: The Amazing Race)
 
-An end-to-end, real-time autonomous driving framework for a mini FPV RC car, designed under the **KISS** (Keep It Simple, Stupid) principle so it can be run and understood by any student—not only CS majors.
+An end-to-end, real-time autonomous driving framework for a mini FPV RC car, built under the **KISS** (Keep It Simple, Stupid) principle using pure Python (`OpenCV`, `NumPy`, `FastAPI`, `Uvicorn`).
 
 ---
 
 ## 1. Problem Statement
 
-Given a continuous First-Person View (FPV) video feed from a mini RC car, design and implement a **real-time, closed-loop autonomous control system** ("no human in the loop") that enables the car to complete **as many laps as possible within 60 seconds** on a given racing track without leaving the lane.
+Given a continuous First-Person View (FPV) video feed from a mini RC car, implement a **real-time, closed-loop autonomous control system** ("no human in the loop") that completes **as many laps as possible within 60 seconds** while staying inside the track boundaries.
 
 ---
 
-## 2. Project Scope
+## 2. Implemented System Modules
 
-The system consists of three tightly integrated core modules and a unified web interface:
-
-1. **Real-Time Computer Vision & Control Module**
-   * Consumes FPV frames (from a recorded video, simulator, or live RC car stream).
-   * Detects lane boundaries, computes the geometric lane centerline, and draws it clearly on the frame (e.g., in yellow).
-   * Computes real-time driving commands: **Wheel** (`0%–100%`, where `50%` is straight) and **Speed** (`0%–100%`, forward only).
-2. **FPV Simulation Environment**
-   * A lightweight, realistic FPV simulator calibrated to match the physical RC car's low-angle wide-FOV camera, track mat geometry, and steering/speed dynamics.
-   * Supports closed-loop autonomous driving, parameter tuning, and benchmarking before running on the physical car.
-3. **Data Logging & Telemetry Pipeline**
-   * Records every run with full reproducibility:
-     * **Original Video** (`raw.mp4`)
-     * **Overlay Video** (`overlay.mp4`) displaying the detected yellow centerline and live `Wheel` / `Speed` values
-     * **Telemetry CSV** (`telemetry.csv`) with `<time, frame, wheel, speed>` synchronized to the original video frame rate
-4. **KISS Web Application (Smartphone & Desktop Friendly)**
-   * Single-command launch (`python app.py`) serving a clean browser UI to select mode (Video / Simulation / Live Car), monitor the live overlay stream, start/stop runs, and download logs.
+1. **Real-Time Vision & Control Core (`src/vision_core.py`)**
+   * **Dynamic Polarity Detection:** Automatically detects `white_on_dark` (dark asphalt + white dashes) or `black_on_white` (white mat + black lines) from the first valid frames.
+   * **IPM + LAB + Corridor-Edge Fusion:** Warps FPV frames to Bird's-Eye View (BEV), isolates the primary road corridor, chains curved dashes via Nearest-Neighbor chaining, extracts left/right road edges in the closer BEV zone, and fits a smoothed 2nd-degree polynomial (`deg=1` fallback).
+   * **Damped Pure Pursuit & Proactive Braking:** Computes normalized **Wheel** (`0%–100%`, `50%` = straight) and **Speed** (`0%–100%`, forward only) using smooth curvature-blended lookahead, clamped derivative damping, and curvature deadzone braking.
+   * **Overlay Rendering:** Draws detected road edges (cyan), chained centerline dashes (magenta), fitted centerline curve (yellow), lookahead point (orange), and live `Wheel` / `Speed` HUD.
+2. **FPV Kinematic Simulator (`src/simulator.py`)**
+   * Ackermann kinematic bicycle model (`RCVehicle`) with first-order motor lag, Gaussian steering noise, EMA servo filtering, slew-rate limiting, and steering deadband.
+   * Three C2-smoothed closed-loop tracks:
+     * `LabTrackEnvironment` (`--track lab`): Dark asphalt lab mat with S-curves and 180° hairpins.
+     * `TrackEnvironment` (`--track original`): Original dark asphalt loop with an inner S-bend.
+     * `WhiteLabTrackEnvironment` (`--track white`): Track 3 — white mat with continuous black borders, dashed black centerline, and 9 turns (all $\le 100^\circ$).
+   * Tracks lap count (`laps`), off-track foul events (`off_track_events`), and off-track frames (`off_track_frames`).
+3. **KISS Web Application (`src/app.py`)**
+   * Browser-based dashboard (desktop & smartphone friendly) to switch between the 3 simulator tracks and recorded `.mp4` videos in `data/`, view the live MJPEG overlay stream, monitor live telemetry (`Wheel`, `Speed`, `Laps`, `Off-Track`, `Time`), and download run artifacts (`raw.mp4`, `overlay.mp4`, `telemetry.csv`).
+4. **CLI Runners & Automated Tests**
+   * `run_sim.py`: 60s closed-loop simulation runner (live GUI PiP window or `--headless`) exporting `raw.mp4`, `overlay.mp4`, and `telemetry.csv`.
+   * `run_video.py`: Batch or single-file processor for recorded FPV `.mp4` videos in `data/`.
+   * `tests/test_system.py`: 12 automated unit and FastAPI integration tests.
 
 ---
 
-## 3. System Architecture
+## 3. Quick Start
 
-A single **Vision + Control** core operates identically across three interchangeable I/O adapters:
+```powershell
+# Install dependencies
+pip install -r requirements.txt
 
-```text
-┌─────────────────────────┐
-│     Input Adapters      │
-│ 1. Video File (.mp4)    │
-│ 2. FPV Simulator        │───► Frame ───► [ Vision: Lane Centerline ]
-│ 3. Live RC Car Stream   │                         │
-└─────────────────────────┘                         ▼
-                                           [ Control: Wheel & Speed ]
-┌─────────────────────────┐                         │
-│     Output & Sinks      │◄────────────────────────┘
-│ • Overlay + Raw Video   │
-│ • Telemetry CSV         │
-│ • Simulator / RC Car    │
-│ • Live Web UI           │
-└─────────────────────────┘
+# 1. Launch the KISS Web Dashboard (http://localhost:8000)
+python -m src.app
+
+# 2. Run the live FPV simulator (track: lab | original | white)
+python run_sim.py --track white
+
+# 3. Process recorded FPV videos in data/
+python run_video.py --video data\4.mp4
+
+# 4. Run automated unit & integration tests
+python -m unittest discover -s tests -v
 ```
 
 ---
 
-## 4. Planned Repository Structure
+## 4. Repository Structure
 
 ```text
 .
-├── README.md                   # Project overview, scope, and quick start
+├── README.md                   # Project overview, architecture, and quick start
+├── requirements.txt            # Minimal Python dependencies
+├── run_sim.py                  # Closed-loop FPV simulator CLI runner (GUI / headless)
+├── run_video.py                # Recorded FPV video overlay & telemetry exporter
 ├── docs/
 │   ├── SRS.md                  # Software Requirements Specification
-│   └── SIMULATION_REVIEW.md    # Technical review & optimal simulator selection
-├── src/                        # Core Vision, Control, Simulator & Web UI (upcoming)
-├── data/                       # Sample FPV videos & track assets (upcoming)
-├── runs/                       # Recorded outputs: raw video, overlay video, CSV (upcoming)
-└── tests/                      # Unit & integration tests (upcoming)
+│   ├── SIMULATION_REVIEW.md    # Technical review & simulator design
+│   └── TESTING_STRATEGY.md     # Testing pyramid & benchmark plan
+├── src/
+│   ├── vision_core.py          # IPM, dynamic LAB polarity, edge fusion, Pure Pursuit
+│   ├── simulator.py            # RCVehicle kinematics & 3 procedural track environments
+│   └── app.py                  # FastAPI + MJPEG KISS Web Dashboard
+├── tests/
+│   └── test_system.py          # Automated unit & API integration tests
+├── data/                       # Recorded FPV classroom videos (local, gitignored)
+└── runs/                       # Generated raw.mp4, overlay.mp4, telemetry.csv (gitignored)
 ```
 
 ---
@@ -75,11 +83,10 @@ A single **Vision + Control** core operates identically across three interchange
 - [x] **1. Repository & Problem/Scope Definition** (`README.md`)
 - [x] **2. Software Requirements Specification** (`docs/SRS.md`)
 - [x] **3. Technical Review of Related Simulations** (`docs/SIMULATION_REVIEW.md`)
-- [ ] **4. Optimal FPV Simulator Implementation**
-- [ ] **5. Closed-Loop Control Framework on Simulation**
-- [ ] **6. Real RC Car Video Overlay (Centerline + Wheel/Speed)**
-- [ ] **7. Training / Tuning Mechanism & Benchmark**
-- [ ] **8. Testing Strategy & Automated Tests**
-- [ ] **9. Race Runs & Full Logging (Raw, Overlay, CSV)**
+- [x] **4. Optimal FPV Simulator Implementation** (`src/simulator.py`)
+- [x] **5. Closed-Loop Control Framework on Simulation** (`src/vision_core.py`, `run_sim.py`)
+- [x] **6. Real RC Car Video Overlay (Centerline + Wheel/Speed)** (`run_video.py`)
+- [x] **7. Training / Tuning Mechanism & Benchmark** (`docs/TESTING_STRATEGY.md`)
+- [x] **8. Testing Strategy & Automated Tests** (`tests/test_system.py`)
+- [x] **9. Race Runs & Full Logging (Raw, Overlay, CSV)** (`src/app.py`, `runs/`)
 - [ ] **10. Live Demo & Final Results Summary**
-

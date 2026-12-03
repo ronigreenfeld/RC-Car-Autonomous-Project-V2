@@ -37,9 +37,13 @@ class VisionConfig:
     ipm_bot_half_w_ratio: float = 0.46
     bev_side_margin_px: int = 20
 
-    # --- 3. LAB Color Space Thresholds ---
+    # --- 3. LAB Color Space Thresholds & Dynamic Track Polarity ---
+    track_polarity: str = "auto"  # "auto", "white_on_dark", or "black_on_white"
     lab_l_min: int = 115
     lab_l_contrast_delta: int = 26
+    black_l_max: int = 110
+    black_l_contrast_delta: int = 34
+    white_road_l_min: int = 115
     lab_a_min: int = 115
     lab_a_max: int = 140
     lab_b_min: int = 115
@@ -53,6 +57,9 @@ class VisionConfig:
     max_chain_dist_px: float = 95.0
     min_dash_count: int = 2
     min_asphalt_fallback_px: int = 220
+    default_lane_half_width_px: float = 68.0
+    edge_sample_min_y_ratio: float = 0.42
+    edge_margin_px: int = 8
 
     # --- 5. Polynomial Fit & Temporal Smoothing (EMA) ---
     max_poly_curvature_a: float = 0.015
@@ -143,6 +150,32 @@ class LaneController:
         self._has_prev_cte: bool = False
         self._last_fallback: bool = False
         self._last_valid_wheel: float = 50.0
+        self._detected_polarity: Optional[str] = None
+        self._polarity_votes: list[str] = []
+        self._lane_half_width_ema: float = self.cfg.default_lane_half_width_px
+
+    def _resolve_polarity(self, bev_lab: np.ndarray) -> str:
+        """Auto-detect white-on-dark vs black-on-white from initial valid BEV frames."""
+        if self.cfg.track_polarity != "auto":
+            return self.cfg.track_polarity
+        if self._detected_polarity is not None:
+            return self._detected_polarity
+
+        L = bev_lab[:, :, 0]
+        if float(np.std(L)) < 4.0:
+            return "white_on_dark"
+
+        bh, bw = L.shape
+        roi_l = L[bh // 2:, bw // 5 : (4 * bw) // 5]
+        vote = "black_on_white" if float(np.median(roi_l)) >= 122.0 else "white_on_dark"
+        self._polarity_votes.append(vote)
+        if len(self._polarity_votes) >= 3:
+            bw_votes = self._polarity_votes.count("black_on_white")
+            self._detected_polarity = (
+                "black_on_white" if bw_votes > len(self._polarity_votes) // 2 else "white_on_dark"
+            )
+            return self._detected_polarity
+        return vote
 
     def _compute_lookahead_ratio(self, curvature_a: float, using_fallback: bool) -> float:
         """Smoothly blend lookahead ratio by curvature to prevent 1-frame target jumps."""
@@ -176,22 +209,40 @@ class LaneController:
         small = cv2.resize(frame, (pw, ph), interpolation=cv2.INTER_AREA)
         bev = cv2.warpPerspective(small, self._M, (bw, bh), flags=cv2.INTER_LINEAR)
 
-        # 2. LAB Filtering & Primary Eroded Asphalt Corridor
+        # 2. LAB Filtering & Primary Road Corridor (+ pre-erosion corridor for edges)
         bev_lab = cv2.cvtColor(bev, cv2.COLOR_BGR2LAB)
-        bev_mask, asphalt_corridor = self._lab_masks(bev_lab)
+        bev_mask, asphalt_corridor, raw_corridor = self._lab_masks(bev_lab)
 
-        # 3. Nearest-Neighbor Chaining along curved/straight dashes
+        # 3. Nearest-Neighbor Chaining + Corridor Edge Extraction (Sensor Fusion)
+        edge_center_pts, edge_vis_pts, row_bounds = self._extract_corridor_edges(raw_corridor)
         chained_pts = self._chain_bev_dashes(bev_mask, asphalt_corridor)
+        if len(chained_pts) >= 3 and row_bounds:
+            chained_pts = self._filter_dashes_by_edges(chained_pts, row_bounds)
         dash_count = len(chained_pts)
 
         using_asphalt_fallback = False
-        asphalt_center_x: Optional[float] = None
-        if dash_count >= self.cfg.min_dash_count:
+        edge_blend_x: Optional[float] = None
+        if dash_count >= 2:
             track_lost = False
             confidence = min(1.0, dash_count / 4.0)
             xs_px = np.array([p[0] for p in chained_pts], dtype=np.float64)
             ys_px = np.array([p[1] for p in chained_pts], dtype=np.float64)
             poly_coeffs = self._fit_and_smooth_bev_poly(xs_px, ys_px)
+        elif dash_count == 1 and len(edge_center_pts) >= 2:
+            track_lost = False
+            using_asphalt_fallback = True
+            confidence = 0.60
+            ex = np.array([p[0] for p in edge_center_pts], dtype=np.float64)
+            ey = np.array([p[1] for p in edge_center_pts], dtype=np.float64)
+            poly_coeffs = self._fit_and_smooth_bev_poly(ex, ey)
+            edge_blend_x = chained_pts[0][0]
+        elif len(edge_center_pts) >= 2:
+            track_lost = False
+            using_asphalt_fallback = True
+            confidence = 0.45
+            ex = np.array([p[0] for p in edge_center_pts], dtype=np.float64)
+            ey = np.array([p[1] for p in edge_center_pts], dtype=np.float64)
+            poly_coeffs = self._fit_and_smooth_bev_poly(ex, ey)
         else:
             # Asphalt Center-of-Mass fallback before going blind
             asphalt_center_x = self._asphalt_mass_center(asphalt_corridor)
@@ -217,6 +268,8 @@ class LaneController:
             la_ratio = self._compute_lookahead_ratio(a, using_asphalt_fallback)
             la_y = bh * (1.0 - la_ratio)
             raw_target_x = a * (la_y ** 2) + b * la_y + c
+            if edge_blend_x is not None:
+                raw_target_x = 0.55 * raw_target_x + 0.45 * edge_blend_x
 
             # Stabilize target X directly so deg=1/deg=2 transitions never jerk steering
             if self._smooth_target_x is None:
@@ -261,6 +314,7 @@ class LaneController:
                 track_lost=track_lost,
                 dash_count=dash_count,
                 using_fallback=using_asphalt_fallback,
+                edge_bev_pts=edge_vis_pts,
             )
         else:
             overlay = frame
@@ -276,50 +330,132 @@ class LaneController:
             cte=cte,
         )
 
-    def _lab_masks(self, bev_lab: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Return (white_dash_mask, eroded_primary_asphalt_corridor) in BEV."""
-        L, A, B = cv2.split(bev_lab)
-        bh, bw = L.shape
+    @staticmethod
+    def _select_anchor_component(
+        binary_mask: np.ndarray, anchor_x_range: tuple[float, float] = (0.15, 0.85)
+    ) -> np.ndarray:
+        """Keep only the connected component overlapping the bottom-center road anchor."""
+        bh, bw = binary_mask.shape
+        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(binary_mask, 8)
+        if num_labels <= 1:
+            return binary_mask
 
-        l_median = float(np.median(L))
+        ax0 = int(bw * anchor_x_range[0])
+        ax1 = int(bw * anchor_x_range[1])
+        anchor = labels[int(bh * 0.65):, ax0:ax1]
+        best_lid, best_score = 0, 0
+        for lid in range(1, num_labels):
+            area = int(stats[lid, cv2.CC_STAT_AREA])
+            if area < 500:
+                continue
+            overlap = int(np.count_nonzero(anchor == lid))
+            score = overlap * 10 + area
+            if overlap > 0 and score > best_score:
+                best_score, best_lid = score, lid
+        if best_lid > 0:
+            return np.where(labels == best_lid, np.uint8(255), np.uint8(0))
+        return np.zeros_like(binary_mask)
+
+    def _lab_masks(self, bev_lab: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return (dash_mask, eroded_corridor, raw_corridor) in BEV."""
+        L, A, B = cv2.split(bev_lab)
+
         # Reject completely blank / covered-lens frames
         if float(np.std(L)) < 4.0:
             empty = np.zeros_like(L)
-            return empty, empty
+            return empty, empty, empty
 
-        l_thresh = min(210, max(self.cfg.lab_l_min, int(l_median + self.cfg.lab_l_contrast_delta)))
-
+        polarity = self._resolve_polarity(bev_lab)
+        l_median = float(np.median(L))
         neutral_a = (A >= self.cfg.lab_a_min) & (A <= self.cfg.lab_a_max)
         neutral_b = (B >= self.cfg.lab_b_min) & (B <= self.cfg.lab_b_max)
-        bright_l = L >= l_thresh
 
-        white_mask = np.where(bright_l & neutral_a & neutral_b, np.uint8(255), np.uint8(0))
+        if polarity == "black_on_white":
+            l_black_thresh = min(
+                self.cfg.black_l_max, max(35, int(l_median - self.cfg.black_l_contrast_delta))
+            )
+            dash_mask = np.where((L <= l_black_thresh) & neutral_a & neutral_b, np.uint8(255), np.uint8(0))
+            dash_mask = cv2.morphologyEx(dash_mask, cv2.MORPH_OPEN, self._open_kernel)
+
+            # Continuous black boundary lines act as walls separating adjacent lanes
+            l_white_thresh = max(self.cfg.white_road_l_min, int(l_median - 22))
+            walls = cv2.dilate(dash_mask, self._open_kernel)
+            white_raw = np.where(
+                (L >= l_white_thresh) & neutral_a & neutral_b & (walls == 0),
+                np.uint8(255),
+                np.uint8(0),
+            )
+            corridor_raw = self._select_anchor_component(white_raw, anchor_x_range=(0.25, 0.75))
+            corridor_raw = cv2.morphologyEx(corridor_raw, cv2.MORPH_CLOSE, self._asphalt_close_kernel)
+            corridor = cv2.erode(corridor_raw, self._asphalt_erode_kernel)
+            return dash_mask, corridor, corridor_raw
+
+        l_thresh = min(210, max(self.cfg.lab_l_min, int(l_median + self.cfg.lab_l_contrast_delta)))
+        white_mask = np.where((L >= l_thresh) & neutral_a & neutral_b, np.uint8(255), np.uint8(0))
         white_mask = cv2.morphologyEx(white_mask, cv2.MORPH_OPEN, self._open_kernel)
 
         dark_l = L < max(95, int(l_median + 15))
         asphalt_raw = np.where(dark_l & neutral_a & neutral_b, np.uint8(255), np.uint8(0))
         asphalt_closed = cv2.morphologyEx(asphalt_raw, cv2.MORPH_CLOSE, self._asphalt_close_kernel)
+        corridor_raw = self._select_anchor_component(asphalt_closed, anchor_x_range=(0.15, 0.85))
+        corridor = cv2.erode(corridor_raw, self._asphalt_erode_kernel)
+        return white_mask, corridor, corridor_raw
 
-        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(asphalt_closed, 8)
-        corridor = asphalt_closed
-        if num_labels > 1:
-            anchor = labels[int(bh * 0.65):, int(bw * 0.15):int(bw * 0.85)]
-            best_lid, best_score = 0, 0
-            for lid in range(1, num_labels):
-                area = int(stats[lid, cv2.CC_STAT_AREA])
-                if area < 500:
+    def _extract_corridor_edges(
+        self, raw_corridor: np.ndarray
+    ) -> tuple[list[tuple[float, float]], list[tuple[float, float]], list[tuple[int, int, int]]]:
+        """Sample left/right road edges from the primary corridor in the closer BEV zone."""
+        bh, bw = raw_corridor.shape
+        y_start = int(bh * 0.94)
+        y_end = int(bh * self.cfg.edge_sample_min_y_ratio)
+        rows = np.linspace(y_start, y_end, 12, dtype=np.int32)
+        margin = self.cfg.edge_margin_px
+
+        center_pts: list[tuple[float, float]] = []
+        vis_pts: list[tuple[float, float]] = []
+        row_bounds: list[tuple[int, int, int]] = []
+
+        for y in rows:
+            xs = np.flatnonzero(raw_corridor[y, :] > 0)
+            if len(xs) < 18:
+                continue
+            xl, xr = int(xs[0]), int(xs[-1])
+            left_ok = xl > margin
+            right_ok = xr < (bw - 1 - margin)
+
+            if left_ok:
+                vis_pts.append((float(xl), float(y)))
+            if right_ok:
+                vis_pts.append((float(xr), float(y)))
+
+            if left_ok and right_ok:
+                half_w = 0.5 * (xr - xl)
+                if 35.0 <= half_w <= 115.0:
+                    self._lane_half_width_ema = 0.15 * half_w + 0.85 * self._lane_half_width_ema
+                    center_pts.append((0.5 * (xl + xr), float(y)))
+                    row_bounds.append((int(y), xl, xr))
+            elif left_ok and y >= int(bh * 0.50):
+                center_pts.append((float(xl) + self._lane_half_width_ema, float(y)))
+            elif right_ok and y >= int(bh * 0.50):
+                center_pts.append((float(xr) - self._lane_half_width_ema, float(y)))
+
+        return center_pts, vis_pts, row_bounds
+
+    @staticmethod
+    def _filter_dashes_by_edges(
+        chained_pts: list[tuple[float, float]],
+        row_bounds: list[tuple[int, int, int]],
+    ) -> list[tuple[float, float]]:
+        """Drop any chained dash point that drifts onto or outside the road edges."""
+        filtered: list[tuple[float, float]] = []
+        for dx, dy in chained_pts:
+            nearest = min(row_bounds, key=lambda b: abs(b[0] - dy))
+            if abs(nearest[0] - dy) <= 22:
+                _, xl, xr = nearest
+                if dx < xl + 6.0 or dx > xr - 6.0:
                     continue
-                overlap = int(np.count_nonzero(anchor == lid))
-                score = overlap * 10 + area
-                if overlap > 0 and score > best_score:
-                    best_score, best_lid = score, lid
-            if best_lid > 0:
-                corridor = np.where(labels == best_lid, np.uint8(255), np.uint8(0))
-            else:
-                corridor = np.zeros_like(asphalt_closed)
-
-        corridor = cv2.erode(corridor, self._asphalt_erode_kernel)
-        return white_mask, corridor
+            filtered.append((dx, dy))
+        return filtered if len(filtered) >= 2 else chained_pts
 
     def _chain_bev_dashes(
         self, bev_mask: np.ndarray, asphalt_corridor: np.ndarray
@@ -489,10 +625,16 @@ class LaneController:
         track_lost: bool,
         dash_count: int,
         using_fallback: bool,
+        edge_bev_pts: Optional[list[tuple[float, float]]] = None,
     ) -> np.ndarray:
-        """Draw magenta chained dashes, curved yellow centerline, and HUD."""
+        """Draw road-edge markers, magenta dashes, curved yellow centerline, and HUD."""
         out = frame.copy()
         bh = float(self.cfg.bev_height)
+
+        if not track_lost and edge_bev_pts:
+            fpv_edges = self._project_bev_to_orig(edge_bev_pts, orig_w, orig_h)
+            for px, py in fpv_edges:
+                cv2.circle(out, (px, py), max(3, int(orig_w * 0.003)), (255, 220, 0), -1)
 
         if not track_lost and raw_bev_pts:
             fpv_raw = self._project_bev_to_orig(raw_bev_pts, orig_w, orig_h)

@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import csv
 import glob
+import os
 from pathlib import Path
 import queue
 import shutil
@@ -30,7 +31,7 @@ from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 import numpy as np
 from pydantic import BaseModel
 
-from src.simulator import LabTrackEnvironment, RCVehicle, TrackEnvironment
+from src.simulator import LabTrackEnvironment, RCVehicle, TrackEnvironment, WhiteLabTrackEnvironment
 from src.vision_core import LaneController
 
 
@@ -134,6 +135,16 @@ def _compose_fast_pip(
     return canvas
 
 
+def _link_or_copy_raw(src: Path, dst: Path) -> None:
+    """Create an instant hardlink for raw.mp4, falling back to async copy across drives."""
+    try:
+        if dst.exists():
+            dst.unlink()
+        os.link(src, dst)
+    except OSError:
+        threading.Thread(target=shutil.copy2, args=(src, dst), daemon=True).start()
+
+
 def _disk_writer_worker(
     q: queue.Queue,
     raw_writer: Optional[cv2.VideoWriter],
@@ -167,10 +178,13 @@ def run_simulation_loop() -> None:
 
     log_q: queue.Queue = queue.Queue(maxsize=120)
 
-    if mode in ("simulator", "simulator:lab", "simulator:original"):
-        env: TrackEnvironment = (
-            TrackEnvironment() if mode == "simulator:original" else LabTrackEnvironment()
-        )
+    if mode in ("simulator", "simulator:lab", "simulator:original", "simulator:white"):
+        if mode == "simulator:original":
+            env: TrackEnvironment = TrackEnvironment()
+        elif mode == "simulator:white":
+            env = WhiteLabTrackEnvironment()
+        else:
+            env = LabTrackEnvironment()
         sx, sy, stheta = env.spawn_pose()
         car = RCVehicle(x=sx, y=sy, theta=stheta, v=0.0)
         dt = 0.033
@@ -236,7 +250,10 @@ def run_simulation_loop() -> None:
 
             step += 1
 
-        log_q.put(None)
+        try:
+            log_q.put(None, timeout=1.0)
+        except queue.Full:
+            pass
         io_thread.join(timeout=5.0)
         raw_writer.release()
         overlay_writer.release()
@@ -248,8 +265,8 @@ def run_simulation_loop() -> None:
             fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
             dt = 1.0 / fps
 
-            # Copy original video directly as raw.mp4 (avoids slow 1080p re-encoding)
-            shutil.copy2(vid_path, RUN_DIR / "raw.mp4")
+            # Instant hardlink (0ms) or async copy for raw.mp4 so startup never stalls
+            _link_or_copy_raw(vid_path, RUN_DIR / "raw.mp4")
 
             fourcc = cv2.VideoWriter_fourcc(*"mp4v")
             overlay_writer = cv2.VideoWriter(
@@ -307,7 +324,10 @@ def run_simulation_loop() -> None:
                 step += 1
 
             cap.release()
-            log_q.put(None)
+            try:
+                log_q.put(None, timeout=1.0)
+            except queue.Full:
+                pass
             io_thread.join(timeout=5.0)
             overlay_writer.release()
 
@@ -531,7 +551,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     function syncModes(videos, currentMode) {
       const sel = document.getElementById('modeSelect');
-        const expected = ['simulator', 'simulator:original', ...videos.map(v => 'video:' + v)];
+        const expected = ['simulator', 'simulator:original', 'simulator:white', ...videos.map(v => 'video:' + v)];
         const existing = Array.from(sel.options).map(o => o.value);
         if (JSON.stringify(expected) !== JSON.stringify(existing)) {
           sel.innerHTML = '';
@@ -543,6 +563,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           simOrigOpt.value = 'simulator:original';
           simOrigOpt.textContent = 'Mode: FPV Simulator (Original Track)';
           sel.appendChild(simOrigOpt);
+          const simWhiteOpt = document.createElement('option');
+          simWhiteOpt.value = 'simulator:white';
+          simWhiteOpt.textContent = 'Mode: FPV Simulator (Track 3 - White/Black)';
+          sel.appendChild(simWhiteOpt);
         videos.forEach(v => {
           const opt = document.createElement('option');
           opt.value = 'video:' + v;
@@ -629,7 +653,7 @@ async def api_set_mode(req: ModeRequest) -> dict:
     """Switch between Simulator Mode and Recorded Video Mode."""
     global _cached_videos
     _cached_videos = _list_videos()
-    if req.mode not in ("simulator", "simulator:lab", "simulator:original"):
+    if req.mode not in ("simulator", "simulator:lab", "simulator:original", "simulator:white"):
         if not req.mode.startswith("video:"):
             raise HTTPException(status_code=400, detail="Invalid mode")
         vid_name = req.mode.split(":", 1)[1]

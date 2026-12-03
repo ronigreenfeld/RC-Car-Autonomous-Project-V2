@@ -109,6 +109,7 @@ class TrackEnvironment:
         fpv_width: int = 640,
         fpv_height: int = 360,
         horizon_y: int = 182,
+        surface_theme: str = "dark_asphalt",
     ) -> None:
         self.map_size_px = map_size_px
         self.px_per_meter = px_per_meter
@@ -116,6 +117,7 @@ class TrackEnvironment:
         self.fpv_width = fpv_width
         self.fpv_height = fpv_height
         self.horizon_y = horizon_y
+        self.surface_theme = surface_theme
 
         self.centerline_px = self._generate_geometric_track(num_samples=1200)
         self.map_img = self._render_topdown_map()
@@ -208,15 +210,16 @@ class TrackEnvironment:
         return np.stack([xs, ys], axis=1)
 
     def _render_topdown_map(self) -> np.ndarray:
-        """Render green background, curbs, dark-gray road, dashed line, and start line."""
+        """Render track map using either dark_asphalt or white_black surface theme."""
         S = self.map_size_px
         img = np.zeros((S, S, 3), dtype=np.uint8)
-        img[:, :] = (0, 120, 0)  # Green background (BGR)
+        white_theme = self.surface_theme == "white_black"
+        img[:, :] = (90, 90, 90) if white_theme else (0, 120, 0)
 
         pts = self.centerline_px
         n = len(pts)
 
-        # Unit normals along the dense uniform curve for inner/outer curbs
+        # Unit normals along the dense uniform curve for inner/outer borders
         prev_pts = np.roll(pts, 1, axis=0).astype(np.float64)
         next_pts = np.roll(pts, -1, axis=0).astype(np.float64)
         tangents = next_pts - prev_pts
@@ -224,37 +227,56 @@ class TrackEnvironment:
         normals = np.stack([-tangents[:, 1], tangents[:, 0]], axis=1)
 
         half_w = self.road_width_px * 0.5
-        curb_offset = half_w + 8.0
-        outer_edge = (pts + normals * curb_offset).astype(np.int32)
-        inner_edge = (pts - normals * curb_offset).astype(np.int32)
+        if white_theme:
+            # Bright white road surface
+            cv2.polylines(
+                img,
+                [pts.reshape((-1, 1, 2))],
+                isClosed=True,
+                color=(238, 238, 238),
+                thickness=self.road_width_px + 8,
+                lineType=cv2.LINE_AA,
+            )
+            # Two continuous black boundary lines
+            edge_off = half_w - 2.0
+            outer_b = (pts + normals * edge_off).astype(np.int32).reshape((-1, 1, 2))
+            inner_b = (pts - normals * edge_off).astype(np.int32).reshape((-1, 1, 2))
+            cv2.polylines(img, [outer_b], isClosed=True, color=(18, 18, 18), thickness=5, lineType=cv2.LINE_AA)
+            cv2.polylines(img, [inner_b], isClosed=True, color=(18, 18, 18), thickness=5, lineType=cv2.LINE_AA)
+        else:
+            curb_offset = half_w + 8.0
+            outer_edge = (pts + normals * curb_offset).astype(np.int32)
+            inner_edge = (pts - normals * curb_offset).astype(np.int32)
 
-        # Alternating red & white curb blocks
-        seg_step = 7
-        for i in range(0, n, seg_step):
-            j = (i + seg_step) % n
-            color = (0, 0, 220) if (i // seg_step) % 2 == 0 else (245, 245, 245)
-            cv2.line(img, tuple(outer_edge[i]), tuple(outer_edge[j]), color, 18, cv2.LINE_AA)
-            cv2.line(img, tuple(inner_edge[i]), tuple(inner_edge[j]), color, 18, cv2.LINE_AA)
+            # Alternating red & white curb blocks
+            seg_step = 7
+            for i in range(0, n, seg_step):
+                j = (i + seg_step) % n
+                color = (0, 0, 220) if (i // seg_step) % 2 == 0 else (245, 245, 245)
+                cv2.line(img, tuple(outer_edge[i]), tuple(outer_edge[j]), color, 18, cv2.LINE_AA)
+                cv2.line(img, tuple(inner_edge[i]), tuple(inner_edge[j]), color, 18, cv2.LINE_AA)
 
-        # Dark-gray asphalt road
-        cv2.polylines(
-            img,
-            [pts.reshape((-1, 1, 2))],
-            isClosed=True,
-            color=(60, 60, 60),
-            thickness=self.road_width_px,
-            lineType=cv2.LINE_AA,
-        )
+            # Dark-gray asphalt road
+            cv2.polylines(
+                img,
+                [pts.reshape((-1, 1, 2))],
+                isClosed=True,
+                color=(60, 60, 60),
+                thickness=self.road_width_px,
+                lineType=cv2.LINE_AA,
+            )
 
-        # Dashed white centerline (4px thickness, uniform spacing)
+        # Dashed centerline (white on dark road, black on white road)
+        dash_color = (18, 18, 18) if white_theme else (255, 255, 255)
+        dash_thick = 5 if white_theme else 4
         dash_period = 16
         dash_len = 9
         for i in range(0, n, dash_period):
             p0 = tuple(pts[i])
             p1 = tuple(pts[(i + dash_len) % n])
-            cv2.line(img, p0, p1, (255, 255, 255), 4, cv2.LINE_AA)
+            cv2.line(img, p0, p1, dash_color, dash_thick, cv2.LINE_AA)
 
-        # Checkered start/finish marker at index 0
+        # Checkered start/finish marker at index 0 (subtle light grey on white theme)
         p0 = pts[0].astype(np.float64)
         n0 = normals[0]
         t0 = tangents[0]
@@ -264,7 +286,10 @@ class TrackEnvironment:
             f1 = -half_w + (k + 1) * (self.road_width_px / num_checks)
             c1 = (p0 + n0 * f0 - t0 * 8).astype(np.int32)
             c2 = (p0 + n0 * f1 + t0 * 8).astype(np.int32)
-            col = (240, 240, 240) if k % 2 == 0 else (25, 25, 25)
+            if white_theme:
+                col = (225, 225, 225) if k % 2 == 0 else (180, 180, 180)
+            else:
+                col = (240, 240, 240) if k % 2 == 0 else (25, 25, 25)
             cv2.line(img, tuple(c1), tuple(c2), col, 14)
 
         return img
@@ -414,14 +439,85 @@ class LabTrackEnvironment(TrackEnvironment):
         dense = self._smooth_closed_curve(dense, passes=6)
         return self._resample_uniform(dense, num_samples).astype(np.int32)
 
-    @staticmethod
-    def _smooth_closed_curve(pts: np.ndarray, passes: int = 6) -> np.ndarray:
-        """Apply periodic B-spline kernel smoothing to soften straight-to-arc curvature jumps."""
-        out = pts.astype(np.float64).copy()
-        for _ in range(passes):
-            out = (
-                0.25 * np.roll(out, 1, axis=0)
-                + 0.50 * out
-                + 0.25 * np.roll(out, -1, axis=0)
-            )
-        return out
+
+class WhiteLabTrackEnvironment(TrackEnvironment):
+    """Track 3: Light white mat with continuous black borders and dashed black centerline.
+
+    Features 9 turns (39 deg to 98.4 deg, all <= 100 deg) with chicanes and S-curves.
+    """
+
+    def __init__(self, **kwargs) -> None:
+        kwargs.setdefault("surface_theme", "white_black")
+        super().__init__(**kwargs)
+
+    def _generate_geometric_track(self, num_samples: int = 1600) -> np.ndarray:
+        """Build a closed C2-smoothed 9-turn track with every turn angle <= 100 deg."""
+        waypoints = np.array([
+            [320.0, 1100.0],
+            [320.0, 320.0],
+            [880.0, 320.0],
+            [1040.0, 740.0],
+            [1560.0, 520.0],
+            [1700.0, 1060.0],
+            [1100.0, 1200.0],
+            [1220.0, 1680.0],
+            [660.0, 1740.0],
+            [320.0, 1520.0],
+        ], dtype=np.float64)
+
+        radius = 160.0
+        n_wp = len(waypoints)
+        segments: list[np.ndarray] = []
+
+        # Compute trimmed straight segments and tangent circular arcs at each corner
+        corners: list[tuple[np.ndarray, np.ndarray, np.ndarray, float, float]] = []
+        for i in range(n_wp):
+            p_prev = waypoints[(i - 1) % n_wp]
+            p_curr = waypoints[i]
+            p_next = waypoints[(i + 1) % n_wp]
+
+            u_in = p_curr - p_prev
+            u_out = p_next - p_curr
+            u_in /= np.linalg.norm(u_in) + 1e-9
+            u_out /= np.linalg.norm(u_out) + 1e-9
+
+            dot = float(np.clip(np.dot(u_in, u_out), -1.0, 1.0))
+            turn_rad = math.acos(dot)
+            if turn_rad < 1e-3:
+                corners.append((p_curr, p_curr, p_curr, 0.0, 0.0))
+                continue
+
+            trim = min(radius * math.tan(turn_rad * 0.5), 140.0)
+            t_in = p_curr - u_in * trim
+            t_out = p_curr + u_out * trim
+            cross = float(u_in[0] * u_out[1] - u_in[1] * u_out[0])
+            sign = 1.0 if cross >= 0.0 else -1.0
+
+            n_in = np.array([-u_in[1], u_in[0]]) * sign
+            r_eff = trim / math.tan(turn_rad * 0.5)
+            center = t_in + n_in * r_eff
+            a0 = math.atan2(t_in[1] - center[1], t_in[0] - center[0])
+            a1 = a0 + sign * turn_rad
+            corners.append((t_in, t_out, center, a0, a1))
+
+        for i in range(n_wp):
+            t_in, t_out, center, a0, a1 = corners[i]
+            next_t_in = corners[(i + 1) % n_wp][0]
+
+            if abs(a1 - a0) > 1e-3:
+                angles = np.linspace(a0, a1, 35, endpoint=False)
+                r_eff = float(np.linalg.norm(t_in - center))
+                arc_pts = np.stack([
+                    center[0] + r_eff * np.cos(angles),
+                    center[1] + r_eff * np.sin(angles),
+                ], axis=1)
+                segments.append(arc_pts)
+
+            # Straight from t_out of corner i to t_in of corner i+1
+            t = np.linspace(0.0, 1.0, 45, endpoint=False)[:, None]
+            line_pts = t_out * (1.0 - t) + next_t_in * t
+            segments.append(line_pts)
+
+        dense = np.vstack(segments)
+        dense = self._smooth_closed_curve(dense, passes=6)
+        return self._resample_uniform(dense, num_samples).astype(np.int32)

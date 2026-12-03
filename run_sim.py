@@ -16,7 +16,7 @@ import time
 import cv2
 import numpy as np
 
-from src.simulator import LabTrackEnvironment, RCVehicle, TrackEnvironment
+from src.simulator import LabTrackEnvironment, RCVehicle, TrackEnvironment, WhiteLabTrackEnvironment
 from src.vision_core import LaneController
 
 
@@ -67,9 +67,12 @@ def run_simulation(
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
 
-    env: TrackEnvironment = (
-        LabTrackEnvironment() if track == "lab" else TrackEnvironment()
-    )
+    if track == "lab":
+        env: TrackEnvironment = LabTrackEnvironment()
+    elif track == "white":
+        env = WhiteLabTrackEnvironment()
+    else:
+        env = TrackEnvironment()
     sx, sy, stheta = env.spawn_pose()
     car = RCVehicle(x=sx, y=sy, theta=stheta, v=0.0)
     controller = LaneController()
@@ -149,7 +152,7 @@ def run_simulation(
         "avg_loop_fps": sim_fps,
     }
     print(
-        f"[SIM 60s] Laps: {summary['laps']} | Frames: {summary['frames']} | "
+        f"[SIM {duration_s:g}s] Laps: {summary['laps']} | Frames: {summary['frames']} | "
         f"Off-track Events: {env.off_track_events} (Frames: {off_track_frames}) | "
         f"Avg Vision: {avg_proc_ms:.2f} ms | Avg Loop FPS: {sim_fps:.1f} | Output: {out_path}"
     )
@@ -164,9 +167,9 @@ def main() -> None:
     parser.add_argument(
         "--track",
         type=str,
-        choices=["lab", "original"],
+        choices=["lab", "original", "white"],
         default="lab",
-        help="Track layout: 'lab' (physical mat) or 'original'.",
+        help="Track layout: 'lab' (dark mat), 'original', or 'white' (Track 3 white/black).",
     )
     args = parser.parse_args()
 

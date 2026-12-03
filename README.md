@@ -25,14 +25,15 @@ Given a continuous First-Person View (FPV) video feed from a mini RC car, implem
      * `WhiteLabTrackEnvironment` (`--track white`): Track 3 — white mat with continuous black borders, dashed black centerline, and 9 turns (all $\le 100^\circ$).
    * Tracks lap count (`laps`), off-track foul events (`off_track_events`), and off-track frames (`off_track_frames`).
 3. **KISS Web Application (`src/app.py`)**
-   * Browser-based dashboard (desktop & smartphone friendly) to switch between the 3 simulator tracks and recorded `.mp4` videos in `data/`, view the live MJPEG overlay stream, monitor live telemetry (`Wheel`, `Speed`, `Laps`, `Off-Track`, `Time`), and download run artifacts (`raw.mp4`, `overlay.mp4`, `telemetry.csv`).
+   * Browser-based dashboard (desktop & smartphone friendly) supporting 3 simulator tracks, recorded `.mp4` videos in `data/`, and **Live WiFi FPV RC Car** modes (`live:manual` with `W/A/S/D` + touch pad + `350 ms` watchdog + toggleable real-time Vision Overlay, and `live:auto` with a `40%` safety speed cap + `SPACE` Emergency Stop).
+   * Includes live telemetry (`Wheel`, `Speed`, `Laps`, `Off-Track`, `Time`), `Pause/Resume`, one-click `Snapshot`, optional hardware recording, and artifact downloads (`raw.mp4`, `overlay.mp4`, `telemetry.csv`, `snapshot.jpg`).
 4. **Physical WiFi FPV Car Hardware Layer (`src/hardware/`, `manual_drive.py`)**
    * Thread-safe 16-byte UDP controller (`40 Hz` heartbeat + instant dispatch + fail-safe stop) calibrated to `max_steer_deg = 30.0°` matching the simulator and vision core.
    * Ultra-low-latency FFmpeg RTSP video stream (`~0.18–0.22 s`, zero-queue latest-frame slot, auto-reconnect) + standalone `manual_drive.py` Hold-to-Drive utility. See [docs/HARDWARE_INTERFACE.md](docs/HARDWARE_INTERFACE.md).
 5. **CLI Runners & Automated Tests**
-   * `run_sim.py`: 60s closed-loop simulation runner (live GUI PiP window or `--headless`) exporting `raw.mp4`, `overlay.mp4`, and `telemetry.csv`.
+   * `run_sim.py`: Closed-loop simulation runner (`--headless` stops at `--duration`; GUI mode marks the 60s milestone and continues with `SPACE` Pause, `N` Step Frame, `1/2/3` live track switch, `R` Reset, `Q/ESC` Quit) exporting `raw.mp4`, `overlay.mp4`, and `telemetry.csv`.
    * `run_video.py`: Batch or single-file processor for recorded FPV `.mp4` videos in `data/`.
-   * `tests/test_system.py`: 12 automated unit and FastAPI integration tests.
+   * `tests/test_system.py`: 13 automated unit and FastAPI integration tests.
 
 ---
 

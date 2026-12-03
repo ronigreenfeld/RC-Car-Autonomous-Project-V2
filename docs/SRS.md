@@ -1,7 +1,7 @@
 # Software Requirements Specification (SRS)
 
 **Project:** Real-time Autonomous Control of RC Cars (Ex4: The Amazing Race)  
-**Version:** 1.2  
+**Version:** 1.3  
 
 ---
 
@@ -51,10 +51,11 @@ The system processes real-time FPV video from a mini RC car or a calibrated FPV 
 
 ### 2.5 KISS Web Application (Smartphone & Desktop UI)
 * **FR-8 (Web Interface):** The system shall provide a lightweight FastAPI web dashboard (`python -m src.app`, port `8000`) accessible from desktop and mobile browsers to:
-  * Select the operating mode (3 Simulator tracks or any recorded `.mp4` in `data/`).
-  * Start and stop runs with one click.
-  * View the live MJPEG overlay feed and real-time telemetry (`Wheel`, `Speed`, `Laps`, `Off-Track` foul count, `Time`).
-  * Download generated `raw.mp4`, `overlay.mp4`, and `telemetry.csv`.
+  * Select the operating mode (3 Simulator tracks, Live RC Car Manual/Autonomous, or any recorded `.mp4` in `data/`).
+  * Start, pause/resume (Simulator & Video), stop, or trigger Emergency Stop (`SPACE` in Live modes).
+  * Drive manually (`W/A/S/D` or touch pad with a `350 ms` server watchdog) with toggleable real-time Vision Overlay, or run Live Autonomous mode with a `40%` safety speed cap.
+  * View the live MJPEG stream, RTSP status, and real-time telemetry (`Wheel`, `Speed`, `Laps`, `Off-Track`, `Time`).
+  * Capture instant snapshots (`snapshot.jpg`) and download `raw.mp4`, `overlay.mp4`, `telemetry.csv`, and `snapshot.jpg`.
 
 ---
 

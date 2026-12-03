@@ -1,11 +1,14 @@
 """KISS Web UI & Non-Blocking MJPEG Streaming Server (FastAPI).
 
 Single-command launch:
-    uvicorn src.app:app --host 0.0.0.0 --port 8000
+    python -m src.app
+    # or: uvicorn src.app:app --host 0.0.0.0 --port 8000
 
 Architecture (Decoupled Producer-Consumer + Async Disk Writer):
 1. Producer: Dedicated daemon threading.Thread running `run_simulation_loop()`
-   at exact wall-clock 1.0x speed (hybrid Windows-accurate pacer).
+   for Simulator (3 tracks), Recorded Video, or Live WiFi FPV RC Car
+   (Manual with Watchdog + optional Real-Time Vision Overlay, or Autonomous
+   with 40% safety speed cap).
 2. Disk Writer: Dedicated background Queue thread for MP4/CSV logging so
    video encoding never stalls the live loop.
 3. Consumer: Non-blocking async `/video_feed` StreamingResponse yielding
@@ -31,24 +34,40 @@ from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 import numpy as np
 from pydantic import BaseModel
 
+from src.hardware import CarController, VideoStream
 from src.simulator import LabTrackEnvironment, RCVehicle, TrackEnvironment, WhiteLabTrackEnvironment
 from src.vision_core import LaneController
 
-
 RUN_DIR = Path("runs/web_run")
 DATA_DIR = Path("data")
-ALLOWED_ARTIFACTS = {"telemetry.csv", "overlay.mp4", "raw.mp4"}
+ALLOWED_ARTIFACTS = {"telemetry.csv", "overlay.mp4", "raw.mp4", "snapshot.jpg"}
+VALID_STATIC_MODES = {
+    "simulator",
+    "simulator:lab",
+    "simulator:original",
+    "simulator:white",
+    "live:manual",
+    "live:auto",
+}
+LIVE_SPEED_CAP = 40.0
+MANUAL_WATCHDOG_S = 0.35
 
-# Global atomic frame buffer (Producer writes, Consumer reads without locking)
+# Global latest JPEG frame (Consumer reads this without blocking Producer)
 latest_jpeg_frame: Optional[bytes] = None
 
-# Shared state read/written across ASGI endpoints and background thread
+# Thread synchronization & run state
 _state_lock = threading.Lock()
 _stop_event = threading.Event()
 _worker_thread: Optional[threading.Thread] = None
+_active_car: Optional[CarController] = None
+
+_manual_throttle: float = 0.0
+_manual_steering: float = 50.0
+_manual_cmd_ts: float = 0.0
 
 _state: dict = {
     "running": False,
+    "paused": False,
     "mode": "simulator",
     "wheel": 50.0,
     "speed": 0.0,
@@ -57,20 +76,24 @@ _state: dict = {
     "elapsed_s": 0.0,
     "fps": 0.0,
     "frame": 0,
+    "show_overlay": True,
+    "record_live": True,
+    "speed_cap": LIVE_SPEED_CAP,
+    "rtsp_status": "",
 }
 
 
-def _make_standby_jpeg() -> bytes:
+def _make_standby_jpeg(text: str = "READY - PRESS START") -> bytes:
     """Create a clean standby JPEG frame."""
     img = np.zeros((360, 640, 3), dtype=np.uint8)
     img[:, :] = (24, 28, 36)
     cv2.putText(
         img,
-        "READY - PRESS START RACE",
-        (115, 185),
+        text,
+        (145, 188),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.85,
-        (0, 230, 140),
+        (180, 210, 240),
         2,
         cv2.LINE_AA,
     )
@@ -82,6 +105,7 @@ latest_jpeg_frame = _make_standby_jpeg()
 
 
 def _list_videos() -> list[str]:
+    """List available .mp4 files in data/."""
     if not DATA_DIR.exists():
         return []
     return sorted(Path(p).name for p in glob.glob(str(DATA_DIR / "*.mp4")))
@@ -91,19 +115,27 @@ _cached_videos: list[str] = _list_videos()
 
 
 class ModeRequest(BaseModel):
-    """Payload for switching source mode."""
-
     mode: str
 
 
+class OptionsRequest(BaseModel):
+    show_overlay: Optional[bool] = None
+    record_live: Optional[bool] = None
+
+
+class ManualCmdRequest(BaseModel):
+    throttle: float
+    steering: float
+
+
 def _pace_until(target_time: float) -> None:
-    """Wait until target_time accurately even with Windows 15.6ms sleep ticks."""
+    """Windows-accurate hybrid sleep so 1.0x pacing stays locked to 30 FPS."""
     while True:
         remaining = target_time - time.perf_counter()
         if remaining <= 0.0:
-            return
-        if remaining > 0.018:
-            time.sleep(remaining - 0.016)
+            break
+        if remaining > 0.015:
+            time.sleep(0.005)
         else:
             time.sleep(0)
 
@@ -166,8 +198,159 @@ def _disk_writer_worker(
             csv_writer.writerow([f"{t_val:.4f}", idx, f"{wheel:.2f}", f"{speed:.2f}"])
 
 
+def _stop_io_worker(
+    log_q: queue.Queue,
+    io_thread: Optional[threading.Thread],
+    raw_writer: Optional[cv2.VideoWriter],
+    overlay_writer: Optional[cv2.VideoWriter],
+) -> None:
+    """Safely flush and close background video/CSV writers without deadlocking."""
+    if io_thread is not None:
+        try:
+            log_q.put(None, timeout=1.0)
+        except queue.Full:
+            pass
+        io_thread.join(timeout=5.0)
+    if raw_writer is not None:
+        raw_writer.release()
+    if overlay_writer is not None:
+        overlay_writer.release()
+
+
+def _run_live_car_loop(mode: str, controller: LaneController) -> None:
+    """Live WiFi FPV RC car loop for both Manual (with Watchdog) and Autonomous (40% cap)."""
+    global latest_jpeg_frame, _active_car
+
+    with _state_lock:
+        record_live = bool(_state["record_live"])
+        _state["rtsp_status"] = "CONNECTING"
+
+    latest_jpeg_frame = _make_standby_jpeg("CONNECTING TO CAR WIFI...")
+
+    log_q: queue.Queue = queue.Queue(maxsize=120)
+    raw_writer: Optional[cv2.VideoWriter] = None
+    overlay_writer: Optional[cv2.VideoWriter] = None
+    io_thread: Optional[threading.Thread] = None
+
+    if record_live:
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        raw_writer = cv2.VideoWriter(str(RUN_DIR / "raw.mp4"), fourcc, 25.0, (640, 360))
+        overlay_writer = cv2.VideoWriter(str(RUN_DIR / "overlay.mp4"), fourcc, 25.0, (640, 360))
+        io_thread = threading.Thread(
+            target=_disk_writer_worker,
+            args=(log_q, raw_writer, overlay_writer, RUN_DIR / "telemetry.csv"),
+            daemon=True,
+        )
+        io_thread.start()
+
+    try:
+        with CarController() as car, VideoStream(width=640, height=360) as stream:
+            with _state_lock:
+                _active_car = car
+
+            last_id = 0
+            step = 0
+            t_start = time.perf_counter()
+            last_frame_t = t_start
+            fps_t0 = t_start
+            fps_frames = 0
+            measured_fps = 0.0
+
+            while not _stop_event.is_set():
+                now = time.perf_counter()
+                with _state_lock:
+                    show_overlay = bool(_state["show_overlay"])
+                    m_throttle = _manual_throttle
+                    m_steering = _manual_steering
+                    m_ts = _manual_cmd_ts
+
+                # Enforce browser watchdog immediately in manual mode even if no new frame arrived
+                if mode == "live:manual":
+                    if (now - m_ts) > MANUAL_WATCHDOG_S:
+                        m_throttle = 0.0
+                        m_steering = 50.0
+                    car.drive(throttle_pct=m_throttle, steering_pct=m_steering)
+
+                pkt = stream.get_latest_packet()
+                if pkt is None or pkt.frame_id == last_id:
+                    time.sleep(0.005)
+                    continue
+
+                last_id = pkt.frame_id
+                dt = max(0.01, min(0.15, now - last_frame_t))
+                last_frame_t = now
+                raw_frame = pkt.frame
+
+                if mode == "live:auto":
+                    res = controller.process_frame(raw_frame, dt=dt, draw_overlay=True)
+                    cmd_speed = min(res.speed, LIVE_SPEED_CAP)
+                    cmd_wheel = res.wheel
+                    car.drive(throttle_pct=cmd_speed, steering_pct=cmd_wheel)
+                    vis_frame = res.overlay_frame
+                    cv2.putText(
+                        vis_frame,
+                        f"LIVE AUTO | CAP {int(LIVE_SPEED_CAP)}% | OUT {cmd_speed:.0f}%",
+                        (12, 52),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.55,
+                        (0, 220, 255),
+                        2,
+                        cv2.LINE_AA,
+                    )
+                else:
+                    cmd_speed = m_throttle
+                    cmd_wheel = m_steering
+                    if show_overlay:
+                        res = controller.process_frame(raw_frame, dt=dt, draw_overlay=True)
+                        vis_frame = res.overlay_frame
+                    else:
+                        vis_frame = raw_frame.copy()
+                    cv2.putText(
+                        vis_frame,
+                        f"LIVE MANUAL | THR {cmd_speed:+.0f}% | STR {cmd_wheel:.0f}%",
+                        (12, 52),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.55,
+                        (100, 255, 160),
+                        2,
+                        cv2.LINE_AA,
+                    )
+
+                ok_enc, buf = cv2.imencode(".jpg", vis_frame, [cv2.IMWRITE_JPEG_QUALITY, 68])
+                if ok_enc:
+                    latest_jpeg_frame = buf.tobytes()
+
+                if record_live and not log_q.full():
+                    log_q.put((now - t_start, step, cmd_wheel, cmd_speed, raw_frame, vis_frame.copy()))
+
+                fps_frames += 1
+                if now - fps_t0 >= 0.5:
+                    measured_fps = fps_frames / (now - fps_t0)
+                    fps_t0 = now
+                    fps_frames = 0
+
+                with _state_lock:
+                    _state["wheel"] = round(cmd_wheel, 1)
+                    _state["speed"] = round(cmd_speed, 1)
+                    _state["elapsed_s"] = round(now - t_start, 1)
+                    _state["fps"] = round(measured_fps, 1)
+                    _state["frame"] = step
+                    _state["rtsp_status"] = f"LIVE ({pkt.age_ms:.0f}ms)"
+
+                step += 1
+    except Exception as exc:
+        latest_jpeg_frame = _make_standby_jpeg("CAR CONNECTION ERROR")
+        with _state_lock:
+            _state["rtsp_status"] = f"ERROR: {type(exc).__name__}"
+    finally:
+        with _state_lock:
+            _active_car = None
+            _state["rtsp_status"] = ""
+        _stop_io_worker(log_q, io_thread, raw_writer, overlay_writer)
+
+
 def run_simulation_loop() -> None:
-    """Background Producer: runs simulator or video at exact 1.0x real-time speed."""
+    """Background Producer: runs simulator, recorded video, or live WiFi FPV car."""
     global latest_jpeg_frame
 
     RUN_DIR.mkdir(parents=True, exist_ok=True)
@@ -175,6 +358,13 @@ def run_simulation_loop() -> None:
 
     with _state_lock:
         mode = _state["mode"]
+
+    if mode in ("live:manual", "live:auto"):
+        _run_live_car_loop(mode, controller)
+        with _state_lock:
+            _state["running"] = False
+            _state["paused"] = False
+        return
 
     log_q: queue.Queue = queue.Queue(maxsize=120)
 
@@ -195,7 +385,7 @@ def run_simulation_loop() -> None:
             str(RUN_DIR / "raw.mp4"), fourcc, fps, (env.fpv_width, env.fpv_height)
         )
         overlay_writer = cv2.VideoWriter(
-            str(RUN_DIR / "overlay.mp4"), fourcc, fps, (env.fpv_width, env.fpv_height)
+            str(RUN_DIR / "overlay.mp4"), fourcc, fps, (640, 360)
         )
         io_thread = threading.Thread(
             target=_disk_writer_worker,
@@ -212,6 +402,13 @@ def run_simulation_loop() -> None:
         measured_fps = 30.0
 
         while not _stop_event.is_set():
+            with _state_lock:
+                paused = bool(_state["paused"])
+            if paused:
+                time.sleep(0.03)
+                next_tick = time.perf_counter()
+                continue
+
             fpv = env.render_fpv(car.x, car.y, car.theta)
             res = controller.process_frame(fpv, dt=dt, draw_overlay=True)
             car.update(res.wheel, res.speed, dt)
@@ -244,19 +441,13 @@ def run_simulation_loop() -> None:
                 _state["speed"] = round(res.speed, 1)
                 _state["laps"] = laps
                 _state["off_track"] = env.off_track_events
-                _state["elapsed_s"] = round(now - t_start, 1)
+                _state["elapsed_s"] = round(step * dt, 1)
                 _state["fps"] = round(measured_fps, 1)
                 _state["frame"] = step
 
             step += 1
 
-        try:
-            log_q.put(None, timeout=1.0)
-        except queue.Full:
-            pass
-        io_thread.join(timeout=5.0)
-        raw_writer.release()
-        overlay_writer.release()
+        _stop_io_worker(log_q, io_thread, raw_writer, overlay_writer)
     else:
         vid_name = mode.split(":", 1)[1]
         vid_path = DATA_DIR / vid_name
@@ -287,6 +478,13 @@ def run_simulation_loop() -> None:
             measured_fps = fps
 
             while not _stop_event.is_set():
+                with _state_lock:
+                    paused = bool(_state["paused"])
+                if paused:
+                    time.sleep(0.03)
+                    next_tick = time.perf_counter()
+                    continue
+
                 ok_read, frame = cap.read()
                 if not ok_read:
                     break
@@ -317,25 +515,21 @@ def run_simulation_loop() -> None:
                     _state["wheel"] = round(res.wheel, 1)
                     _state["speed"] = round(res.speed, 1)
                     _state["laps"] = 0
-                    _state["elapsed_s"] = round(now - t_start, 1)
+                    _state["elapsed_s"] = round(step * dt, 1)
                     _state["fps"] = round(measured_fps, 1)
                     _state["frame"] = step
 
                 step += 1
 
             cap.release()
-            try:
-                log_q.put(None, timeout=1.0)
-            except queue.Full:
-                pass
-            io_thread.join(timeout=5.0)
-            overlay_writer.release()
+            _stop_io_worker(log_q, io_thread, None, overlay_writer)
 
     with _state_lock:
         _state["running"] = False
+        _state["paused"] = False
 
 
-app = FastAPI(title="Autonomous RC Control — KISS Dashboard", version="1.2.0")
+app = FastAPI(title="Autonomous RC Control — KISS Dashboard", version="1.3.0")
 
 
 DASHBOARD_HTML = """<!DOCTYPE html>
@@ -352,6 +546,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       --text: #eef2f7;
       --muted: #8b98ad;
       --accent: #10b981;
+      --warn: #f59e0b;
       --danger: #ef4444;
       --primary: #3b82f6;
     }
@@ -369,6 +564,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       justify-content: space-between;
       align-items: center;
       margin-bottom: 12px;
+      gap: 8px;
     }
     h1 { font-size: 1.15rem; font-weight: 600; letter-spacing: 0.2px; }
     .badge {
@@ -380,6 +576,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       border: 1px solid var(--border);
     }
     .badge.live { background: rgba(16,185,129,0.16); color: var(--accent); border-color: var(--accent); }
+    .badge.paused { background: rgba(245,158,11,0.16); color: var(--warn); border-color: var(--warn); }
     .tabs { display: flex; gap: 8px; margin-bottom: 12px; }
     .tab-btn {
       flex: 1;
@@ -405,7 +602,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     .video-box img { width: 100%; height: 100%; object-fit: contain; display: block; }
     .telemetry {
       display: grid;
-      grid-template-columns: repeat(4, 1fr);
+      grid-template-columns: repeat(5, 1fr);
       gap: 8px;
       margin-bottom: 12px;
     }
@@ -413,11 +610,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       background: var(--card);
       border: 1px solid var(--border);
       border-radius: 10px;
-      padding: 10px 8px;
+      padding: 10px 6px;
       text-align: center;
     }
-    .stat .label { font-size: 0.72rem; color: var(--muted); text-transform: uppercase; }
-    .stat .val { font-size: 1.15rem; font-weight: 700; margin-top: 2px; }
+    .stat .label { font-size: 0.7rem; color: var(--muted); text-transform: uppercase; }
+    .stat .val { font-size: 1.05rem; font-weight: 700; margin-top: 2px; }
     .controls {
       background: var(--card);
       border: 1px solid var(--border);
@@ -436,20 +633,65 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       color: var(--text);
       font-size: 0.95rem;
     }
-    .btn-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .btn-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
     .btn {
-      padding: 15px 12px;
+      padding: 13px 10px;
       border: none;
       border-radius: 10px;
-      font-size: 1rem;
+      font-size: 0.92rem;
       font-weight: 700;
       cursor: pointer;
       color: #fff;
       touch-action: manipulation;
     }
     .btn-start { background: var(--accent); }
+    .btn-pause { background: var(--warn); color: #111827; }
     .btn-stop { background: var(--danger); }
+    .btn-snap { background: var(--primary); }
+    .btn-estop { background: #b91c1c; width: 100%; padding: 14px; font-size: 1rem; letter-spacing: 0.5px; }
     .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .options-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      align-items: center;
+      font-size: 0.88rem;
+      color: var(--muted);
+      padding-top: 4px;
+    }
+    .options-bar label { display: flex; align-items: center; gap: 6px; cursor: pointer; color: var(--text); }
+    .cap-pill {
+      margin-left: auto;
+      font-size: 0.78rem;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: rgba(245,158,11,0.16);
+      color: var(--warn);
+      border: 1px solid var(--warn);
+    }
+    .manual-pad {
+      display: none;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+      padding-top: 8px;
+      border-top: 1px solid var(--border);
+    }
+    .pad-row { display: flex; gap: 8px; }
+    .pad-btn {
+      width: 72px;
+      height: 54px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: #232c3d;
+      color: #fff;
+      font-size: 1.1rem;
+      font-weight: 700;
+      user-select: none;
+      touch-action: none;
+      cursor: pointer;
+    }
+    .pad-btn.active { background: var(--primary); border-color: var(--primary); }
     .dl-list { display: flex; flex-direction: column; gap: 10px; }
     .dl-card {
       background: var(--card);
@@ -470,6 +712,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       font-size: 0.9rem;
     }
     .dl-link.disabled { background: #263042; color: var(--muted); pointer-events: none; }
+    .toast { font-size: 0.82rem; color: var(--accent); min-height: 18px; text-align: center; }
   </style>
 </head>
 <body>
@@ -499,9 +742,32 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <div class="controls">
       <select id="modeSelect" onchange="changeMode()"></select>
       <div class="btn-row">
-        <button id="btnStart" class="btn btn-start" onclick="startRace()">Start Race</button>
-        <button id="btnStop" class="btn btn-stop" onclick="stopRace()">Stop Race</button>
+        <button id="btnStart" class="btn btn-start" onclick="startRace()">Start</button>
+        <button id="btnPause" class="btn btn-pause" onclick="togglePause()">Pause</button>
+        <button id="btnStop" class="btn btn-stop" onclick="stopRace()">Stop</button>
+        <button id="btnSnap" class="btn btn-snap" onclick="takeSnapshot()">Snapshot</button>
       </div>
+
+      <div id="liveOptions" class="options-bar" style="display:none;">
+        <label><input type="checkbox" id="chkOverlay" checked onchange="updateOptions()" /> Real-Time Vision Overlay</label>
+        <label><input type="checkbox" id="chkRecord" checked onchange="updateOptions()" /> Record Video</label>
+        <span class="cap-pill">Speed Cap: 40%</span>
+      </div>
+
+      <button id="btnEstop" class="btn btn-estop" style="display:none;" onclick="emergencyStop()">EMERGENCY STOP (SPACE)</button>
+
+      <div id="manualPad" class="manual-pad">
+        <small style="color:var(--muted)">Hold W/A/S/D or touch buttons (auto-stops on release / focus loss)</small>
+        <div class="pad-row">
+          <button class="pad-btn" data-key="w">▲ W</button>
+        </div>
+        <div class="pad-row">
+          <button class="pad-btn" data-key="a">◀ A</button>
+          <button class="pad-btn" data-key="s">▼ S</button>
+          <button class="pad-btn" data-key="d">▶ D</button>
+        </div>
+      </div>
+      <div id="toast" class="toast"></div>
     </div>
   </div>
 
@@ -519,10 +785,18 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <div><strong>raw.mp4</strong><br><small style="color:var(--muted)">Original FPV Feed</small></div>
         <a id="dlRaw" class="dl-link disabled" href="/download/raw.mp4">Download</a>
       </div>
+      <div class="dl-card">
+        <div><strong>snapshot.jpg</strong><br><small style="color:var(--muted)">Latest Captured Frame</small></div>
+        <a id="dlSnap" class="dl-link disabled" href="/download/snapshot.jpg">Download</a>
+      </div>
     </div>
   </div>
 
   <script>
+    let activeMode = 'simulator';
+    let isRunning = false;
+    const heldKeys = new Set();
+
     function showTab(name, btn) {
       document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
       document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
@@ -530,12 +804,32 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       btn.classList.add('active');
     }
 
+    function showToast(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      setTimeout(() => { if (el.textContent === msg) el.textContent = ''; }, 2500);
+    }
+
     async function changeMode() {
       const mode = document.getElementById('modeSelect').value;
+      activeMode = mode;
+      heldKeys.clear();
       await fetch('/api/mode', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ mode })
+      });
+      refreshStatus();
+    }
+
+    async function updateOptions() {
+      await fetch('/api/options', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          show_overlay: document.getElementById('chkOverlay').checked,
+          record_live: document.getElementById('chkRecord').checked
+        })
       });
     }
 
@@ -544,29 +838,137 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       refreshStatus();
     }
 
+    async function togglePause() {
+      await fetch('/api/pause', { method: 'POST' });
+      refreshStatus();
+    }
+
     async function stopRace() {
+      heldKeys.clear();
       await fetch('/api/stop', { method: 'POST' });
       refreshStatus();
     }
 
+    async function emergencyStop() {
+      heldKeys.clear();
+      await fetch('/api/emergency_stop', { method: 'POST' });
+      showToast('EMERGENCY STOP TRIGGERED');
+      refreshStatus();
+    }
+
+    async function takeSnapshot() {
+      const res = await fetch('/api/snapshot', { method: 'POST' });
+      const data = await res.json();
+      if (data.ok) {
+        showToast('Snapshot saved! Downloading snapshot.jpg...');
+        const a = document.createElement('a');
+        a.href = data.url + '?t=' + Date.now();
+        a.download = 'snapshot.jpg';
+        a.click();
+        refreshStatus();
+      }
+    }
+
+    function computeManualCmd() {
+      let throttle = 0.0;
+      let steering = 50.0;
+      if (heldKeys.has('w')) throttle += 40.0;
+      if (heldKeys.has('s')) throttle -= 40.0;
+      if (heldKeys.has('a')) steering -= 50.0;
+      if (heldKeys.has('d')) steering += 50.0;
+      return { throttle, steering };
+    }
+
+    async function sendManualHeartbeat() {
+      if (!isRunning || activeMode !== 'live:manual') return;
+      const cmd = computeManualCmd();
+      try {
+        await fetch('/api/manual', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(cmd)
+        });
+      } catch (e) {}
+    }
+
+    function mapKey(k) {
+      const low = k.toLowerCase();
+      if (low === 'w' || low === 'arrowup' || k === "'") return 'w';
+      if (low === 's' || low === 'arrowdown' || k === 'ד') return 's';
+      if (low === 'a' || low === 'arrowleft' || k === 'ש') return 'a';
+      if (low === 'd' || low === 'arrowright' || k === 'ג') return 'd';
+      return null;
+    }
+
+    window.addEventListener('keydown', (e) => {
+      if (e.code === 'Space' && isRunning && activeMode.startsWith('live:')) {
+        e.preventDefault();
+        emergencyStop();
+        return;
+      }
+      if (!isRunning || activeMode !== 'live:manual') return;
+      const mk = mapKey(e.key);
+      if (mk) {
+        e.preventDefault();
+        if (!heldKeys.has(mk)) {
+          heldKeys.add(mk);
+          sendManualHeartbeat();
+        }
+      }
+    });
+
+    window.addEventListener('keyup', (e) => {
+      const mk = mapKey(e.key);
+      if (mk && heldKeys.has(mk)) {
+        heldKeys.delete(mk);
+        sendManualHeartbeat();
+      }
+    });
+
+    window.addEventListener('blur', () => {
+      if (heldKeys.size > 0) {
+        heldKeys.clear();
+        sendManualHeartbeat();
+      }
+    });
+
+    document.querySelectorAll('.pad-btn').forEach(btn => {
+      const k = btn.dataset.key;
+      btn.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        btn.classList.add('active');
+        heldKeys.add(k);
+        sendManualHeartbeat();
+      });
+      const release = () => {
+        btn.classList.remove('active');
+        heldKeys.delete(k);
+        sendManualHeartbeat();
+      };
+      btn.addEventListener('pointerup', release);
+      btn.addEventListener('pointerleave', release);
+      btn.addEventListener('pointercancel', release);
+    });
+
     function syncModes(videos, currentMode) {
       const sel = document.getElementById('modeSelect');
-        const expected = ['simulator', 'simulator:original', 'simulator:white', ...videos.map(v => 'video:' + v)];
-        const existing = Array.from(sel.options).map(o => o.value);
-        if (JSON.stringify(expected) !== JSON.stringify(existing)) {
-          sel.innerHTML = '';
-          const simLabOpt = document.createElement('option');
-          simLabOpt.value = 'simulator';
-          simLabOpt.textContent = 'Mode: FPV Simulator (Lab Mat)';
-          sel.appendChild(simLabOpt);
-          const simOrigOpt = document.createElement('option');
-          simOrigOpt.value = 'simulator:original';
-          simOrigOpt.textContent = 'Mode: FPV Simulator (Original Track)';
-          sel.appendChild(simOrigOpt);
-          const simWhiteOpt = document.createElement('option');
-          simWhiteOpt.value = 'simulator:white';
-          simWhiteOpt.textContent = 'Mode: FPV Simulator (Track 3 - White/Black)';
-          sel.appendChild(simWhiteOpt);
+      const staticOpts = [
+        ['simulator', 'Mode: FPV Simulator (Lab Mat)'],
+        ['simulator:original', 'Mode: FPV Simulator (Original Track)'],
+        ['simulator:white', 'Mode: FPV Simulator (Track 3 - White/Black)'],
+        ['live:manual', 'Mode: Live RC Car — Manual (WiFi FPV)'],
+        ['live:auto', 'Mode: Live RC Car — Autonomous (WiFi FPV, 40% Cap)']
+      ];
+      const expected = [...staticOpts.map(o => o[0]), ...videos.map(v => 'video:' + v)];
+      const existing = Array.from(sel.options).map(o => o.value);
+      if (JSON.stringify(expected) !== JSON.stringify(existing)) {
+        sel.innerHTML = '';
+        staticOpts.forEach(([val, txt]) => {
+          const opt = document.createElement('option');
+          opt.value = val;
+          opt.textContent = txt;
+          sel.appendChild(opt);
+        });
         videos.forEach(v => {
           const opt = document.createElement('option');
           opt.value = 'video:' + v;
@@ -581,29 +983,54 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       try {
         const res = await fetch('/api/status');
         const data = await res.json();
+        activeMode = data.mode;
+        isRunning = data.running;
+
         document.getElementById('vWheel').textContent = data.wheel + '%';
         document.getElementById('vSpeed').textContent = data.speed + '%';
         document.getElementById('vLaps').textContent = data.laps;
         document.getElementById('vOffTrack').textContent = data.off_track ?? 0;
         document.getElementById('vTime').textContent = data.elapsed_s.toFixed(1) + 's';
 
+        const isLive = data.mode.startsWith('live:');
         const badge = document.getElementById('statusBadge');
-        badge.textContent = data.running ? ('LIVE ' + data.fps.toFixed(0) + ' FPS') : 'STANDBY';
-        badge.className = data.running ? 'badge live' : 'badge';
+        if (data.running && data.paused) {
+          badge.textContent = 'PAUSED';
+          badge.className = 'badge paused';
+        } else if (data.running) {
+          const extra = data.rtsp_status ? (' | ' + data.rtsp_status) : '';
+          badge.textContent = 'LIVE ' + data.fps.toFixed(0) + ' FPS' + extra;
+          badge.className = 'badge live';
+        } else {
+          badge.textContent = 'STANDBY';
+          badge.className = 'badge';
+        }
 
         document.getElementById('btnStart').disabled = data.running;
         document.getElementById('btnStop').disabled = !data.running;
+        document.getElementById('btnPause').disabled = !data.running || isLive;
+        document.getElementById('btnPause').textContent = data.paused ? 'Resume' : 'Pause';
+
+        document.getElementById('liveOptions').style.display = isLive ? 'flex' : 'none';
+        document.getElementById('btnEstop').style.display = isLive ? 'block' : 'none';
+        document.getElementById('manualPad').style.display = (data.mode === 'live:manual') ? 'flex' : 'none';
+        document.getElementById('chkOverlay').checked = !!data.show_overlay;
+        document.getElementById('chkRecord').checked = !!data.record_live;
+        document.getElementById('chkRecord').disabled = data.running;
+
         syncModes(data.available_videos || [], data.mode);
 
         const art = data.artifacts || {};
-        document.getElementById('dlCsv').classList.toggle('disabled', !art['telemetry.csv']);
-        document.getElementById('dlOverlay').classList.toggle('disabled', !art['overlay.mp4']);
-        document.getElementById('dlRaw').classList.toggle('disabled', !art['raw.mp4']);
-      } catch (_) {}
+        document.getElementById('dlCsv').className = art['telemetry.csv'] ? 'dl-link' : 'dl-link disabled';
+        document.getElementById('dlOverlay').className = art['overlay.mp4'] ? 'dl-link' : 'dl-link disabled';
+        document.getElementById('dlRaw').className = art['raw.mp4'] ? 'dl-link' : 'dl-link disabled';
+        document.getElementById('dlSnap').className = art['snapshot.jpg'] ? 'dl-link' : 'dl-link disabled';
+      } catch (e) {}
     }
 
+    setInterval(refreshStatus, 500);
+    setInterval(sendManualHeartbeat, 100);
     refreshStatus();
-    setInterval(refreshStatus, 250);
   </script>
 </body>
 </html>
@@ -612,13 +1039,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
 @app.get("/", response_class=HTMLResponse)
 async def index() -> HTMLResponse:
-    """Serve the minimalist smartphone-friendly KISS dashboard."""
-    return HTMLResponse(DASHBOARD_HTML)
+    """Serve the single-file KISS web dashboard."""
+    return HTMLResponse(content=DASHBOARD_HTML)
 
 
 @app.get("/video_feed")
 async def video_feed() -> StreamingResponse:
-    """Non-blocking MJPEG consumer reading global `latest_jpeg_frame`."""
+    """Non-blocking MJPEG Consumer streaming `latest_jpeg_frame`."""
     async def frame_generator() -> AsyncGenerator[bytes, None]:
         while True:
             frame_bytes = latest_jpeg_frame
@@ -637,12 +1064,12 @@ async def video_feed() -> StreamingResponse:
 
 @app.get("/api/status")
 async def api_status() -> dict:
-    """Return live telemetry, run state, and artifact readiness."""
+    """Return live telemetry, run status, available videos, and downloadable artifacts."""
     with _state_lock:
         snapshot = dict(_state)
     snapshot["available_videos"] = _cached_videos
     snapshot["artifacts"] = {
-        name: (RUN_DIR / name).exists() and not snapshot["running"]
+        name: (RUN_DIR / name).exists() and (name == "snapshot.jpg" or not snapshot["running"])
         for name in ALLOWED_ARTIFACTS
     }
     return snapshot
@@ -650,10 +1077,10 @@ async def api_status() -> dict:
 
 @app.post("/api/mode")
 async def api_set_mode(req: ModeRequest) -> dict:
-    """Switch between Simulator Mode and Recorded Video Mode."""
+    """Switch between Simulator tracks, Live RC Car modes, and Recorded Video Mode."""
     global _cached_videos
     _cached_videos = _list_videos()
-    if req.mode not in ("simulator", "simulator:lab", "simulator:original", "simulator:white"):
+    if req.mode not in VALID_STATIC_MODES:
         if not req.mode.startswith("video:"):
             raise HTTPException(status_code=400, detail="Invalid mode")
         vid_name = req.mode.split(":", 1)[1]
@@ -666,15 +1093,68 @@ async def api_set_mode(req: ModeRequest) -> dict:
     return {"ok": True, "mode": req.mode}
 
 
+@app.post("/api/options")
+async def api_set_options(req: OptionsRequest) -> dict:
+    """Toggle real-time vision overlay and hardware video recording."""
+    with _state_lock:
+        if req.show_overlay is not None:
+            _state["show_overlay"] = bool(req.show_overlay)
+        if req.record_live is not None and not _state["running"]:
+            _state["record_live"] = bool(req.record_live)
+        return {
+            "ok": True,
+            "show_overlay": _state["show_overlay"],
+            "record_live": _state["record_live"],
+        }
+
+
+@app.post("/api/manual")
+async def api_manual_cmd(req: ManualCmdRequest) -> dict:
+    """Update manual throttle/steering command and refresh browser watchdog timestamp."""
+    global _manual_throttle, _manual_steering, _manual_cmd_ts
+    thr = float(np.clip(req.throttle, -LIVE_SPEED_CAP, LIVE_SPEED_CAP))
+    steer = float(np.clip(req.steering, 0.0, 100.0))
+    with _state_lock:
+        _manual_throttle = thr
+        _manual_steering = steer
+        _manual_cmd_ts = time.perf_counter()
+    return {"ok": True, "throttle": thr, "steering": steer}
+
+
+@app.post("/api/pause")
+async def api_pause() -> dict:
+    """Toggle pause state in Simulator or Recorded Video mode."""
+    with _state_lock:
+        if _state["running"] and not _state["mode"].startswith("live:"):
+            _state["paused"] = not _state["paused"]
+        return {"ok": True, "paused": _state["paused"]}
+
+
+@app.post("/api/snapshot")
+async def api_snapshot() -> dict:
+    """Save the current live frame as snapshot.jpg for immediate download."""
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
+    frame_bytes = latest_jpeg_frame
+    if not frame_bytes:
+        raise HTTPException(status_code=404, detail="No frame available yet")
+    snap_path = RUN_DIR / "snapshot.jpg"
+    snap_path.write_bytes(frame_bytes)
+    return {"ok": True, "url": "/download/snapshot.jpg"}
+
+
 @app.post("/api/start")
 async def api_start() -> dict:
     """Start the background Producer thread."""
-    global _worker_thread
+    global _worker_thread, _manual_throttle, _manual_steering, _manual_cmd_ts
     with _state_lock:
         if _state["running"]:
             return {"ok": True, "running": True}
         _stop_event.clear()
+        _manual_throttle = 0.0
+        _manual_steering = 50.0
+        _manual_cmd_ts = 0.0
         _state["running"] = True
+        _state["paused"] = False
         _state["laps"] = 0
         _state["off_track"] = 0
         _state["elapsed_s"] = 0.0
@@ -695,13 +1175,24 @@ async def api_stop() -> dict:
         await asyncio.to_thread(_worker_thread.join, 3.0)
     with _state_lock:
         _state["running"] = False
+        _state["paused"] = False
         _worker_thread = None
     return {"ok": True, "running": False}
 
 
+@app.post("/api/emergency_stop")
+async def api_emergency_stop() -> dict:
+    """Immediately command hardware emergency stop and halt the producer loop."""
+    with _state_lock:
+        car = _active_car
+    if car is not None:
+        await asyncio.to_thread(car.emergency_stop)
+    return await api_stop()
+
+
 @app.get("/download/{filename}")
 async def download_artifact(filename: str) -> FileResponse:
-    """Download telemetry.csv, overlay.mp4, or raw.mp4 from the latest run."""
+    """Download telemetry.csv, overlay.mp4, raw.mp4, or snapshot.jpg from the latest run."""
     if filename not in ALLOWED_ARTIFACTS:
         raise HTTPException(status_code=404, detail="Unknown artifact")
     path = RUN_DIR / filename

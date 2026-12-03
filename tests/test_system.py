@@ -219,6 +219,46 @@ class TestWebAPI(unittest.TestCase):
         self.assertEqual(client.get("/download/telemetry.csv").status_code, 200)
         self.assertEqual(client.get("/download/overlay.mp4").status_code, 200)
 
+    def test_pause_snapshot_options_and_live_modes(self) -> None:
+        client = TestClient(app)
+        self.assertEqual(client.post("/api/mode", json={"mode": "simulator:white"}).status_code, 200)
+        self.assertEqual(client.post("/api/start").status_code, 200)
+        time.sleep(0.3)
+
+        # Pause and verify frame freezes (allow 1 in-flight frame to finish)
+        r_pause = client.post("/api/pause")
+        self.assertEqual(r_pause.status_code, 200)
+        self.assertTrue(r_pause.json()["paused"])
+        time.sleep(0.08)
+        f1 = client.get("/api/status").json()["frame"]
+        time.sleep(0.2)
+        f2 = client.get("/api/status").json()["frame"]
+        self.assertEqual(f1, f2)
+
+        # Snapshot saves & downloads cleanly
+        r_snap = client.post("/api/snapshot")
+        self.assertEqual(r_snap.status_code, 200)
+        self.assertEqual(client.get("/download/snapshot.jpg").status_code, 200)
+
+        self.assertEqual(client.post("/api/stop").status_code, 200)
+
+        # Live options + manual 40% speed cap enforcement
+        r_opt = client.post("/api/options", json={"show_overlay": False, "record_live": False})
+        self.assertEqual(r_opt.status_code, 200)
+        self.assertFalse(r_opt.json()["show_overlay"])
+        self.assertFalse(r_opt.json()["record_live"])
+        client.post("/api/options", json={"show_overlay": True, "record_live": True})
+
+        r_man = client.post("/api/manual", json={"throttle": 95.0, "steering": 80.0})
+        self.assertEqual(r_man.status_code, 200)
+        self.assertEqual(r_man.json()["throttle"], 40.0)
+        self.assertEqual(r_man.json()["steering"], 80.0)
+
+        # Live modes accepted by /api/mode
+        self.assertEqual(client.post("/api/mode", json={"mode": "live:manual"}).status_code, 200)
+        self.assertEqual(client.post("/api/mode", json={"mode": "live:auto"}).status_code, 200)
+        self.assertEqual(client.post("/api/mode", json={"mode": "simulator"}).status_code, 200)
+
 
 if __name__ == "__main__":
     unittest.main()

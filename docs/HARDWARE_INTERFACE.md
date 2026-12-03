@@ -42,7 +42,9 @@
 
 ---
 
-## 3. Integration Pattern with `LaneController`
+## 3. Integration with `LaneController` & Web Dashboard
+
+* **Web Dashboard (`src/app.py`):** Exposes `live:manual` (`W/A/S/D` + touch pad, `350 ms` browser watchdog, toggleable real-time Vision Overlay) and `live:auto` (closed-loop `LaneController` with a `40%` safety speed cap, `SPACE` Emergency Stop, hardware recording, and `snapshot.jpg` capture).
 
 ```python
 from src.hardware import CarController, VideoStream

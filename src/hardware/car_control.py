@@ -1,0 +1,278 @@
+"""
+Core control layer for the WiFi FPV RC car.
+
+Provides a thread-safe `CarController` with normalized percentage/angle APIs:
+  - Throttle: -100.0 .. +100.0  (0 = stop, +100 = full forward, -100 = full reverse)
+  - Steering:    0.0 ..  100.0  (0 = full left, 50 = straight, 100 = full right)
+  - Steering angle: -max_steer_deg .. +max_steer_deg (default +/-30 deg)
+
+Commands are dispatched immediately over UDP on every update and continuously
+refreshed by a background heartbeat thread so the car never drops connection
+even if video processing or autonomous inference stalls.
+"""
+
+from __future__ import annotations
+
+import socket
+import threading
+import time
+from dataclasses import dataclass
+
+from src.hardware.car_config import CarConfig, DEFAULT_CONFIG
+
+
+def clamp(value: float, low: float, high: float) -> float:
+    return max(low, min(high, value))
+
+
+def steering_pct_to_deg(steering_pct: float, max_steer_deg: float) -> float:
+    """Convert normalized steering (0..100, 50=straight) to wheel angle in degrees."""
+    pct = clamp(float(steering_pct), 0.0, 100.0)
+    return ((pct - 50.0) / 50.0) * max_steer_deg
+
+
+def steering_deg_to_pct(deg: float, max_steer_deg: float) -> float:
+    """Convert wheel angle in degrees (-max..+max) to normalized steering (0..100)."""
+    if max_steer_deg <= 0:
+        raise ValueError("max_steer_deg must be positive")
+    clamped_deg = clamp(float(deg), -max_steer_deg, max_steer_deg)
+    return 50.0 + (clamped_deg / max_steer_deg) * 50.0
+
+
+def steering_pct_to_raw(steering_pct: float, config: CarConfig = DEFAULT_CONFIG) -> int:
+    """Map steering percentage (0..100, 50=center) to raw protocol byte (0..255)."""
+    pct = clamp(float(steering_pct), 0.0, 100.0)
+    if config.invert_steering:
+        pct = 100.0 - pct
+
+    if pct == 50.0:
+        raw = config.steering_raw_center
+    elif pct < 50.0:
+        ratio = pct / 50.0
+        raw = round(
+            config.steering_raw_min
+            + ratio * (config.steering_raw_center - config.steering_raw_min)
+        )
+    else:
+        ratio = (pct - 50.0) / 50.0
+        raw = round(
+            config.steering_raw_center
+            + ratio * (config.steering_raw_max - config.steering_raw_center)
+        )
+
+    return int(clamp(raw, 0, 255))
+
+
+def throttle_pct_to_raw(throttle_pct: float, config: CarConfig = DEFAULT_CONFIG) -> int:
+    """Map throttle percentage (-100..+100, 0=stop) to raw protocol byte (0..255)."""
+    pct = clamp(float(throttle_pct), -100.0, 100.0)
+    if config.invert_throttle:
+        pct = -pct
+
+    if pct == 0.0:
+        raw = config.throttle_raw_stop
+    elif pct > 0.0:
+        mag = pct / 100.0
+        start = min(
+            config.throttle_raw_stop + config.throttle_deadzone_raw,
+            config.throttle_raw_max,
+        )
+        raw = round(start + mag * (config.throttle_raw_max - start))
+    else:
+        mag = -pct / 100.0
+        start = max(
+            config.throttle_raw_stop - config.throttle_deadzone_raw,
+            config.throttle_raw_min,
+        )
+        raw = round(start - mag * (start - config.throttle_raw_min))
+
+    return int(clamp(raw, 0, 255))
+
+
+def build_packet(
+    raw_steering: int,
+    raw_throttle: int,
+    config: CarConfig = DEFAULT_CONFIG,
+) -> bytearray:
+    """Build a 16-byte UDP control packet with a freshly computed XOR checksum."""
+    steering_byte = int(clamp(raw_steering, 0, 255))
+    throttle_byte = int(clamp(raw_throttle, 0, 255))
+
+    packet = config.base_packet
+    packet[config.steering_byte_offset] = steering_byte
+    packet[config.throttle_byte_offset] = throttle_byte
+
+    checksum = 0
+    for offset in config.checksum_input_offsets:
+        checksum ^= packet[offset]
+    packet[config.checksum_byte_offset] = checksum
+
+    return packet
+
+
+@dataclass(frozen=True)
+class CarState:
+    """Immutable snapshot of the currently commanded car state."""
+
+    throttle_pct: float
+    steering_pct: float
+    steering_deg: float
+    raw_throttle: int
+    raw_steering: int
+
+
+class CarController:
+    """Thread-safe UDP controller with instant dispatch and background heartbeat."""
+
+    def __init__(
+        self,
+        config: CarConfig | None = None,
+        sock: socket.socket | None = None,
+    ) -> None:
+        self.config = config or DEFAULT_CONFIG
+        self._external_sock = sock is not None
+        self._sock: socket.socket | None = sock
+
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._heartbeat_thread: threading.Thread | None = None
+        self._running = False
+
+        self._throttle_pct: float = 0.0
+        self._steering_pct: float = 50.0
+        self._state = self._make_state(self._throttle_pct, self._steering_pct)
+
+    def _make_state(self, throttle_pct: float, steering_pct: float) -> CarState:
+        t_pct = clamp(float(throttle_pct), -100.0, 100.0)
+        s_pct = clamp(float(steering_pct), 0.0, 100.0)
+        return CarState(
+            throttle_pct=t_pct,
+            steering_pct=s_pct,
+            steering_deg=steering_pct_to_deg(s_pct, self.config.max_steer_deg),
+            raw_throttle=throttle_pct_to_raw(t_pct, self.config),
+            raw_steering=steering_pct_to_raw(s_pct, self.config),
+        )
+
+    def _send_unlocked(self, state: CarState) -> None:
+        if self._sock is None:
+            return
+        packet = build_packet(state.raw_steering, state.raw_throttle, self.config)
+        self._sock.sendto(packet, (self.config.car_ip, self.config.control_port))
+
+    def start(self) -> None:
+        """Open the UDP socket (if not injected) and start the heartbeat thread."""
+        with self._lock:
+            if self._running:
+                return
+            if self._sock is None:
+                self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self._stop_event.clear()
+            self._running = True
+            self._send_unlocked(self._state)
+
+            self._heartbeat_thread = threading.Thread(
+                target=self._heartbeat_loop,
+                name="CarControllerHeartbeat",
+                daemon=True,
+            )
+            self._heartbeat_thread.start()
+
+    def _heartbeat_loop(self) -> None:
+        interval = 1.0 / max(self.config.heartbeat_hz, 1.0)
+        while not self._stop_event.wait(interval):
+            with self._lock:
+                if not self._running:
+                    break
+                self._send_unlocked(self._state)
+
+    def drive(self, throttle_pct: float, steering_pct: float) -> CarState:
+        """Atomically set throttle (-100..+100) and steering (0..100) and send immediately."""
+        with self._lock:
+            self._state = self._make_state(throttle_pct, steering_pct)
+            self._throttle_pct = self._state.throttle_pct
+            self._steering_pct = self._state.steering_pct
+            self._send_unlocked(self._state)
+            return self._state
+
+    def drive_angle(self, throttle_pct: float, steering_deg: float) -> CarState:
+        """Atomically set throttle (-100..+100) and wheel angle in degrees, and send immediately."""
+        steering_pct = steering_deg_to_pct(steering_deg, self.config.max_steer_deg)
+        return self.drive(throttle_pct, steering_pct)
+
+    def set_throttle(self, throttle_pct: float) -> CarState:
+        """Set throttle (-100..+100), preserving current steering, and send immediately."""
+        with self._lock:
+            self._state = self._make_state(throttle_pct, self._steering_pct)
+            self._throttle_pct = self._state.throttle_pct
+            self._send_unlocked(self._state)
+            return self._state
+
+    def set_steering(self, steering_pct: float) -> CarState:
+        """Set steering (0..100, 50=straight), preserving current throttle, and send immediately."""
+        with self._lock:
+            self._state = self._make_state(self._throttle_pct, steering_pct)
+            self._steering_pct = self._state.steering_pct
+            self._send_unlocked(self._state)
+            return self._state
+
+    def set_steering_angle(self, deg: float) -> CarState:
+        """Set steering by wheel angle in degrees (-max_steer_deg..+max_steer_deg)."""
+        steering_pct = steering_deg_to_pct(deg, self.config.max_steer_deg)
+        return self.set_steering(steering_pct)
+
+    def center_steering(self) -> CarState:
+        """Center the wheels to 50% (0 deg) immediately."""
+        return self.set_steering(50.0)
+
+    def stop_throttle(self) -> CarState:
+        """Stop the motor (0% throttle) immediately while keeping steering unchanged."""
+        return self.set_throttle(0.0)
+
+    def emergency_stop(self) -> CarState:
+        """Immediately stop throttle and center steering, sending a safety burst of UDP packets."""
+        with self._lock:
+            self._state = self._make_state(0.0, 50.0)
+            self._throttle_pct = 0.0
+            self._steering_pct = 50.0
+            state = self._state
+
+        for i in range(self.config.emergency_stop_repeats):
+            with self._lock:
+                self._send_unlocked(state)
+            if i + 1 < self.config.emergency_stop_repeats:
+                time.sleep(self.config.emergency_stop_interval_s)
+
+        return state
+
+    def get_state(self) -> CarState:
+        """Return an immutable snapshot of the current commanded state."""
+        with self._lock:
+            return self._state
+
+    def stop(self) -> None:
+        """Stop the heartbeat thread, send a safety stop burst, and close the socket."""
+        with self._lock:
+            was_running = self._running
+            self._running = False
+            thread = self._heartbeat_thread
+            self._heartbeat_thread = None
+
+        self._stop_event.set()
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
+
+        if was_running:
+            self.emergency_stop()
+
+        with self._lock:
+            if self._sock is not None and not self._external_sock:
+                self._sock.close()
+                self._sock = None
+
+    def __enter__(self) -> CarController:
+        self.start()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.stop()
+

@@ -26,7 +26,10 @@ Given a continuous First-Person View (FPV) video feed from a mini RC car, implem
    * Tracks lap count (`laps`), off-track foul events (`off_track_events`), and off-track frames (`off_track_frames`).
 3. **KISS Web Application (`src/app.py`)**
    * Browser-based dashboard (desktop & smartphone friendly) to switch between the 3 simulator tracks and recorded `.mp4` videos in `data/`, view the live MJPEG overlay stream, monitor live telemetry (`Wheel`, `Speed`, `Laps`, `Off-Track`, `Time`), and download run artifacts (`raw.mp4`, `overlay.mp4`, `telemetry.csv`).
-4. **CLI Runners & Automated Tests**
+4. **Physical WiFi FPV Car Hardware Layer (`src/hardware/`, `manual_drive.py`)**
+   * Thread-safe 16-byte UDP controller (`40 Hz` heartbeat + instant dispatch + fail-safe stop) calibrated to `max_steer_deg = 30.0°` matching the simulator and vision core.
+   * Ultra-low-latency FFmpeg RTSP video stream (`~0.18–0.22 s`, zero-queue latest-frame slot, auto-reconnect) + standalone `manual_drive.py` Hold-to-Drive utility. See [docs/HARDWARE_INTERFACE.md](docs/HARDWARE_INTERFACE.md).
+5. **CLI Runners & Automated Tests**
    * `run_sim.py`: 60s closed-loop simulation runner (live GUI PiP window or `--headless`) exporting `raw.mp4`, `overlay.mp4`, and `telemetry.csv`.
    * `run_video.py`: Batch or single-file processor for recorded FPV `.mp4` videos in `data/`.
    * `tests/test_system.py`: 12 automated unit and FastAPI integration tests.
@@ -48,7 +51,10 @@ python run_sim.py --track white
 # 3. Process recorded FPV videos in data/
 python run_video.py --video data\4.mp4
 
-# 4. Run automated unit & integration tests
+# 4. Run manual WiFi FPV car control (when connected to the car's WiFi)
+python manual_drive.py
+
+# 5. Run automated unit & integration tests
 python -m unittest discover -s tests -v
 ```
 
@@ -62,14 +68,20 @@ python -m unittest discover -s tests -v
 ├── requirements.txt            # Minimal Python dependencies
 ├── run_sim.py                  # Closed-loop FPV simulator CLI runner (GUI / headless)
 ├── run_video.py                # Recorded FPV video overlay & telemetry exporter
+├── manual_drive.py             # Hold-to-Drive manual controller for the physical WiFi car
 ├── docs/
 │   ├── SRS.md                  # Software Requirements Specification
 │   ├── SIMULATION_REVIEW.md    # Technical review & simulator design
-│   └── TESTING_STRATEGY.md     # Testing pyramid & benchmark plan
+│   ├── TESTING_STRATEGY.md     # Testing pyramid & benchmark plan
+│   └── HARDWARE_INTERFACE.md   # WiFi FPV car UDP protocol, RTSP stream & calibration
 ├── src/
 │   ├── vision_core.py          # IPM, dynamic LAB polarity, edge fusion, Pure Pursuit
 │   ├── simulator.py            # RCVehicle kinematics & 3 procedural track environments
-│   └── app.py                  # FastAPI + MJPEG KISS Web Dashboard
+│   ├── app.py                  # FastAPI + MJPEG KISS Web Dashboard
+│   └── hardware/               # Physical WiFi FPV RC car interface
+│       ├── car_config.py       # Network, UDP protocol & physical calibration
+│       ├── car_control.py      # Thread-safe UDP CarController (40 Hz heartbeat)
+│       └── video_stream.py     # Low-latency FFmpeg RTSP VideoStream (latest-frame)
 ├── tests/
 │   └── test_system.py          # Automated unit & API integration tests
 ├── data/                       # Recorded FPV classroom videos (local, gitignored)

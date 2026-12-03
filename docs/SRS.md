@@ -21,7 +21,7 @@ The system processes real-time FPV video from a mini RC car or a calibrated FPV 
 * **FR-1 (Multi-Source Input):** The vision/control core shall accept continuous BGR video frames from interchangeable sources:
   1. Recorded FPV video files (`.mp4` / `.avi`) in `data/`.
   2. The built-in FPV simulator (3 selectable tracks: Lab Mat, Original Track, and Track 3 White/Black).
-  3. Live RC car FPV video stream (adapter-compatible via the same `LaneController.process_frame()` interface).
+  3. Live RC car FPV video stream (`src/hardware/video_stream.py` + `src/hardware/car_control.py`, documented in `docs/HARDWARE_INTERFACE.md`).
 * **FR-2 (Real-Time Processing):** Each frame shall be processed sequentially in real time without blocking the control loop or web server.
 
 ### 2.2 Lane Detection & Overlay
@@ -73,7 +73,7 @@ The system processes real-time FPV video from a mini RC car or a calibrated FPV 
 * **SR-2 (Simulation Fidelity):** The simulator shall model low-angle wide-FOV perspective projection, Ackermann bicycle kinematics, motor lag, and realistic RC servo dynamics (EMA filtering, slew-rate limit, deadband, and steering noise).
 * **SR-3 (KISS Principle & Accessibility):**
   * Single-command launch (`python -m src.app` for Web UI, `python run_sim.py` for CLI simulator).
-  * Minimal standard Python dependencies (`opencv-python`, `numpy`, `fastapi`, `uvicorn`).
+  * Minimal standard Python dependencies (`opencv-python`, `numpy`, `fastapi`, `uvicorn`, `imageio-ffmpeg`).
   * Concise documentation usable by non-CS students.
 
 ---

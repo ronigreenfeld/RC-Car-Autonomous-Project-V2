@@ -32,9 +32,9 @@ class CarConfig:
     #   0%   -> -max_steer_deg (full left)
     #   50%  ->  0 deg         (straight)
     #   100% -> +max_steer_deg (full right)
-    max_steer_deg: float = 30.0
+    max_steer_deg: float = 19.0
     steering_raw_min: int = 0x00     # full left raw byte (0)
-    steering_raw_center: int = 0x80  # straight raw byte (128)
+    steering_raw_center: int = 0x74  # calibrated straight raw byte (116)
     steering_raw_max: int = 0xFF     # full right raw byte (255)
     invert_steering: bool = False
 

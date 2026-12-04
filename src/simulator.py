@@ -25,7 +25,7 @@ class VehicleConfig:
     """Physical constants for the mini RC car."""
 
     wheelbase_m: float = 0.10         # L = 0.1 m
-    max_steer_deg: float = 30.0       # delta_max = 30 deg
+    max_steer_deg: float = 19.0       # delta_max = 19 deg (calibrated to physical car)
     max_speed_mps: float = 2.0        # V_max = 2.0 m/s
     speed_lag_tau_s: float = 0.15     # first-order motor lag time constant
     steer_noise_std_pct: float = 1.2  # Gaussian mechanical steering noise (%)

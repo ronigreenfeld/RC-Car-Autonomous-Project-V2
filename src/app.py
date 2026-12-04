@@ -49,8 +49,12 @@ VALID_STATIC_MODES = {
     "live:manual",
     "live:auto",
 }
-LIVE_SPEED_CAP = 40.0
+LIVE_SPEED_CAP = 12.0
+LIVE_SPEED_CAP_MIN = 5.0
+LIVE_SPEED_CAP_MAX = 40.0
 MANUAL_WATCHDOG_S = 0.35
+LIVE_STALE_FRAME_MS = 150.0
+LIVE_FRAME_TIMEOUT_S = 0.50
 
 # Global latest JPEG frame (Consumer reads this without blocking Producer)
 latest_jpeg_frame: Optional[bytes] = None
@@ -121,6 +125,7 @@ class ModeRequest(BaseModel):
 class OptionsRequest(BaseModel):
     show_overlay: Optional[bool] = None
     record_live: Optional[bool] = None
+    speed_cap: Optional[float] = None
 
 
 class ManualCmdRequest(BaseModel):
@@ -167,14 +172,14 @@ def _compose_fast_pip(
     return canvas
 
 
-def _link_or_copy_raw(src: Path, dst: Path) -> None:
-    """Create an instant hardlink for raw.mp4, falling back to async copy across drives."""
-    try:
-        if dst.exists():
-            dst.unlink()
-        os.link(src, dst)
-    except OSError:
-        threading.Thread(target=shutil.copy2, args=(src, dst), daemon=True).start()
+def _copy_raw_async(src: Path, dst: Path) -> None:
+    """Copy source video to raw.mp4 in a background thread so playback never stalls."""
+    def _worker() -> None:
+        try:
+            shutil.copy2(src, dst)
+        except OSError:
+            pass
+    threading.Thread(target=_worker, daemon=True).start()
 
 
 def _disk_writer_worker(
@@ -273,23 +278,41 @@ def _run_live_car_loop(mode: str, controller: LaneController) -> None:
 
                 pkt = stream.get_latest_packet()
                 if pkt is None or pkt.frame_id == last_id:
+                    if mode == "live:auto" and step > 0 and (now - last_frame_t) > LIVE_FRAME_TIMEOUT_S:
+                        car.stop_throttle()
+                        with _state_lock:
+                            _state["speed"] = 0.0
+                            _state["rtsp_status"] = "TIMEOUT - STOPPED"
                     time.sleep(0.005)
                     continue
 
                 last_id = pkt.frame_id
+                if mode == "live:auto" and pkt.age_ms > LIVE_STALE_FRAME_MS:
+                    if (now - last_frame_t) > LIVE_FRAME_TIMEOUT_S:
+                        car.stop_throttle()
+                        with _state_lock:
+                            _state["speed"] = 0.0
+                            _state["rtsp_status"] = f"STALE ({pkt.age_ms:.0f}ms)"
+                    continue
+
                 dt = max(0.01, min(0.15, now - last_frame_t))
                 last_frame_t = now
                 raw_frame = pkt.frame
 
                 if mode == "live:auto":
+                    with _state_lock:
+                        speed_cap = float(_state["speed_cap"])
                     res = controller.process_frame(raw_frame, dt=dt, draw_overlay=True)
-                    cmd_speed = min(res.speed, LIVE_SPEED_CAP)
+                    # Map controller speed [34..92] into [min_turn_speed..speed_cap] so car never stalls in turns
+                    min_turn_speed = min(speed_cap, max(8.5, speed_cap * 0.65))
+                    speed_norm = float(np.clip((res.speed - 34.0) / (92.0 - 34.0), 0.0, 1.0))
+                    cmd_speed = min_turn_speed + speed_norm * (speed_cap - min_turn_speed)
                     cmd_wheel = res.wheel
                     car.drive(throttle_pct=cmd_speed, steering_pct=cmd_wheel)
                     vis_frame = res.overlay_frame
                     cv2.putText(
                         vis_frame,
-                        f"LIVE AUTO | CAP {int(LIVE_SPEED_CAP)}% | OUT {cmd_speed:.0f}%",
+                        f"LIVE AUTO | CAP {int(round(speed_cap))}% | OUT {cmd_speed:.1f}%",
                         (12, 52),
                         cv2.FONT_HERSHEY_SIMPLEX,
                         0.55,
@@ -451,13 +474,15 @@ def run_simulation_loop() -> None:
     else:
         vid_name = mode.split(":", 1)[1]
         vid_path = DATA_DIR / vid_name
-        cap = cv2.VideoCapture(str(vid_path))
+        cap = cv2.VideoCapture(str(vid_path), cv2.CAP_FFMPEG)
+        if not cap.isOpened():
+            cap = cv2.VideoCapture(str(vid_path))
         if cap.isOpened():
             fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
             dt = 1.0 / fps
 
-            # Instant hardlink (0ms) or async copy for raw.mp4 so startup never stalls
-            _link_or_copy_raw(vid_path, RUN_DIR / "raw.mp4")
+            # Copy source video in background so startup never stalls (no hardlink overwrite risk)
+            _copy_raw_async(vid_path, RUN_DIR / "raw.mp4")
 
             fourcc = cv2.VideoWriter_fourcc(*"mp4v")
             overlay_writer = cv2.VideoWriter(
@@ -751,7 +776,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div id="liveOptions" class="options-bar" style="display:none;">
         <label><input type="checkbox" id="chkOverlay" checked onchange="updateOptions()" /> Real-Time Vision Overlay</label>
         <label><input type="checkbox" id="chkRecord" checked onchange="updateOptions()" /> Record Video</label>
-        <span class="cap-pill">Speed Cap: 40%</span>
+        <label style="margin-left:auto;">
+          Speed Cap: <strong id="capVal" style="color:var(--warn)">12%</strong>
+          <input type="range" id="speedCapSlider" min="5" max="40" step="1" value="12" oninput="onCapInput()" onchange="updateOptions()" style="width:110px;accent-color:var(--warn);" />
+        </label>
       </div>
 
       <button id="btnEstop" class="btn btn-estop" style="display:none;" onclick="emergencyStop()">EMERGENCY STOP (SPACE)</button>
@@ -795,6 +823,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <script>
     let activeMode = 'simulator';
     let isRunning = false;
+    let currentSpeedCap = 12.0;
     const heldKeys = new Set();
 
     function showTab(name, btn) {
@@ -812,8 +841,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     async function changeMode() {
       const mode = document.getElementById('modeSelect').value;
+      if (document.activeElement) document.activeElement.blur();
       activeMode = mode;
       heldKeys.clear();
+      updatePadHighlights();
       await fetch('/api/mode', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -822,18 +853,27 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       refreshStatus();
     }
 
+    function onCapInput() {
+      currentSpeedCap = parseFloat(document.getElementById('speedCapSlider').value) || 12.0;
+      document.getElementById('capVal').textContent = Math.round(currentSpeedCap) + '%';
+    }
+
     async function updateOptions() {
+      onCapInput();
+      if (document.activeElement) document.activeElement.blur();
       await fetch('/api/options', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           show_overlay: document.getElementById('chkOverlay').checked,
-          record_live: document.getElementById('chkRecord').checked
+          record_live: document.getElementById('chkRecord').checked,
+          speed_cap: currentSpeedCap
         })
       });
     }
 
     async function startRace() {
+      if (document.activeElement) document.activeElement.blur();
       await fetch('/api/start', { method: 'POST' });
       refreshStatus();
     }
@@ -872,11 +912,17 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     function computeManualCmd() {
       let throttle = 0.0;
       let steering = 50.0;
-      if (heldKeys.has('w')) throttle += 40.0;
-      if (heldKeys.has('s')) throttle -= 40.0;
+      if (heldKeys.has('w')) throttle += currentSpeedCap;
+      if (heldKeys.has('s')) throttle -= currentSpeedCap;
       if (heldKeys.has('a')) steering -= 50.0;
       if (heldKeys.has('d')) steering += 50.0;
       return { throttle, steering };
+    }
+
+    function updatePadHighlights() {
+      document.querySelectorAll('.pad-btn').forEach(btn => {
+        btn.classList.toggle('active', heldKeys.has(btn.dataset.key));
+      });
     }
 
     async function sendManualHeartbeat() {
@@ -891,12 +937,17 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       } catch (e) {}
     }
 
-    function mapKey(k) {
-      const low = k.toLowerCase();
-      if (low === 'w' || low === 'arrowup' || k === "'") return 'w';
-      if (low === 's' || low === 'arrowdown' || k === 'ד') return 's';
-      if (low === 'a' || low === 'arrowleft' || k === 'ש') return 'a';
-      if (low === 'd' || low === 'arrowright' || k === 'ג') return 'd';
+    function mapKeyEvent(e) {
+      const c = e.code || '';
+      if (c === 'KeyW' || c === 'ArrowUp') return 'w';
+      if (c === 'KeyS' || c === 'ArrowDown') return 's';
+      if (c === 'KeyA' || c === 'ArrowLeft') return 'a';
+      if (c === 'KeyD' || c === 'ArrowRight') return 'd';
+      const low = (e.key || '').toLowerCase();
+      if (low === 'w' || e.key === "'") return 'w';
+      if (low === 's' || e.key === 'ד') return 's';
+      if (low === 'a' || e.key === 'ש') return 'a';
+      if (low === 'd' || e.key === 'ג') return 'd';
       return null;
     }
 
@@ -907,20 +958,22 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         return;
       }
       if (!isRunning || activeMode !== 'live:manual') return;
-      const mk = mapKey(e.key);
+      const mk = mapKeyEvent(e);
       if (mk) {
         e.preventDefault();
         if (!heldKeys.has(mk)) {
           heldKeys.add(mk);
+          updatePadHighlights();
           sendManualHeartbeat();
         }
       }
     });
 
     window.addEventListener('keyup', (e) => {
-      const mk = mapKey(e.key);
+      const mk = mapKeyEvent(e);
       if (mk && heldKeys.has(mk)) {
         heldKeys.delete(mk);
+        updatePadHighlights();
         sendManualHeartbeat();
       }
     });
@@ -928,6 +981,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     window.addEventListener('blur', () => {
       if (heldKeys.size > 0) {
         heldKeys.clear();
+        updatePadHighlights();
         sendManualHeartbeat();
       }
     });
@@ -957,7 +1011,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         ['simulator:original', 'Mode: FPV Simulator (Original Track)'],
         ['simulator:white', 'Mode: FPV Simulator (Track 3 - White/Black)'],
         ['live:manual', 'Mode: Live RC Car — Manual (WiFi FPV)'],
-        ['live:auto', 'Mode: Live RC Car — Autonomous (WiFi FPV, 40% Cap)']
+        ['live:auto', 'Mode: Live RC Car — Autonomous (WiFi FPV)']
       ];
       const expected = [...staticOpts.map(o => o[0]), ...videos.map(v => 'video:' + v)];
       const existing = Array.from(sel.options).map(o => o.value);
@@ -1017,6 +1071,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         document.getElementById('chkOverlay').checked = !!data.show_overlay;
         document.getElementById('chkRecord').checked = !!data.record_live;
         document.getElementById('chkRecord').disabled = data.running;
+        if (typeof data.speed_cap === 'number' && document.activeElement !== document.getElementById('speedCapSlider')) {
+          currentSpeedCap = data.speed_cap;
+          document.getElementById('speedCapSlider').value = Math.round(data.speed_cap);
+          document.getElementById('capVal').textContent = Math.round(data.speed_cap) + '%';
+        }
 
         syncModes(data.available_videos || [], data.mode);
 
@@ -1095,16 +1154,21 @@ async def api_set_mode(req: ModeRequest) -> dict:
 
 @app.post("/api/options")
 async def api_set_options(req: OptionsRequest) -> dict:
-    """Toggle real-time vision overlay and hardware video recording."""
+    """Toggle real-time vision overlay, recording, and live speed cap (5%-40%)."""
     with _state_lock:
         if req.show_overlay is not None:
             _state["show_overlay"] = bool(req.show_overlay)
         if req.record_live is not None and not _state["running"]:
             _state["record_live"] = bool(req.record_live)
+        if req.speed_cap is not None:
+            _state["speed_cap"] = float(
+                np.clip(req.speed_cap, LIVE_SPEED_CAP_MIN, LIVE_SPEED_CAP_MAX)
+            )
         return {
             "ok": True,
             "show_overlay": _state["show_overlay"],
             "record_live": _state["record_live"],
+            "speed_cap": _state["speed_cap"],
         }
 
 
@@ -1112,9 +1176,10 @@ async def api_set_options(req: OptionsRequest) -> dict:
 async def api_manual_cmd(req: ManualCmdRequest) -> dict:
     """Update manual throttle/steering command and refresh browser watchdog timestamp."""
     global _manual_throttle, _manual_steering, _manual_cmd_ts
-    thr = float(np.clip(req.throttle, -LIVE_SPEED_CAP, LIVE_SPEED_CAP))
-    steer = float(np.clip(req.steering, 0.0, 100.0))
     with _state_lock:
+        cap = float(_state["speed_cap"])
+        thr = float(np.clip(req.throttle, -cap, cap))
+        steer = float(np.clip(req.steering, 0.0, 100.0))
         _manual_throttle = thr
         _manual_steering = steer
         _manual_cmd_ts = time.perf_counter()

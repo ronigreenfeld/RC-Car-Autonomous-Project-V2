@@ -28,10 +28,10 @@ def _make_synthetic_fpv(dash_x_offset_px: int = 0, slope_px_per_y: float = 0.0) 
         [30, 360],
     ], dtype=np.int32)
     cv2.fillPoly(img, [pts], (60, 60, 60))
-    # Dashed centerline shifted by dash_x_offset_px + slant
-    for y0, y1 in [(335, 355), (295, 315), (255, 275), (220, 236), (192, 204)]:
-        x0 = 320 + dash_x_offset_px + int((345 - y0) * slope_px_per_y)
-        x1 = 320 + dash_x_offset_px + int((345 - y1) * slope_px_per_y)
+    # Dashed centerline shifted by dash_x_offset_px + slant (within 0.60..0.90 IPM ROI)
+    for y0, y1 in [(306, 320), (282, 296), (258, 272), (236, 248), (218, 228)]:
+        x0 = 320 + dash_x_offset_px + int((315 - y0) * slope_px_per_y)
+        x1 = 320 + dash_x_offset_px + int((315 - y1) * slope_px_per_y)
         cv2.line(img, (x0, y0), (x1, y1), (255, 255, 255), 6)
     return img
 
@@ -96,7 +96,7 @@ class TestLaneController(unittest.TestCase):
         frame = _make_synthetic_fpv(dash_x_offset_px=25, slope_px_per_y=0.95)
         res = ctrl.process_frame(frame, dt=0.033, draw_overlay=True)
         self.assertFalse(res.track_lost)
-        self.assertGreater(res.wheel, 75.0)
+        self.assertGreater(res.wheel, 68.0)
 
     def test_dynamic_polarity_auto_detection(self) -> None:
         dark_env = TrackEnvironment()
@@ -242,17 +242,20 @@ class TestWebAPI(unittest.TestCase):
 
         self.assertEqual(client.post("/api/stop").status_code, 200)
 
-        # Live options + manual 40% speed cap enforcement
-        r_opt = client.post("/api/options", json={"show_overlay": False, "record_live": False})
+        # Live options + dynamic speed cap enforcement (default 12%, adjustable 5%-40%)
+        r_opt = client.post(
+            "/api/options", json={"show_overlay": False, "record_live": False, "speed_cap": 15.0}
+        )
         self.assertEqual(r_opt.status_code, 200)
         self.assertFalse(r_opt.json()["show_overlay"])
         self.assertFalse(r_opt.json()["record_live"])
-        client.post("/api/options", json={"show_overlay": True, "record_live": True})
+        self.assertEqual(r_opt.json()["speed_cap"], 15.0)
 
         r_man = client.post("/api/manual", json={"throttle": 95.0, "steering": 80.0})
         self.assertEqual(r_man.status_code, 200)
-        self.assertEqual(r_man.json()["throttle"], 40.0)
+        self.assertEqual(r_man.json()["throttle"], 15.0)
         self.assertEqual(r_man.json()["steering"], 80.0)
+        client.post("/api/options", json={"show_overlay": True, "record_live": True, "speed_cap": 12.0})
 
         # Live modes accepted by /api/mode
         self.assertEqual(client.post("/api/mode", json={"mode": "live:manual"}).status_code, 200)

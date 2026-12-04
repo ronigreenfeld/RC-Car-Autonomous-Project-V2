@@ -30,10 +30,10 @@ class VisionConfig:
     bev_width: int = 320
     bev_height: int = 240
 
-    # --- 2. IPM Source Trapezoid (widened BEV margin for tight turns) ---
-    ipm_top_y_ratio: float = 0.54
-    ipm_bot_y_ratio: float = 0.96
-    ipm_top_half_w_ratio: float = 0.24
+    # --- 2. IPM Source Trapezoid (below mat horizon; bottom trimmed for purple LED) ---
+    ipm_top_y_ratio: float = 0.58
+    ipm_bot_y_ratio: float = 0.90
+    ipm_top_half_w_ratio: float = 0.23
     ipm_bot_half_w_ratio: float = 0.46
     bev_side_margin_px: int = 20
 
@@ -43,23 +43,31 @@ class VisionConfig:
     lab_l_contrast_delta: int = 26
     black_l_max: int = 110
     black_l_contrast_delta: int = 34
-    white_road_l_min: int = 115
-    lab_a_min: int = 115
-    lab_a_max: int = 140
-    lab_b_min: int = 115
-    lab_b_max: int = 140
+    blackhat_thresh: int = 24
+    white_road_l_min: int = 110
+    lab_a_min: int = 110
+    lab_a_max: int = 146
+    lab_b_min: int = 110
+    lab_b_max: int = 148
 
     # --- 4. BEV Dash Blob Filtering & Nearest-Neighbor Chaining ---
-    min_bev_dash_area: int = 12
-    max_bev_dash_area: int = 480
-    max_bev_dash_dim: int = 55
+    min_bev_dash_area: int = 6
+    max_bev_dash_area: int = 600
+    max_bev_dash_dim: int = 72
     asphalt_erode_px: int = 13
-    max_chain_dist_px: float = 95.0
+    min_chain_step_px: float = 12.0
+    max_chain_dist_px: float = 115.0
     min_dash_count: int = 2
     min_asphalt_fallback_px: int = 220
     default_lane_half_width_px: float = 68.0
-    edge_sample_min_y_ratio: float = 0.42
+    edge_sample_min_y_ratio: float = 0.06
     edge_margin_px: int = 8
+    edge_max_row_jump_px: float = 22.0
+    edge_temporal_band_px: float = 28.0
+    edge_poly_ema_alpha: float = 0.45
+    edge_reacquire_patience: int = 3
+    edge_swap_guard_px: float = 32.0
+    dash_inner_band_ratio: float = 0.17
 
     # --- 5. Polynomial Fit & Temporal Smoothing (EMA) ---
     max_poly_curvature_a: float = 0.015
@@ -69,10 +77,11 @@ class VisionConfig:
 
     # --- 6. Damped Pure Pursuit Controller & Curvature Braking ---
     wheelbase_m: float = 0.10
-    max_steer_deg: float = 30.0
+    max_steer_deg: float = 19.0
     bev_px_to_meters: float = 1.0 / 320.0
+    camera_blind_spot_m: float = 0.14
     lookahead_from_bottom_ratio: float = 0.52
-    sharp_turn_lookahead_ratio: float = 0.28
+    sharp_turn_lookahead_ratio: float = 0.48
     sharp_curvature_thresh: float = 0.0022
     steer_gain: float = 1.45
     kd_cte: float = 6.5
@@ -105,6 +114,9 @@ class LaneController:
     def __init__(self, config: Optional[VisionConfig] = None) -> None:
         self.cfg = config or VisionConfig()
         self._open_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        self._blackhat_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+        self._border_close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        self._wall_dilate_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
         self._asphalt_close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))
         self._asphalt_erode_kernel = cv2.getStructuringElement(
             cv2.MORPH_ELLIPSE,
@@ -153,6 +165,13 @@ class LaneController:
         self._detected_polarity: Optional[str] = None
         self._polarity_votes: list[str] = []
         self._lane_half_width_ema: float = self.cfg.default_lane_half_width_px
+        self._smooth_left_poly: Optional[tuple[float, float, float]] = None
+        self._smooth_right_poly: Optional[tuple[float, float, float]] = None
+        self._left_missed: int = 0
+        self._right_missed: int = 0
+        self._last_left_y_span: Optional[tuple[float, float]] = None
+        self._last_right_y_span: Optional[tuple[float, float]] = None
+        self._prev_corridor_center_x: Optional[float] = None
 
     def _resolve_polarity(self, bev_lab: np.ndarray) -> str:
         """Auto-detect white-on-dark vs black-on-white from initial valid BEV frames."""
@@ -213,25 +232,75 @@ class LaneController:
         bev_lab = cv2.cvtColor(bev, cv2.COLOR_BGR2LAB)
         bev_mask, asphalt_corridor, raw_corridor = self._lab_masks(bev_lab)
 
-        # 3. Nearest-Neighbor Chaining + Corridor Edge Extraction (Sensor Fusion)
-        edge_center_pts, edge_vis_pts, row_bounds = self._extract_corridor_edges(raw_corridor)
-        chained_pts = self._chain_bev_dashes(bev_mask, asphalt_corridor)
-        if len(chained_pts) >= 3 and row_bounds:
-            chained_pts = self._filter_dashes_by_edges(chained_pts, row_bounds)
+        # 3. Continuous Spatial/Temporal Edge Tracking + Bidirectional Dash Fusion
+        (
+            edge_center_pts,
+            left_curve_bev,
+            right_curve_bev,
+            edge_conf,
+            road_min_y,
+        ) = self._extract_corridor_edges(raw_corridor)
+
+        if edge_conf >= 0.65:
+            # Strong borders: strictly gate pink dashes to the central inner band of the road
+            chained_pts = self._chain_bev_dashes(
+                bev_mask,
+                asphalt_corridor,
+                left_poly=self._smooth_left_poly,
+                right_poly=self._smooth_right_poly,
+                strict_inner_band=True,
+                road_min_y=road_min_y,
+            )
+            dash_conf = self._compute_dash_confidence(chained_pts)
+        else:
+            # Weak or single-sided borders: first inspect unconstrained dashes to see if dashes are strong
+            raw_chain = self._chain_bev_dashes(bev_mask, asphalt_corridor)
+            dash_conf = self._compute_dash_confidence(raw_chain)
+            if dash_conf >= 0.70:
+                # Strong dashes validate/reject conflicting borders (prevents parallel-lane lock)
+                left_curve_bev, right_curve_bev, edge_center_pts = self._validate_edges_with_dashes(
+                    raw_chain, left_curve_bev, right_curve_bev, edge_center_pts
+                )
+                chained_pts = self._chain_bev_dashes(
+                    bev_mask,
+                    asphalt_corridor,
+                    left_poly=self._smooth_left_poly,
+                    right_poly=self._smooth_right_poly,
+                    strict_inner_band=False,
+                    road_min_y=road_min_y,
+                )
+                dash_conf = self._compute_dash_confidence(chained_pts)
+            else:
+                chained_pts = self._chain_bev_dashes(
+                    bev_mask,
+                    asphalt_corridor,
+                    left_poly=self._smooth_left_poly,
+                    right_poly=self._smooth_right_poly,
+                    strict_inner_band=False,
+                    road_min_y=road_min_y,
+                )
+                dash_conf = self._compute_dash_confidence(chained_pts)
+
         dash_count = len(chained_pts)
 
         using_asphalt_fallback = False
         edge_blend_x: Optional[float] = None
         if dash_count >= 2:
             track_lost = False
-            confidence = min(1.0, dash_count / 4.0)
-            xs_px = np.array([p[0] for p in chained_pts], dtype=np.float64)
-            ys_px = np.array([p[1] for p in chained_pts], dtype=np.float64)
+            confidence = max(min(1.0, dash_count / 4.0), edge_conf * 0.85)
+            if edge_conf >= 0.75 and dash_conf < 0.55 and len(edge_center_pts) >= 3:
+                # Strong borders + weak/noisy dashes -> fuse edge centers with dashes
+                fused_pts = list(chained_pts) + list(edge_center_pts)
+                xs_px = np.array([p[0] for p in fused_pts], dtype=np.float64)
+                ys_px = np.array([p[1] for p in fused_pts], dtype=np.float64)
+            else:
+                xs_px = np.array([p[0] for p in chained_pts], dtype=np.float64)
+                ys_px = np.array([p[1] for p in chained_pts], dtype=np.float64)
             poly_coeffs = self._fit_and_smooth_bev_poly(xs_px, ys_px)
         elif dash_count == 1 and len(edge_center_pts) >= 2:
             track_lost = False
             using_asphalt_fallback = True
-            confidence = 0.60
+            confidence = max(0.60, edge_conf * 0.80)
             ex = np.array([p[0] for p in edge_center_pts], dtype=np.float64)
             ey = np.array([p[1] for p in edge_center_pts], dtype=np.float64)
             poly_coeffs = self._fit_and_smooth_bev_poly(ex, ey)
@@ -239,7 +308,7 @@ class LaneController:
         elif len(edge_center_pts) >= 2:
             track_lost = False
             using_asphalt_fallback = True
-            confidence = 0.45
+            confidence = max(0.45, edge_conf * 0.75)
             ex = np.array([p[0] for p in edge_center_pts], dtype=np.float64)
             ey = np.array([p[1] for p in edge_center_pts], dtype=np.float64)
             poly_coeffs = self._fit_and_smooth_bev_poly(ex, ey)
@@ -314,7 +383,8 @@ class LaneController:
                 track_lost=track_lost,
                 dash_count=dash_count,
                 using_fallback=using_asphalt_fallback,
-                edge_bev_pts=edge_vis_pts,
+                left_edge_bev=left_curve_bev,
+                right_edge_bev=right_curve_bev,
             )
         else:
             overlay = frame
@@ -332,25 +402,32 @@ class LaneController:
 
     @staticmethod
     def _select_anchor_component(
-        binary_mask: np.ndarray, anchor_x_range: tuple[float, float] = (0.15, 0.85)
+        binary_mask: np.ndarray,
+        anchor_x_range: tuple[float, float] = (0.15, 0.85),
+        prev_center_x: Optional[float] = None,
     ) -> np.ndarray:
         """Keep only the connected component overlapping the bottom-center road anchor."""
         bh, bw = binary_mask.shape
-        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(binary_mask, 8)
+        num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(binary_mask, 8)
         if num_labels <= 1:
             return binary_mask
 
         ax0 = int(bw * anchor_x_range[0])
         ax1 = int(bw * anchor_x_range[1])
         anchor = labels[int(bh * 0.65):, ax0:ax1]
-        best_lid, best_score = 0, 0
+        best_lid, best_score = 0, -1e9
         for lid in range(1, num_labels):
             area = int(stats[lid, cv2.CC_STAT_AREA])
             if area < 500:
                 continue
             overlap = int(np.count_nonzero(anchor == lid))
-            score = overlap * 10 + area
-            if overlap > 0 and score > best_score:
+            if overlap <= 0:
+                continue
+            score = float(overlap * 10 + area)
+            if prev_center_x is not None:
+                cx = float(centroids[lid][0])
+                score -= abs(cx - prev_center_x) * 35.0
+            if score > best_score:
                 best_score, best_lid = score, lid
         if best_lid > 0:
             return np.where(labels == best_lid, np.uint8(255), np.uint8(0))
@@ -366,27 +443,50 @@ class LaneController:
             return empty, empty, empty
 
         polarity = self._resolve_polarity(bev_lab)
-        l_median = float(np.median(L))
+        bh = L.shape[0]
+        l_median = float(np.median(L[bh // 2:, :]))
         neutral_a = (A >= self.cfg.lab_a_min) & (A <= self.cfg.lab_a_max)
         neutral_b = (B >= self.cfg.lab_b_min) & (B <= self.cfg.lab_b_max)
 
         if polarity == "black_on_white":
-            l_black_thresh = min(
-                self.cfg.black_l_max, max(35, int(l_median - self.cfg.black_l_contrast_delta))
+            # Black Top-Hat preserves thin 1-2px black strokes under shadows & warm indoor lighting
+            blackhat = cv2.morphologyEx(L, cv2.MORPH_BLACKHAT, self._blackhat_kernel)
+            strokes = np.where(
+                (blackhat >= self.cfg.blackhat_thresh) & (L <= max(135, int(l_median - 18))),
+                np.uint8(255),
+                np.uint8(0),
             )
-            dash_mask = np.where((L <= l_black_thresh) & neutral_a & neutral_b, np.uint8(255), np.uint8(0))
-            dash_mask = cv2.morphologyEx(dash_mask, cv2.MORPH_OPEN, self._open_kernel)
 
-            # Continuous black boundary lines act as walls separating adjacent lanes
-            l_white_thresh = max(self.cfg.white_road_l_min, int(l_median - 22))
-            walls = cv2.dilate(dash_mask, self._open_kernel)
+            # Separate long continuous border walls from short centerline dashes geometrically
+            num_l, labels, stats, _ = cv2.connectedComponentsWithStats(strokes, 8)
+            border_mask = np.zeros_like(strokes)
+            dash_mask = np.zeros_like(strokes)
+            for lid in range(1, num_l):
+                area = int(stats[lid, cv2.CC_STAT_AREA])
+                w = int(stats[lid, cv2.CC_STAT_WIDTH])
+                h = int(stats[lid, cv2.CC_STAT_HEIGHT])
+                span = max(w, h)
+                if span > self.cfg.max_bev_dash_dim or area > self.cfg.max_bev_dash_area:
+                    border_mask[labels == lid] = 255
+                elif area >= self.cfg.min_bev_dash_area:
+                    dash_mask[labels == lid] = 255
+
+            # Seal small 2-4px cracks in continuous borders before dilating into solid walls
+            border_sealed = cv2.morphologyEx(border_mask, cv2.MORPH_CLOSE, self._border_close_kernel)
+            walls = cv2.dilate(border_sealed, self._wall_dilate_kernel)
+            l_white_thresh = max(90, int(l_median - 48))
             white_raw = np.where(
                 (L >= l_white_thresh) & neutral_a & neutral_b & (walls == 0),
                 np.uint8(255),
                 np.uint8(0),
             )
-            corridor_raw = self._select_anchor_component(white_raw, anchor_x_range=(0.25, 0.75))
+            corridor_raw = self._select_anchor_component(
+                white_raw,
+                anchor_x_range=(0.25, 0.75),
+                prev_center_x=self._prev_corridor_center_x,
+            )
             corridor_raw = cv2.morphologyEx(corridor_raw, cv2.MORPH_CLOSE, self._asphalt_close_kernel)
+            corridor_raw = self._trim_corridor_leaks(corridor_raw)
             corridor = cv2.erode(corridor_raw, self._asphalt_erode_kernel)
             return dash_mask, corridor, corridor_raw
 
@@ -397,70 +497,430 @@ class LaneController:
         dark_l = L < max(95, int(l_median + 15))
         asphalt_raw = np.where(dark_l & neutral_a & neutral_b, np.uint8(255), np.uint8(0))
         asphalt_closed = cv2.morphologyEx(asphalt_raw, cv2.MORPH_CLOSE, self._asphalt_close_kernel)
-        corridor_raw = self._select_anchor_component(asphalt_closed, anchor_x_range=(0.15, 0.85))
+        corridor_raw = self._select_anchor_component(
+            asphalt_closed,
+            anchor_x_range=(0.15, 0.85),
+            prev_center_x=self._prev_corridor_center_x,
+        )
         corridor = cv2.erode(corridor_raw, self._asphalt_erode_kernel)
         return white_mask, corridor, corridor_raw
 
-    def _extract_corridor_edges(
-        self, raw_corridor: np.ndarray
-    ) -> tuple[list[tuple[float, float]], list[tuple[float, float]], list[tuple[int, int, int]]]:
-        """Sample left/right road edges from the primary corridor in the closer BEV zone."""
-        bh, bw = raw_corridor.shape
-        y_start = int(bh * 0.94)
-        y_end = int(bh * self.cfg.edge_sample_min_y_ratio)
-        rows = np.linspace(y_start, y_end, 12, dtype=np.int32)
-        margin = self.cfg.edge_margin_px
+    @staticmethod
+    def _trim_corridor_leaks(corridor_raw: np.ndarray) -> np.ndarray:
+        """Cut upper rows if corridor suddenly widens >1.75x (floor/mat-edge leak guard)."""
+        bh, bw = corridor_raw.shape
+        widths = np.count_nonzero(corridor_raw > 0, axis=1)
+        bot_widths = widths[int(bh * 0.65):]
+        valid_bot = bot_widths[bot_widths >= 30]
+        if len(valid_bot) < 5:
+            return corridor_raw
 
-        center_pts: list[tuple[float, float]] = []
-        vis_pts: list[tuple[float, float]] = []
-        row_bounds: list[tuple[int, int, int]] = []
+        base_w = float(np.median(valid_bot))
+        max_allowed = min(float(bw) * 0.88, max(base_w * 1.75, base_w + 55.0))
+        out = corridor_raw.copy()
+        for y in range(int(bh * 0.65) - 1, -1, -1):
+            if widths[y] > max_allowed:
+                out[: y + 1, :] = 0
+                break
+        return out
+
+    def _fit_edge_poly(
+        self,
+        pts: list[tuple[float, float]],
+        prev_poly: Optional[tuple[float, float, float]],
+    ) -> Optional[tuple[float, float, float]]:
+        """Fit a smooth deg=2/deg=1 polynomial to a single continuous road border."""
+        if len(pts) < 3:
+            return None
+        xs = np.array([p[0] for p in pts], dtype=np.float64)
+        ys = np.array([p[1] for p in pts], dtype=np.float64)
+        y_span = float(np.max(ys) - np.min(ys))
+        if len(pts) >= 5 and y_span >= 40.0:
+            a, b, c = np.polyfit(ys, xs, deg=2)
+            a = float(np.clip(a, -0.012, 0.012))
+            coeffs = (a, float(b), float(c))
+        else:
+            b, c = np.polyfit(ys, xs, deg=1)
+            coeffs = (0.0, float(b), float(c))
+
+        if prev_poly is None:
+            return coeffs
+        alpha = self.cfg.edge_poly_ema_alpha
+        pa, pb, pc = prev_poly
+        return (
+            alpha * coeffs[0] + (1.0 - alpha) * pa,
+            alpha * coeffs[1] + (1.0 - alpha) * pb,
+            alpha * coeffs[2] + (1.0 - alpha) * pc,
+        )
+
+    @staticmethod
+    def _eval_poly(poly: tuple[float, float, float], y: float) -> float:
+        """Evaluate x(y) = a*y^2 + b*y + c."""
+        return float(poly[0] * (y ** 2) + poly[1] * y + poly[2])
+
+    def _is_border_swap(
+        self,
+        pts: list[tuple[float, float]],
+        other_prev_poly: Optional[tuple[float, float, float]],
+        is_left: bool,
+    ) -> bool:
+        """Return True if candidate border sits on or across the opposite previous border."""
+        if other_prev_poly is None or len(pts) < 3:
+            return False
+        guard = self.cfg.edge_swap_guard_px
+        diffs = [x - self._eval_poly(other_prev_poly, y) for x, y in pts]
+        med_diff = float(np.median(diffs))
+        if is_left:
+            return med_diff >= -guard
+        return med_diff <= guard
+
+    def _scan_continuous_edges(
+        self,
+        raw_corridor: np.ndarray,
+        rows: np.ndarray,
+        use_prior: bool,
+    ) -> tuple[list[tuple[float, float]], list[tuple[float, float]]]:
+        """Scan bottom-to-top enforcing strict spatial continuity and optional temporal band."""
+        _, bw = raw_corridor.shape
+        margin = self.cfg.edge_margin_px
+        max_jump = self.cfg.edge_max_row_jump_px
+        band = self.cfg.edge_temporal_band_px
+
+        left_pts: list[tuple[float, float]] = []
+        right_pts: list[tuple[float, float]] = []
+        prev_xl: Optional[float] = None
+        prev_xr: Optional[float] = None
+        left_breaks, right_breaks = 0, 0
+        left_stopped, right_stopped = False, False
 
         for y in rows:
             xs = np.flatnonzero(raw_corridor[y, :] > 0)
             if len(xs) < 18:
+                if prev_xl is not None:
+                    left_breaks += 1
+                    if left_breaks >= 2:
+                        left_stopped = True
+                if prev_xr is not None:
+                    right_breaks += 1
+                    if right_breaks >= 2:
+                        right_stopped = True
                 continue
-            xl, xr = int(xs[0]), int(xs[-1])
-            left_ok = xl > margin
-            right_ok = xr < (bw - 1 - margin)
+            xl, xr = float(xs[0]), float(xs[-1])
+            if xr - xl < 24.0:
+                continue
 
-            if left_ok:
-                vis_pts.append((float(xl), float(y)))
-            if right_ok:
-                vis_pts.append((float(xr), float(y)))
+            if not left_stopped and xl > margin:
+                ok_l = True
+                if use_prior and self._smooth_left_poly is not None:
+                    pred_l = self._eval_poly(self._smooth_left_poly, float(y))
+                    if abs(xl - pred_l) > band:
+                        ok_l = False
+                if ok_l and prev_xl is not None:
+                    jump_lim = max_jump * (1.35 if left_breaks == 1 else 1.0)
+                    if abs(xl - prev_xl) > jump_lim:
+                        ok_l = False
+                if ok_l:
+                    left_pts.append((xl, float(y)))
+                    prev_xl = xl
+                    left_breaks = 0
+                elif prev_xl is not None:
+                    left_breaks += 1
+                    if left_breaks >= 2:
+                        left_stopped = True
 
-            if left_ok and right_ok:
+            if not right_stopped and xr < (bw - 1 - margin):
+                ok_r = True
+                if use_prior and self._smooth_right_poly is not None:
+                    pred_r = self._eval_poly(self._smooth_right_poly, float(y))
+                    if abs(xr - pred_r) > band:
+                        ok_r = False
+                if ok_r and prev_xr is not None:
+                    jump_lim = max_jump * (1.35 if right_breaks == 1 else 1.0)
+                    if abs(xr - prev_xr) > jump_lim:
+                        ok_r = False
+                if ok_r:
+                    right_pts.append((xr, float(y)))
+                    prev_xr = xr
+                    right_breaks = 0
+                elif prev_xr is not None:
+                    right_breaks += 1
+                    if right_breaks >= 2:
+                        right_stopped = True
+
+        return left_pts, right_pts
+
+    def _build_edge_curves_and_centers(
+        self,
+        left_pts: list[tuple[float, float]],
+        right_pts: list[tuple[float, float]],
+        rows: np.ndarray,
+        bh: int,
+    ) -> tuple[
+        list[tuple[float, float]],
+        list[tuple[float, float]],
+        list[tuple[float, float]],
+        Optional[float],
+    ]:
+        """Build smooth border curves within observed Y spans and derive lane-center points."""
+        left_curve: list[tuple[float, float]] = []
+        if self._smooth_left_poly is not None and self._last_left_y_span is not None:
+            y0, y1 = self._last_left_y_span
+            ys_l = np.linspace(y0, y1, 16)
+            left_curve = [(self._eval_poly(self._smooth_left_poly, float(y)), float(y)) for y in ys_l]
+
+        right_curve: list[tuple[float, float]] = []
+        if self._smooth_right_poly is not None and self._last_right_y_span is not None:
+            y0, y1 = self._last_right_y_span
+            ys_r = np.linspace(y0, y1, 16)
+            right_curve = [(self._eval_poly(self._smooth_right_poly, float(y)), float(y)) for y in ys_r]
+
+        # Prevent curves from ever crossing each other visually
+        if left_curve and right_curve and self._smooth_left_poly is not None and self._smooth_right_poly is not None:
+            left_curve = [
+                (x, y)
+                for x, y in left_curve
+                if x < self._eval_poly(self._smooth_right_poly, y) - 18.0
+            ]
+            right_curve = [
+                (x, y)
+                for x, y in right_curve
+                if x > self._eval_poly(self._smooth_left_poly, y) + 18.0
+            ]
+
+        min_ys: list[float] = []
+        if left_curve:
+            min_ys.append(min(p[1] for p in left_curve))
+        if right_curve:
+            min_ys.append(min(p[1] for p in right_curve))
+        road_min_y = min(min_ys) if min_ys else None
+
+        left_by_y = {int(round(y)): x for x, y in left_pts}
+        right_by_y = {int(round(y)): x for x, y in right_pts}
+        center_pts: list[tuple[float, float]] = []
+        for y in rows:
+            yi = int(y)
+            xl = left_by_y.get(yi)
+            xr = right_by_y.get(yi)
+            if xl is not None and xr is not None:
                 half_w = 0.5 * (xr - xl)
-                if 35.0 <= half_w <= 115.0:
+                if 32.0 <= half_w <= 115.0:
                     self._lane_half_width_ema = 0.15 * half_w + 0.85 * self._lane_half_width_ema
-                    center_pts.append((0.5 * (xl + xr), float(y)))
-                    row_bounds.append((int(y), xl, xr))
-            elif left_ok and y >= int(bh * 0.50):
-                center_pts.append((float(xl) + self._lane_half_width_ema, float(y)))
-            elif right_ok and y >= int(bh * 0.50):
-                center_pts.append((float(xr) - self._lane_half_width_ema, float(y)))
+                    if yi >= int(bh * 0.35):
+                        center_pts.append((0.5 * (xl + xr), float(yi)))
+            elif xl is not None and yi >= int(bh * 0.45):
+                center_pts.append((xl + self._lane_half_width_ema, float(yi)))
+            elif xr is not None and yi >= int(bh * 0.45):
+                center_pts.append((xr - self._lane_half_width_ema, float(yi)))
 
-        return center_pts, vis_pts, row_bounds
+        return center_pts, left_curve, right_curve, road_min_y
+
+    def _extract_corridor_edges(
+        self, raw_corridor: np.ndarray
+    ) -> tuple[
+        list[tuple[float, float]],
+        list[tuple[float, float]],
+        list[tuple[float, float]],
+        float,
+        Optional[float],
+    ]:
+        """Track continuous left/right road edges with hysteresis & anti-border-swap guard."""
+        bh, _ = raw_corridor.shape
+        y_start = int(bh * 0.95)
+        y_end = int(bh * self.cfg.edge_sample_min_y_ratio)
+        rows = np.linspace(y_start, y_end, 20, dtype=np.int32)
+
+        prev_left = self._smooth_left_poly
+        prev_right = self._smooth_right_poly
+        left_pts, right_pts = self._scan_continuous_edges(raw_corridor, rows, use_prior=True)
+
+        # --- Left border update with patience hysteresis & anti-swap guard ---
+        if len(left_pts) >= 4:
+            self._left_missed = 0
+            self._smooth_left_poly = self._fit_edge_poly(left_pts, prev_left)
+            self._last_left_y_span = (left_pts[0][1], left_pts[-1][1])
+        else:
+            self._left_missed += 1
+            if prev_left is not None and self._left_missed <= self.cfg.edge_reacquire_patience:
+                # Coast previous border across 1-3 frame glitches instead of jumping to parallel road
+                left_pts = []
+            else:
+                cand_l, _ = self._scan_continuous_edges(raw_corridor, rows, use_prior=False)
+                if len(cand_l) >= 4 and not self._is_border_swap(cand_l, prev_right, is_left=True):
+                    left_pts = cand_l
+                    self._left_missed = 0
+                    self._smooth_left_poly = self._fit_edge_poly(cand_l, None)
+                    self._last_left_y_span = (cand_l[0][1], cand_l[-1][1])
+                else:
+                    left_pts = []
+                    self._smooth_left_poly = None
+                    self._last_left_y_span = None
+
+        # --- Right border update with patience hysteresis & anti-swap guard ---
+        if len(right_pts) >= 4:
+            self._right_missed = 0
+            self._smooth_right_poly = self._fit_edge_poly(right_pts, prev_right)
+            self._last_right_y_span = (right_pts[0][1], right_pts[-1][1])
+        else:
+            self._right_missed += 1
+            if prev_right is not None and self._right_missed <= self.cfg.edge_reacquire_patience:
+                right_pts = []
+            else:
+                _, cand_r = self._scan_continuous_edges(raw_corridor, rows, use_prior=False)
+                if len(cand_r) >= 4 and not self._is_border_swap(cand_r, prev_left, is_left=False):
+                    right_pts = cand_r
+                    self._right_missed = 0
+                    self._smooth_right_poly = self._fit_edge_poly(cand_r, None)
+                    self._last_right_y_span = (cand_r[0][1], cand_r[-1][1])
+                else:
+                    right_pts = []
+                    self._smooth_right_poly = None
+                    self._last_right_y_span = None
+
+        # Guard against whole-corridor sideways jump onto a parallel lane in 1 frame
+        if (
+            self._smooth_left_poly is not None
+            and self._smooth_right_poly is not None
+            and self._prev_corridor_center_x is not None
+        ):
+            y_ref = float(bh) * 0.75
+            new_cx = 0.5 * (
+                self._eval_poly(self._smooth_left_poly, y_ref)
+                + self._eval_poly(self._smooth_right_poly, y_ref)
+            )
+            if abs(new_cx - self._prev_corridor_center_x) > self._lane_half_width_ema * 1.35:
+                if prev_left is not None and prev_right is not None:
+                    self._smooth_left_poly = prev_left
+                    self._smooth_right_poly = prev_right
+                    left_pts, right_pts = [], []
+
+        # Compute border confidence (0.0..1.0)
+        left_live = len(left_pts) >= 4
+        right_live = len(right_pts) >= 4
+        if left_live and right_live:
+            coverage = min(1.0, min(len(left_pts), len(right_pts)) / 10.0)
+            edge_conf = min(1.0, 0.72 + 0.28 * coverage)
+        elif (left_live or right_live) and (
+            self._smooth_left_poly is not None and self._smooth_right_poly is not None
+        ):
+            edge_conf = 0.66
+        elif left_live or right_live:
+            edge_conf = 0.45
+        elif self._smooth_left_poly is not None or self._smooth_right_poly is not None:
+            edge_conf = 0.25
+        else:
+            edge_conf = 0.0
+
+        center_pts, left_curve, right_curve, road_min_y = self._build_edge_curves_and_centers(
+            left_pts, right_pts, rows, bh
+        )
+
+        # Update smoothed corridor anchor X for next frame's component selection
+        if self._smooth_left_poly is not None and self._smooth_right_poly is not None:
+            y_ref = float(bh) * 0.75
+            cx = 0.5 * (
+                self._eval_poly(self._smooth_left_poly, y_ref)
+                + self._eval_poly(self._smooth_right_poly, y_ref)
+            )
+            if self._prev_corridor_center_x is None:
+                self._prev_corridor_center_x = cx
+            else:
+                self._prev_corridor_center_x = 0.35 * cx + 0.65 * self._prev_corridor_center_x
+
+        return center_pts, left_curve, right_curve, edge_conf, road_min_y
+
+    def _get_road_x_bounds(
+        self,
+        y: float,
+        left_poly: Optional[tuple[float, float, float]],
+        right_poly: Optional[tuple[float, float, float]],
+    ) -> Optional[tuple[float, float]]:
+        """Return (left_x, right_x) road bounds at BEV row y from active border polynomials."""
+        if left_poly is not None and right_poly is not None:
+            xl = self._eval_poly(left_poly, y)
+            xr = self._eval_poly(right_poly, y)
+            if xr - xl >= 36.0:
+                return xl, xr
+            return None
+        if left_poly is not None:
+            xl = self._eval_poly(left_poly, y)
+            return xl, xl + 2.0 * self._lane_half_width_ema
+        if right_poly is not None:
+            xr = self._eval_poly(right_poly, y)
+            return xr - 2.0 * self._lane_half_width_ema, xr
+        return None
 
     @staticmethod
-    def _filter_dashes_by_edges(
-        chained_pts: list[tuple[float, float]],
-        row_bounds: list[tuple[int, int, int]],
-    ) -> list[tuple[float, float]]:
-        """Drop any chained dash point that drifts onto or outside the road edges."""
-        filtered: list[tuple[float, float]] = []
-        for dx, dy in chained_pts:
-            nearest = min(row_bounds, key=lambda b: abs(b[0] - dy))
-            if abs(nearest[0] - dy) <= 22:
-                _, xl, xr = nearest
-                if dx < xl + 6.0 or dx > xr - 6.0:
-                    continue
-            filtered.append((dx, dy))
-        return filtered if len(filtered) >= 2 else chained_pts
+    def _compute_dash_confidence(chained_pts: list[tuple[float, float]]) -> float:
+        """Score how cleanly the chained dashes form a coherent centerline (0.0..1.0)."""
+        n = len(chained_pts)
+        if n < 2:
+            return 0.0
+        xs = np.array([p[0] for p in chained_pts], dtype=np.float64)
+        ys = np.array([p[1] for p in chained_pts], dtype=np.float64)
+        y_span = float(np.max(ys) - np.min(ys))
+        deg = 2 if (n >= 4 and y_span >= 35.0) else 1
+        coeffs = np.polyfit(ys, xs, deg=deg)
+        preds = np.polyval(coeffs, ys)
+        resid = float(np.mean(np.abs(xs - preds)))
+        count_score = min(1.0, n / 4.0)
+        span_score = min(1.0, y_span / 55.0)
+        fit_score = max(0.0, 1.0 - resid / 18.0)
+        return float(count_score * (0.5 * span_score + 0.5 * fit_score))
+
+    def _validate_edges_with_dashes(
+        self,
+        dash_pts: list[tuple[float, float]],
+        left_curve: list[tuple[float, float]],
+        right_curve: list[tuple[float, float]],
+        edge_center_pts: list[tuple[float, float]],
+    ) -> tuple[
+        list[tuple[float, float]],
+        list[tuple[float, float]],
+        list[tuple[float, float]],
+    ]:
+        """When dashes are strong and borders are weak, reject any border contradicting the dashes."""
+        xs = np.array([p[0] for p in dash_pts], dtype=np.float64)
+        ys = np.array([p[1] for p in dash_pts], dtype=np.float64)
+        deg = 2 if (len(dash_pts) >= 4 and float(np.max(ys) - np.min(ys)) >= 35.0) else 1
+        dash_poly = np.polyfit(ys, xs, deg=deg)
+        half_w = self._lane_half_width_ema
+
+        if self._smooth_left_poly is not None:
+            l_offsets = [
+                float(np.polyval(dash_poly, y)) - self._eval_poly(self._smooth_left_poly, float(y))
+                for y in ys
+            ]
+            med_l = float(np.median(l_offsets))
+            if not (0.35 * half_w <= med_l <= 1.75 * half_w):
+                self._smooth_left_poly = None
+                self._last_left_y_span = None
+                left_curve = []
+
+        if self._smooth_right_poly is not None:
+            r_offsets = [
+                self._eval_poly(self._smooth_right_poly, float(y)) - float(np.polyval(dash_poly, y))
+                for y in ys
+            ]
+            med_r = float(np.median(r_offsets))
+            if not (0.35 * half_w <= med_r <= 1.75 * half_w):
+                self._smooth_right_poly = None
+                self._last_right_y_span = None
+                right_curve = []
+
+        if not left_curve and not right_curve:
+            edge_center_pts = []
+        return left_curve, right_curve, edge_center_pts
 
     def _chain_bev_dashes(
-        self, bev_mask: np.ndarray, asphalt_corridor: np.ndarray
+        self,
+        bev_mask: np.ndarray,
+        asphalt_corridor: np.ndarray,
+        left_poly: Optional[tuple[float, float, float]] = None,
+        right_poly: Optional[tuple[float, float, float]] = None,
+        strict_inner_band: bool = False,
+        road_min_y: Optional[float] = None,
     ) -> list[tuple[float, float]]:
-        """Chain dash blobs upwards via Nearest-Neighbor to preserve hairpin curves."""
+        """Chain dash blobs upwards via Nearest-Neighbor, strictly gated inside the road borders."""
         bh, bw = bev_mask.shape
         corridor_dashes = cv2.bitwise_and(bev_mask, asphalt_corridor)
         num_labels, _, stats, centroids = cv2.connectedComponentsWithStats(
@@ -476,12 +936,31 @@ class LaneController:
                 continue
             if w > self.cfg.max_bev_dash_dim or h > self.cfg.max_bev_dash_dim:
                 continue
-            candidates.append((float(centroids[idx][0]), float(centroids[idx][1])))
+            cx, cy = float(centroids[idx][0]), float(centroids[idx][1])
+
+            # Never accept pink dashes floating far above the detected road top
+            if road_min_y is not None and cy < road_min_y - 24.0:
+                continue
+
+            # Strictly gate dashes inside the continuous road borders (zero out-of-bounds pink dots)
+            bounds = self._get_road_x_bounds(cy, left_poly, right_poly)
+            if bounds is not None:
+                xl, xr = bounds
+                lane_w = xr - xl
+                margin = (
+                    lane_w * self.cfg.dash_inner_band_ratio
+                    if strict_inner_band
+                    else max(10.0, lane_w * 0.10)
+                )
+                if cx < xl + margin or cx > xr - margin:
+                    continue
+
+            candidates.append((cx, cy))
 
         if not candidates:
             return []
 
-        # Start at the lowest Y blob (closest to car), preferring closer to center
+        # Start at the lowest Y blob (closest to car), preferring closer to road center
         half_bw = bw * 0.5
         start_idx = max(
             range(len(candidates)),
@@ -491,6 +970,7 @@ class LaneController:
         visited = {start_idx}
 
         curr_x, curr_y = candidates[start_idx]
+        min_d2 = self.cfg.min_chain_step_px ** 2
         max_d2 = self.cfg.max_chain_dist_px ** 2
 
         while True:
@@ -503,7 +983,7 @@ class LaneController:
                 if cy >= curr_y + 10.0:
                     continue
                 d2 = (cx - curr_x) ** 2 + (cy - curr_y) ** 2
-                if d2 <= best_d2:
+                if min_d2 <= d2 <= best_d2:
                     best_d2 = d2
                     best_next = i
             if best_next == -1:
@@ -566,9 +1046,9 @@ class LaneController:
         bh = float(self.cfg.bev_height)
         scale = self.cfg.bev_px_to_meters
 
-        # Vehicle coordinates: origin at bottom-center of BEV, +Y forward, +X right
+        # Vehicle coordinates: origin at rear axle (accounting for camera blind spot ahead of bumper)
         x_v = (target_x_bev - bw * 0.5) * scale
-        y_v = max(0.12, (bh - target_y_bev) * scale)
+        y_v = self.cfg.camera_blind_spot_m + max(0.05, (bh - target_y_bev) * scale)
         l_d_sq = max(0.04, x_v * x_v + y_v * y_v)
 
         delta_rad = math.atan((2.0 * self.cfg.wheelbase_m * x_v) / l_d_sq)
@@ -625,16 +1105,43 @@ class LaneController:
         track_lost: bool,
         dash_count: int,
         using_fallback: bool,
-        edge_bev_pts: Optional[list[tuple[float, float]]] = None,
+        left_edge_bev: Optional[list[tuple[float, float]]] = None,
+        right_edge_bev: Optional[list[tuple[float, float]]] = None,
     ) -> np.ndarray:
-        """Draw road-edge markers, magenta dashes, curved yellow centerline, and HUD."""
+        """Draw translucent road layer, continuous cyan borders, magenta dashes, yellow centerline, and HUD."""
         out = frame.copy()
         bh = float(self.cfg.bev_height)
 
-        if not track_lost and edge_bev_pts:
-            fpv_edges = self._project_bev_to_orig(edge_bev_pts, orig_w, orig_h)
-            for px, py in fpv_edges:
-                cv2.circle(out, (px, py), max(3, int(orig_w * 0.003)), (255, 220, 0), -1)
+        if not track_lost:
+            fpv_left = self._project_bev_to_orig(left_edge_bev, orig_w, orig_h) if left_edge_bev else []
+            fpv_right = self._project_bev_to_orig(right_edge_bev, orig_w, orig_h) if right_edge_bev else []
+
+            # Translucent road-surface layer between left & right borders
+            if len(fpv_left) >= 2 and len(fpv_right) >= 2:
+                poly_pts = np.array(fpv_left + list(reversed(fpv_right)), dtype=np.int32)
+                road_layer = out.copy()
+                cv2.fillPoly(road_layer, [poly_pts], (180, 210, 40))
+                cv2.addWeighted(road_layer, 0.18, out, 0.82, 0, out)
+
+            edge_thick = max(2, int(orig_w * 0.004))
+            if len(fpv_left) >= 2:
+                cv2.polylines(
+                    out,
+                    [np.array(fpv_left, dtype=np.int32).reshape((-1, 1, 2))],
+                    isClosed=False,
+                    color=(255, 220, 0),
+                    thickness=edge_thick,
+                    lineType=cv2.LINE_AA,
+                )
+            if len(fpv_right) >= 2:
+                cv2.polylines(
+                    out,
+                    [np.array(fpv_right, dtype=np.int32).reshape((-1, 1, 2))],
+                    isClosed=False,
+                    color=(255, 220, 0),
+                    thickness=edge_thick,
+                    lineType=cv2.LINE_AA,
+                )
 
         if not track_lost and raw_bev_pts:
             fpv_raw = self._project_bev_to_orig(raw_bev_pts, orig_w, orig_h)

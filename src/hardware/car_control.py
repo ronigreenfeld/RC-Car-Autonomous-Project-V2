@@ -183,7 +183,11 @@ class CarController:
             with self._lock:
                 if not self._running:
                     break
-                self._send_unlocked(self._state)
+                try:
+                    self._send_unlocked(self._state)
+                except OSError:
+                    # Keep heartbeat thread alive across transient WiFi blips
+                    pass
 
     def drive(self, throttle_pct: float, steering_pct: float) -> CarState:
         """Atomically set throttle (-100..+100) and steering (0..100) and send immediately."""

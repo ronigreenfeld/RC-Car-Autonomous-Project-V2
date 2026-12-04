@@ -29,7 +29,7 @@ import time
 from typing import AsyncGenerator, Optional
 
 import cv2
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 import numpy as np
 from pydantic import BaseModel
@@ -68,6 +68,7 @@ _active_car: Optional[CarController] = None
 _manual_throttle: float = 0.0
 _manual_steering: float = 50.0
 _manual_cmd_ts: float = 0.0
+_last_dispatched_manual: tuple[float, float] = (0.0, 50.0)
 
 _state: dict = {
     "running": False,
@@ -224,7 +225,7 @@ def _stop_io_worker(
 
 def _run_live_car_loop(mode: str, controller: LaneController) -> None:
     """Live WiFi FPV RC car loop for both Manual (with Watchdog) and Autonomous (40% cap)."""
-    global latest_jpeg_frame, _active_car
+    global latest_jpeg_frame, _active_car, _last_dispatched_manual
 
     with _state_lock:
         record_live = bool(_state["record_live"])
@@ -263,18 +264,23 @@ def _run_live_car_loop(mode: str, controller: LaneController) -> None:
 
             while not _stop_event.is_set():
                 now = time.perf_counter()
+                watchdog_stop = False
                 with _state_lock:
                     show_overlay = bool(_state["show_overlay"])
                     m_throttle = _manual_throttle
                     m_steering = _manual_steering
                     m_ts = _manual_cmd_ts
-
-                # Enforce browser watchdog immediately in manual mode even if no new frame arrived
-                if mode == "live:manual":
-                    if (now - m_ts) > MANUAL_WATCHDOG_S:
+                    if mode == "live:manual" and (now - m_ts) > MANUAL_WATCHDOG_S:
                         m_throttle = 0.0
                         m_steering = 50.0
-                    car.drive(throttle_pct=m_throttle, steering_pct=m_steering)
+                        if _last_dispatched_manual != (0.0, 50.0):
+                            _last_dispatched_manual = (0.0, 50.0)
+                            watchdog_stop = True
+
+                # Only dispatch on watchdog timeout transition; key changes dispatch
+                # immediately in _apply_manual_command (avoids 200Hz UDP flood)
+                if watchdog_stop:
+                    car.drive(throttle_pct=0.0, steering_pct=50.0)
 
                 pkt = stream.get_latest_packet()
                 if pkt is None or pkt.frame_id == last_id:
@@ -825,6 +831,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     let isRunning = false;
     let currentSpeedCap = 12.0;
     const heldKeys = new Set();
+    let manualWs = null;
+    let manualInFlight = false;
+    let statusInFlight = false;
 
     function showTab(name, btn) {
       document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
@@ -925,16 +934,47 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       });
     }
 
-    async function sendManualHeartbeat() {
+    function ensureManualWs() {
+      if (!isRunning || activeMode !== 'live:manual') {
+        if (manualWs) {
+          try { manualWs.close(); } catch (e) {}
+          manualWs = null;
+        }
+        return;
+      }
+      if (manualWs && (manualWs.readyState === WebSocket.OPEN || manualWs.readyState === WebSocket.CONNECTING)) {
+        return;
+      }
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      try {
+        manualWs = new WebSocket(proto + '//' + location.host + '/ws/manual');
+        manualWs.onopen = () => sendManualHeartbeat();
+        manualWs.onclose = () => { manualWs = null; };
+        manualWs.onerror = () => {};
+      } catch (e) {
+        manualWs = null;
+      }
+    }
+
+    async function sendManualHeartbeat(isEdge = false) {
       if (!isRunning || activeMode !== 'live:manual') return;
       const cmd = computeManualCmd();
+      if (manualWs && manualWs.readyState === WebSocket.OPEN) {
+        manualWs.send(JSON.stringify(cmd));
+        return;
+      }
+      ensureManualWs();
+      if (manualInFlight && !isEdge) return;
+      manualInFlight = true;
       try {
         await fetch('/api/manual', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(cmd)
         });
-      } catch (e) {}
+      } catch (e) {} finally {
+        manualInFlight = false;
+      }
     }
 
     function mapKeyEvent(e) {
@@ -964,7 +1004,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         if (!heldKeys.has(mk)) {
           heldKeys.add(mk);
           updatePadHighlights();
-          sendManualHeartbeat();
+          sendManualHeartbeat(true);
         }
       }
     });
@@ -974,7 +1014,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       if (mk && heldKeys.has(mk)) {
         heldKeys.delete(mk);
         updatePadHighlights();
-        sendManualHeartbeat();
+        sendManualHeartbeat(true);
       }
     });
 
@@ -982,7 +1022,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       if (heldKeys.size > 0) {
         heldKeys.clear();
         updatePadHighlights();
-        sendManualHeartbeat();
+        sendManualHeartbeat(true);
       }
     });
 
@@ -992,12 +1032,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         e.preventDefault();
         btn.classList.add('active');
         heldKeys.add(k);
-        sendManualHeartbeat();
+        sendManualHeartbeat(true);
       });
       const release = () => {
         btn.classList.remove('active');
         heldKeys.delete(k);
-        sendManualHeartbeat();
+        sendManualHeartbeat(true);
       };
       btn.addEventListener('pointerup', release);
       btn.addEventListener('pointerleave', release);
@@ -1034,11 +1074,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     async function refreshStatus() {
+      if (statusInFlight) return;
+      statusInFlight = true;
       try {
         const res = await fetch('/api/status');
         const data = await res.json();
         activeMode = data.mode;
         isRunning = data.running;
+        ensureManualWs();
 
         document.getElementById('vWheel').textContent = data.wheel + '%';
         document.getElementById('vSpeed').textContent = data.speed + '%';
@@ -1084,11 +1127,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         document.getElementById('dlOverlay').className = art['overlay.mp4'] ? 'dl-link' : 'dl-link disabled';
         document.getElementById('dlRaw').className = art['raw.mp4'] ? 'dl-link' : 'dl-link disabled';
         document.getElementById('dlSnap').className = art['snapshot.jpg'] ? 'dl-link' : 'dl-link disabled';
-      } catch (e) {}
+      } catch (e) {} finally {
+        statusInFlight = false;
+      }
     }
 
     setInterval(refreshStatus, 500);
-    setInterval(sendManualHeartbeat, 100);
+    setInterval(sendManualHeartbeat, 120);
     refreshStatus();
   </script>
 </body>
@@ -1172,18 +1217,48 @@ async def api_set_options(req: OptionsRequest) -> dict:
         }
 
 
-@app.post("/api/manual")
-async def api_manual_cmd(req: ManualCmdRequest) -> dict:
-    """Update manual throttle/steering command and refresh browser watchdog timestamp."""
-    global _manual_throttle, _manual_steering, _manual_cmd_ts
+def _apply_manual_command(throttle: float, steering: float) -> tuple[float, float]:
+    """Update manual command, refresh watchdog, and dispatch UDP immediately on change."""
+    global _manual_throttle, _manual_steering, _manual_cmd_ts, _last_dispatched_manual
+    car: Optional[CarController] = None
+    should_dispatch = False
     with _state_lock:
         cap = float(_state["speed_cap"])
-        thr = float(np.clip(req.throttle, -cap, cap))
-        steer = float(np.clip(req.steering, 0.0, 100.0))
+        thr = float(np.clip(throttle, -cap, cap))
+        steer = float(np.clip(steering, 0.0, 100.0))
         _manual_throttle = thr
         _manual_steering = steer
         _manual_cmd_ts = time.perf_counter()
+        if _active_car is not None and _state["mode"] == "live:manual":
+            if (thr, steer) != _last_dispatched_manual:
+                _last_dispatched_manual = (thr, steer)
+                car = _active_car
+                should_dispatch = True
+    if should_dispatch and car is not None:
+        car.drive(throttle_pct=thr, steering_pct=steer)
+    return thr, steer
+
+
+@app.post("/api/manual")
+async def api_manual_cmd(req: ManualCmdRequest) -> dict:
+    """Update manual throttle/steering command and refresh browser watchdog timestamp."""
+    thr, steer = _apply_manual_command(req.throttle, req.steering)
     return {"ok": True, "throttle": thr, "steering": steer}
+
+
+@app.websocket("/ws/manual")
+async def ws_manual_control(ws: WebSocket) -> None:
+    """Low-latency WebSocket channel for real-time manual driving (zero HTTP overhead)."""
+    await ws.accept()
+    try:
+        while True:
+            data = await ws.receive_json()
+            thr = float(data.get("throttle", 0.0))
+            steer = float(data.get("steering", 50.0))
+            _apply_manual_command(thr, steer)
+    except (WebSocketDisconnect, Exception):
+        # Safety: immediately zero throttle on disconnect
+        _apply_manual_command(0.0, 50.0)
 
 
 @app.post("/api/pause")
@@ -1210,7 +1285,7 @@ async def api_snapshot() -> dict:
 @app.post("/api/start")
 async def api_start() -> dict:
     """Start the background Producer thread."""
-    global _worker_thread, _manual_throttle, _manual_steering, _manual_cmd_ts
+    global _worker_thread, _manual_throttle, _manual_steering, _manual_cmd_ts, _last_dispatched_manual
     with _state_lock:
         if _state["running"]:
             return {"ok": True, "running": True}
@@ -1218,6 +1293,7 @@ async def api_start() -> dict:
         _manual_throttle = 0.0
         _manual_steering = 50.0
         _manual_cmd_ts = 0.0
+        _last_dispatched_manual = (0.0, 50.0)
         _state["running"] = True
         _state["paused"] = False
         _state["laps"] = 0

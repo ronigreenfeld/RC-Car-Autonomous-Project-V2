@@ -825,6 +825,8 @@ class LaneController:
                 self._prev_corridor_center_x = cx
             else:
                 self._prev_corridor_center_x = 0.35 * cx + 0.65 * self._prev_corridor_center_x
+        elif self._smooth_left_poly is None and self._smooth_right_poly is None:
+            self._prev_corridor_center_x = None
 
         return center_pts, left_curve, right_curve, edge_conf, road_min_y
 

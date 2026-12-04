@@ -16,7 +16,7 @@
 
 ### 16-Byte UDP Control Packet
 * **Base template:** `ca 47 d5 00 00 00 00 00 66 80 80 80 00 00 80 99`
-* `packet[9]` (**Steering** `0x00`–`0xFF`): `0x80` (`128`) = centered (`0°`); `< 0x80` = left; `> 0x80` = right.
+* `packet[9]` (**Steering** `0x00`–`0xFF`): `0x74` (`116`) = calibrated center (`0°`); `< 0x74` = left; `> 0x74` = right.
 * `packet[10]` (**Throttle** `0x00`–`0xFF`): `0x80` (`128`) = stop; `0x81`–`0xFF` = forward; `0x7F`–`0x00` = reverse.
 * `packet[14]` (**Checksum**): `packet[9] ^ packet[10] ^ packet[11]`.
 
@@ -26,9 +26,9 @@
 
 ## 2. Layered Software Architecture
 
-1. **`src/hardware/car_config.py` (`CarConfig`):** Single source of truth for network endpoints, UDP offsets, steering geometry (`max_steer_deg = 30.0`, aligned 1:1 with `VehicleConfig` and `VisionConfig`), raw byte calibration (`steering_raw_min/center/max`, `throttle_raw_min/stop/max`, `throttle_deadzone_raw`), and axis inversion flags.
+1. **`src/hardware/car_config.py` (`CarConfig`):** Single source of truth for network endpoints, UDP offsets, steering geometry (`max_steer_deg = 19.0°`, aligned 1:1 with `VehicleConfig` and `VisionConfig`), raw byte calibration (`steering_raw_center = 0x74`, `steering_raw_min/max`, `throttle_raw_min/stop/max`, `throttle_deadzone_raw`), and axis inversion flags.
 2. **`src/hardware/car_control.py` (`CarController`):** Thread-safe UDP controller exposing normalized APIs:
-   * `steering_pct` in `[0.0, 100.0]` (`0%` = `-30°`, `50%` = `0°`, `100%` = `+30°`) via piecewise-linear mapping around `steering_raw_center`.
+   * `steering_pct` in `[0.0, 100.0]` (`0%` = `-19°`, `50%` = `0°`, `100%` = `+19°`) via piecewise-linear mapping around `steering_raw_center`.
    * `throttle_pct` in `[-100.0, +100.0]` (`0%` = stop, `+100%` = full forward).
    * Angle API: `drive_angle(throttle_pct, steering_deg)` and `set_steering_angle(deg)`.
    * **Instant Dispatch + 40 Hz Heartbeat:** Every command sends a UDP packet immediately (`< 1 ms`), while a background thread refreshes state at 40 Hz.
@@ -44,7 +44,7 @@
 
 ## 3. Integration with `LaneController` & Web Dashboard
 
-* **Web Dashboard (`src/app.py`):** Exposes `live:manual` (`W/A/S/D` + touch pad, `350 ms` browser watchdog, toggleable real-time Vision Overlay) and `live:auto` (closed-loop `LaneController` with a `40%` safety speed cap, `SPACE` Emergency Stop, hardware recording, and `snapshot.jpg` capture).
+* **Web Dashboard (`src/app.py`):** Exposes `live:manual` (low-latency `/ws/manual` WebSocket + `POST /api/manual` fallback, `W/A/S/D` + touch pad, `350 ms` browser watchdog, toggleable real-time Vision Overlay) and `live:auto` (closed-loop `LaneController` with a live `Speed Cap` slider `5%–40%`, default `12%`, stale-frame safety timeout, `SPACE` Emergency Stop, hardware recording, and `snapshot.jpg` capture).
 
 ```python
 from src.hardware import CarController, VideoStream

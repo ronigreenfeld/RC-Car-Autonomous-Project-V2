@@ -9,7 +9,7 @@
 Based on the physical mini FPV RC setup on printed indoor racing mats:
 1. **Camera Geometry Match:** Low camera height (2–4 cm above ground), wide FOV (~90°–120°), downward pitch, and perspective foreshortening.
 2. **Track Visual Match:** Supports both dark-asphalt mats (white dashed centerline + red-and-white curbs) and white lab mats (continuous black lane borders + dashed black centerline on a dark indoor floor).
-3. **Vehicle Kinematics Match:** Non-holonomic Ackermann/bicycle steering, bounded steering angle ($\pm 30^\circ$), motor lag, and realistic RC servo dynamics (low-pass EMA, slew-rate limit, deadband, and mechanical noise).
+3. **Vehicle Kinematics Match:** Non-holonomic Ackermann/bicycle steering, calibrated steering limit ($\pm 19^\circ$), motor lag, and realistic RC servo dynamics (low-pass EMA, slew-rate limit, deadband, and mechanical noise).
 4. **KISS Deployment:** Pure Python without GPU drivers, ROS2/Linux-only stacks, or multi-gigabyte game engines.
 5. **Direct Python Frame Access:** In-memory NumPy BGR frames at 30+ FPS with zero IPC overhead.
 
@@ -37,7 +37,7 @@ Based on the physical mini FPV RC setup on printed indoor racing mats:
      * `TrackEnvironment` (`original`): Dark asphalt outer loop with an inner S-bend.
      * `WhiteLabTrackEnvironment` (`white`): White mat on a dark floor with 2 continuous black borders, dashed black centerline, and 9 turns (39°–98.4°, all $\le 100^\circ$).
 2. **Ackermann Kinematics & Realistic RC Servo Dynamics (`RCVehicle`):**
-   * State: $(x, y, \theta, v, \delta)$ with wheelbase $L = 0.10\text{ m}$, $\delta_{\max} = 30^\circ$, $V_{\max} = 2.0\text{ m/s}$, and motor lag $\tau = 0.15\text{ s}$.
+   * State: $(x, y, \theta, v, \delta)$ with wheelbase $L = 0.10\text{ m}$, $\delta_{\max} = 19^\circ$, $V_{\max} = 2.0\text{ m/s}$, and motor lag $\tau = 0.15\text{ s}$.
    * Steering actuator pipeline: Gaussian noise ($\sigma = 1.2\%$) $\rightarrow$ EMA filter ($\alpha = 0.60$) $\rightarrow$ deadband ($0.012\text{ rad}$) $\rightarrow$ slew-rate limit ($3.2\text{ rad/s}$).
    * Kinematic update per timestep $\Delta t$:
      $$\dot{x} = v \cos(\theta), \quad \dot{y} = v \sin(\theta), \quad \dot{\theta} = \frac{v}{L} \tan(\delta)$$

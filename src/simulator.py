@@ -65,7 +65,7 @@ class RCVehicle:
         wheel_clipped = float(np.clip(wheel_pct + noise, 0.0, 100.0))
         speed_clipped = float(np.clip(speed_pct, 0.0, 100.0))
 
-        # Map wheel_pct [0..100] (50=straight) -> raw target delta [-30 deg, +30 deg]
+        # Map wheel_pct [0..100] (50=straight) -> raw target delta [-max_steer_deg, +max_steer_deg]
         steer_norm = (wheel_clipped - 50.0) / 50.0
         raw_target_delta = math.radians(steer_norm * self.cfg.max_steer_deg)
 

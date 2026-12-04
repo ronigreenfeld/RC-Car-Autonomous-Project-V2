@@ -14,7 +14,7 @@
 * **Vision & Control (`TestLaneController`):**
   * Centered dashed line outputs `wheel ≈ 50%` and high `speed`.
   * Left/right shifted dashes steer in the correct direction (`< 50%` / `> 50%`).
-  * Steep diagonal dashes trigger strong turn steering (`wheel > 75%`).
+  * Steep diagonal dashes trigger strong turn steering (`wheel > 68%`).
   * Blank / covered-lens frame triggers `track_lost = True`, `confidence = 0.0`, and `speed = recovery_speed` (`28%`).
   * Dynamic polarity auto-detection locks `white_on_dark` on dark asphalt and `black_on_white` on `WhiteLabTrackEnvironment`.
 * **Track & FPV Renderer (`TestTrackEnvironment`):**
@@ -23,8 +23,8 @@
   * Verifies `WhiteLabTrackEnvironment` rendering and `off_track_events` foul counting (1 event per `on_track -> off_track` transition).
 
 ### Level 2 — Web UI & API Integration Tests (`TestWebAPI`)
-* Exercises FastAPI `TestClient` across `/`, `/api/status`, `/api/mode`, `/api/start`, `/api/pause`, `/api/stop`, `/api/options`, `/api/manual`, `/api/snapshot`, and `/download/{telemetry.csv, overlay.mp4, raw.mp4, snapshot.jpg}`.
-* Verifies Simulator, Recorded Video, and Live mode endpoints, pause frame-freezing, snapshot export, and `40%` manual speed-cap clamping.
+* Exercises FastAPI `TestClient` across `/`, `/api/status`, `/api/mode`, `/api/start`, `/api/pause`, `/api/stop`, `/api/options`, `/api/manual`, `/ws/manual`, `/api/snapshot`, and `/download/{telemetry.csv, overlay.mp4, raw.mp4, snapshot.jpg}`.
+* Verifies Simulator, Recorded Video, and Live mode endpoints, pause frame-freezing, snapshot export, and live `Speed Cap` (`5%–40%`) clamping.
 
 ### Level 3 — Closed-Loop Simulation Benchmark (`run_sim.py --headless`)
 * **Pass Criteria:** Complete $\ge 1$ full lap in 60 seconds (`Laps >= 1`).

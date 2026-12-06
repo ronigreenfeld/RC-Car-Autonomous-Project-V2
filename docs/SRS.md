@@ -1,7 +1,7 @@
 # Software Requirements Specification (SRS)
 
 **Project:** Real-time Autonomous Control of RC Cars (Ex4: The Amazing Race)  
-**Version:** 1.4  
+**Version:** 1.5  
 
 ---
 
@@ -25,9 +25,9 @@ The system processes real-time FPV video from a mini RC car or a calibrated FPV 
 * **FR-2 (Real-Time Processing):** Each frame shall be processed sequentially in real time without blocking the control loop or web server.
 
 ### 2.2 Lane Detection & Overlay
-* **FR-3 (Dynamic Polarity, Continuous Borders & Bidirectional Dash Fusion):** The vision module shall automatically adapt to both `white_on_dark` (white dashes on dark asphalt) and `black_on_white` (black dashes and continuous black borders on a white mat via Black Top-Hat), track continuous left/right road borders across frames with anti-border-swap protection, gate chained centerline dashes inside the road corridor, cross-validate borders and dashes by confidence, and fit a smooth lane trajectory.
+* **FR-3 (Rolling Polarity, Raycast Borders & Bidirectional Dash Fusion):** The vision module shall continuously adapt between `white_on_dark` and `black_on_white` (via a 15-frame hysteresis window), track continuous left/right road borders via wall raycasting (`black_on_white`) with anti-border-swap protection, gate chained centerline dashes inside the road corridor, cross-validate borders and dashes by confidence, and fit a smooth lane trajectory.
 * **FR-4 (Visual Overlay):** The system shall render an overlay onto each frame showing:
-  * Translucent road-surface layer, continuous road-border curves (cyan), chained centerline dashes (magenta), fitted centerline curve (yellow), and lookahead target (orange).
+  * Translucent road-surface layer, continuous road-border curves (cyan), chained centerline dashes (magenta), fitted centerline curve (yellow), steering lookahead target (orange), and braking lookahead target with connecting line (green).
   * Real-time control values displayed on screen as `Wheel: XX%` and `Speed: YY%`.
 
 ### 2.3 Autonomous Control Computation
@@ -53,7 +53,7 @@ The system processes real-time FPV video from a mini RC car or a calibrated FPV 
 * **FR-8 (Web Interface):** The system shall provide a lightweight FastAPI web dashboard (`python -m src.app`, port `8000`) accessible from desktop and mobile browsers to:
   * Select the operating mode (3 Simulator tracks, Live RC Car Manual/Autonomous, or any recorded `.mp4` in `data/`).
   * Start, pause/resume (Simulator & Video), stop, or trigger Emergency Stop (`SPACE` in Live modes).
-  * Drive manually over a low-latency WebSocket (`/ws/manual`, `W/A/S/D` or touch pad with a `350 ms` server watchdog) with toggleable real-time Vision Overlay, or run Live Autonomous mode with an adjustable `Speed Cap` (`5%–40%`, default `12%`) and stale-frame safety stop.
+  * Drive manually over a low-latency WebSocket (`/ws/manual`, `W/A/S/D` or touch pad with a `350 ms` server watchdog) with toggleable real-time Vision Overlay, or run Live Autonomous mode with an adjustable `Speed Cap` (`5%–40%`, default `14%`), two-stage corner throttle, `0.35 s` `TRACK LOST` auto-stop, and stale-frame safety stop.
   * View the live MJPEG stream, RTSP status, and real-time telemetry (`Wheel`, `Speed`, `Laps`, `Off-Track`, `Time`).
   * Capture instant snapshots (`snapshot.jpg`) and download `raw.mp4`, `overlay.mp4`, `telemetry.csv`, and `snapshot.jpg`.
 

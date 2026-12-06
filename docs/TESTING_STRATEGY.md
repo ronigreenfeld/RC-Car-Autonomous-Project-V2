@@ -30,7 +30,7 @@
 * **Pass Criteria:** Complete $\ge 1$ full lap in 60 seconds (`Laps >= 1`).
 * **Optimization Metrics:** Maximize laps in 60 seconds while minimizing `off_track_events` (foul count) and `off_track_frames` across all 3 tracks (`--track lab`, `--track original`, `--track white`).
 * **Tuning Mechanism:**
-  * Closed-loop sweeps over Damped Pure Pursuit and braking parameters in `VisionConfig` (`lookahead_from_bottom_ratio`, `sharp_turn_lookahead_ratio`, `steer_gain`, `kd_cte`, `curvature_deadzone_a`, `curvature_brake_gain`, `min_speed`, `max_speed`) under realistic `RCVehicle` servo dynamics and `1.2%` steering noise.
+  * Closed-loop sweeps over Dual-Lookahead Pure Pursuit, Virtual Bumper, and braking parameters in `VisionConfig` (`straight_lookahead_ratio`, `lookahead_from_bottom_ratio`, `sharp_turn_lookahead_ratio`, `far_lookahead_ratio`, `steer_gain`, `kd_cte`, `bumper_margin_pct`, `max_bumper_steer_pct`, `far_offset_deadzone_px`, `far_offset_brake_gain`, `min_speed`, `max_speed`) under realistic `RCVehicle` servo dynamics and `1.2%` steering noise.
   * Exported `telemetry.csv` and `overlay.mp4` enable frame-by-frame analysis of steering smoothness and cornering behavior.
 
 ### Level 4 — Real FPV Video Regression (`run_video.py`)

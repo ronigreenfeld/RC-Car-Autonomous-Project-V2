@@ -54,6 +54,8 @@ class VisionConfig:
     min_bev_dash_area: int = 6
     max_bev_dash_area: int = 600
     max_bev_dash_dim: int = 72
+    bw_max_dash_area: int = 420
+    bw_max_dash_dim: int = 46
     asphalt_erode_px: int = 13
     min_chain_step_px: float = 12.0
     max_chain_dist_px: float = 115.0
@@ -62,7 +64,7 @@ class VisionConfig:
     default_lane_half_width_px: float = 68.0
     edge_sample_min_y_ratio: float = 0.06
     edge_margin_px: int = 8
-    edge_max_row_jump_px: float = 22.0
+    edge_max_row_jump_px: float = 34.0
     edge_temporal_band_px: float = 28.0
     edge_poly_ema_alpha: float = 0.45
     edge_reacquire_patience: int = 3
@@ -73,26 +75,42 @@ class VisionConfig:
     max_poly_curvature_a: float = 0.015
     poly_ema_alpha: float = 0.65
     target_x_ema_alpha: float = 0.72
-    wheel_ema_alpha: float = 0.85
+    target_x_max_jump_px: float = 90.0
+    wheel_ema_alpha: float = 0.68
+    max_wheel_step_pct: float = 22.0
+    d_cte_ema_alpha: float = 0.40
 
     # --- 6. Damped Pure Pursuit Controller & Curvature Braking ---
     wheelbase_m: float = 0.10
     max_steer_deg: float = 19.0
     bev_px_to_meters: float = 1.0 / 320.0
     camera_blind_spot_m: float = 0.14
-    lookahead_from_bottom_ratio: float = 0.52
-    sharp_turn_lookahead_ratio: float = 0.48
+    straight_lookahead_ratio: float = 0.56
+    lookahead_from_bottom_ratio: float = 0.45
+    sharp_turn_lookahead_ratio: float = 0.36
     sharp_curvature_thresh: float = 0.0022
+    far_lookahead_ratio: float = 0.80
+    edge_lane_conf_thresh: float = 0.70
     steer_gain: float = 1.45
     kd_cte: float = 6.5
-    steering_deadband_pct: float = 0.0
+    near_centering_gain: float = 0.08
+    near_centering_max_pct: float = 8.0
+    steering_deadband_pct: float = 2.5
 
-    min_speed: float = 34.0
+    min_speed: float = 45.0
     max_speed: float = 92.0
     curvature_deadzone_a: float = 0.0018
     curvature_brake_gain: float = 200.0
-    speed_curve_gamma: float = 1.75
+    far_offset_deadzone_px: float = 14.0
+    far_offset_brake_gain: float = 0.018
+    speed_curve_gamma: float = 1.35
     recovery_speed: float = 28.0
+
+    # --- 7. Virtual Bumper (Corridor Guard — injected after D-term) ---
+    bumper_margin_pct: float = 0.38
+    max_bumper_steer_pct: float = 18.0
+    bumper_exponential_k: float = 2.5
+    bumper_min_edge_conf: float = 0.45
 
 
 @dataclass
@@ -156,9 +174,11 @@ class LaneController:
         """Reset EMA filters and controller state between runs."""
         self._smooth_poly: Optional[tuple[float, float, float]] = None  # (a, b, c)
         self._smooth_target_x: Optional[float] = None
+        self._target_jump_strikes: int = 0
         self._smooth_la_ratio: float = self.cfg.lookahead_from_bottom_ratio
         self._smooth_wheel: float = 50.0
         self._last_cte: float = 0.0
+        self._smooth_d_cte: float = 0.0
         self._has_prev_cte: bool = False
         self._last_fallback: bool = False
         self._last_valid_wheel: float = 50.0
@@ -174,32 +194,68 @@ class LaneController:
         self._prev_corridor_center_x: Optional[float] = None
 
     def _resolve_polarity(self, bev_lab: np.ndarray) -> str:
-        """Auto-detect white-on-dark vs black-on-white from initial valid BEV frames."""
+        """Auto-detect white-on-dark vs black-on-white continuously with hysteresis.
+
+        Uses a rolling 15-frame vote window instead of a permanent 3-frame lock so
+        picking up the car or aiming at a dark background at startup never locks
+        the rest of the run into the wrong polarity.
+        """
         if self.cfg.track_polarity != "auto":
             return self.cfg.track_polarity
-        if self._detected_polarity is not None:
-            return self._detected_polarity
 
         L = bev_lab[:, :, 0]
         if float(np.std(L)) < 4.0:
-            return "white_on_dark"
+            return self._detected_polarity or "white_on_dark"
 
         bh, bw = L.shape
         roi_l = L[bh // 2:, bw // 5 : (4 * bw) // 5]
-        vote = "black_on_white" if float(np.median(roi_l)) >= 122.0 else "white_on_dark"
-        self._polarity_votes.append(vote)
-        if len(self._polarity_votes) >= 3:
-            bw_votes = self._polarity_votes.count("black_on_white")
-            self._detected_polarity = (
-                "black_on_white" if bw_votes > len(self._polarity_votes) // 2 else "white_on_dark"
-            )
-            return self._detected_polarity
-        return vote
+        med_l = float(np.median(roi_l))
 
-    def _compute_lookahead_ratio(self, curvature_a: float, using_fallback: bool) -> float:
-        """Smoothly blend lookahead ratio by curvature to prevent 1-frame target jumps."""
+        # Hysteresis thresholds prevent flickering near mid-gray transitions
+        if self._detected_polarity == "black_on_white":
+            vote = "white_on_dark" if med_l <= 110.0 else "black_on_white"
+        elif self._detected_polarity == "white_on_dark":
+            vote = "black_on_white" if med_l >= 126.0 else "white_on_dark"
+        else:
+            vote = "black_on_white" if med_l >= 122.0 else "white_on_dark"
+
+        self._polarity_votes.append(vote)
+        if len(self._polarity_votes) > 15:
+            self._polarity_votes.pop(0)
+
+        if self._detected_polarity is None:
+            if len(self._polarity_votes) >= 3:
+                bw_votes = self._polarity_votes.count("black_on_white")
+                self._detected_polarity = (
+                    "black_on_white" if bw_votes > len(self._polarity_votes) // 2 else "white_on_dark"
+                )
+                return self._detected_polarity
+            return vote
+
+        # Switch polarity cleanly if the opposite polarity dominates the rolling window
+        opp = "black_on_white" if self._detected_polarity == "white_on_dark" else "white_on_dark"
+        if len(self._polarity_votes) >= 10 and self._polarity_votes.count(opp) >= 10:
+            self._detected_polarity = opp
+            self._smooth_left_poly = None
+            self._smooth_right_poly = None
+            self._smooth_poly = None
+            self._last_left_y_span = None
+            self._last_right_y_span = None
+            self._prev_corridor_center_x = None
+
+        return self._detected_polarity
+
+    def _compute_lookahead_ratio(
+        self, curvature_a: float, using_fallback: bool, far_dx: float = 999.0
+    ) -> float:
+        """Smoothly blend lookahead: longer on fast straights (anti-zigzag), shorter in sharp turns."""
         if using_fallback:
             raw_ratio = self.cfg.sharp_turn_lookahead_ratio
+        elif (
+            abs(curvature_a) < self.cfg.curvature_deadzone_a
+            and far_dx < self.cfg.far_offset_deadzone_px
+        ):
+            raw_ratio = self.cfg.straight_lookahead_ratio
         else:
             low_a = self.cfg.sharp_curvature_thresh * 0.65
             high_a = self.cfg.sharp_curvature_thresh * 1.45
@@ -228,9 +284,9 @@ class LaneController:
         small = cv2.resize(frame, (pw, ph), interpolation=cv2.INTER_AREA)
         bev = cv2.warpPerspective(small, self._M, (bw, bh), flags=cv2.INTER_LINEAR)
 
-        # 2. LAB Filtering & Primary Road Corridor (+ pre-erosion corridor for edges)
+        # 2. LAB Filtering & Primary Road Corridor (+ walls mask for black_on_white raycast)
         bev_lab = cv2.cvtColor(bev, cv2.COLOR_BGR2LAB)
-        bev_mask, asphalt_corridor, raw_corridor = self._lab_masks(bev_lab)
+        bev_mask, asphalt_corridor, raw_corridor, walls_mask = self._lab_masks(bev_lab)
 
         # 3. Continuous Spatial/Temporal Edge Tracking + Bidirectional Dash Fusion
         (
@@ -239,7 +295,7 @@ class LaneController:
             right_curve_bev,
             edge_conf,
             road_min_y,
-        ) = self._extract_corridor_edges(raw_corridor)
+        ) = self._extract_corridor_edges(raw_corridor, walls_mask=walls_mask)
 
         if edge_conf >= 0.65:
             # Strong borders: strictly gate pink dashes to the central inner band of the road
@@ -283,6 +339,10 @@ class LaneController:
 
         dash_count = len(chained_pts)
 
+        # Phase 1: Treat high-confidence corridor edges as a full valid lane (no speed penalty)
+        using_edge_lane = edge_conf >= self.cfg.edge_lane_conf_thresh
+        using_weak_fallback = (dash_count < 2) and not using_edge_lane
+
         using_asphalt_fallback = False
         edge_blend_x: Optional[float] = None
         if dash_count >= 2:
@@ -299,7 +359,7 @@ class LaneController:
             poly_coeffs = self._fit_and_smooth_bev_poly(xs_px, ys_px)
         elif dash_count == 1 and len(edge_center_pts) >= 2:
             track_lost = False
-            using_asphalt_fallback = True
+            using_asphalt_fallback = using_weak_fallback
             confidence = max(0.60, edge_conf * 0.80)
             ex = np.array([p[0] for p in edge_center_pts], dtype=np.float64)
             ey = np.array([p[1] for p in edge_center_pts], dtype=np.float64)
@@ -307,7 +367,7 @@ class LaneController:
             edge_blend_x = chained_pts[0][0]
         elif len(edge_center_pts) >= 2:
             track_lost = False
-            using_asphalt_fallback = True
+            using_asphalt_fallback = using_weak_fallback
             confidence = max(0.45, edge_conf * 0.75)
             ex = np.array([p[0] for p in edge_center_pts], dtype=np.float64)
             ey = np.array([p[1] for p in edge_center_pts], dtype=np.float64)
@@ -326,46 +386,112 @@ class LaneController:
                 confidence = 0.0
                 poly_coeffs = self._smooth_poly
 
-        # 4. Pure Pursuit Geometric Steering & Proactive Curvature Braking
+        # 4. Pure Pursuit Geometric Steering (Near) & Dual-Lookahead Early Braking (Far)
+        near_target_bev: Optional[tuple[float, float]] = None
+        far_target_bev: Optional[tuple[float, float]] = None
         if track_lost or poly_coeffs is None:
             cte = self._last_cte
             self._has_prev_cte = False
+            self._smooth_d_cte = 0.0
             raw_wheel = self._last_valid_wheel
             speed = self.cfg.recovery_speed
         else:
             a, b, c = poly_coeffs
-            la_ratio = self._compute_lookahead_ratio(a, using_asphalt_fallback)
+            # Estimate far point first so straightaway lookahead can adapt smoothly
+            raw_y_far = float(int(bh * (1.0 - self.cfg.far_lookahead_ratio)))
+            y_far_pre = max(raw_y_far, float(road_min_y)) if road_min_y is not None else raw_y_far
+            y_far_pre = float(np.clip(y_far_pre, 0.0, bh * 0.65))
+            x_far_pre = self._eval_poly(poly_coeffs, y_far_pre)
+            est_near_x = self._eval_poly(poly_coeffs, bh * (1.0 - self._smooth_la_ratio))
+
+            la_ratio = self._compute_lookahead_ratio(
+                a, using_asphalt_fallback, far_dx=abs(x_far_pre - est_near_x)
+            )
             la_y = bh * (1.0 - la_ratio)
             raw_target_x = a * (la_y ** 2) + b * la_y + c
             if edge_blend_x is not None:
                 raw_target_x = 0.55 * raw_target_x + 0.45 * edge_blend_x
 
-            # Stabilize target X directly so deg=1/deg=2 transitions never jerk steering
+            # Temporal jump guard: reject sudden opposite-side target flips (e.g. 2 outlier dots)
+            bev_center_x = bw * 0.5
             if self._smooth_target_x is None:
                 self._smooth_target_x = raw_target_x
+                self._target_jump_strikes = 0
             else:
-                tx_alpha = self.cfg.target_x_ema_alpha
-                self._smooth_target_x = tx_alpha * raw_target_x + (1.0 - tx_alpha) * self._smooth_target_x
+                cross_flip = (raw_target_x - bev_center_x) * (self._smooth_target_x - bev_center_x) < 0.0
+                if (
+                    cross_flip
+                    and abs(raw_target_x - self._smooth_target_x) > self.cfg.target_x_max_jump_px
+                    and self._target_jump_strikes < 3
+                ):
+                    self._target_jump_strikes += 1
+                else:
+                    self._target_jump_strikes = 0
+                    tx_alpha = self.cfg.target_x_ema_alpha
+                    self._smooth_target_x = tx_alpha * raw_target_x + (1.0 - tx_alpha) * self._smooth_target_x
             target_x = self._smooth_target_x
+            near_target_bev = (target_x, la_y)
 
             if using_asphalt_fallback != self._last_fallback:
                 self._has_prev_cte = False
+                self._smooth_d_cte = 0.0
             self._last_fallback = using_asphalt_fallback
 
-            bev_center_x = bw * 0.5
             cte = float(np.clip((target_x - bev_center_x) / bev_center_x, -1.0, 1.0))
-            d_cte = (cte - self._last_cte) / max(dt, 1e-3) if self._has_prev_cte else 0.0
+            raw_d_cte = (cte - self._last_cte) / max(dt, 1e-3) if self._has_prev_cte else 0.0
+            d_alpha = self.cfg.d_cte_ema_alpha
+            self._smooth_d_cte = d_alpha * raw_d_cte + (1.0 - d_alpha) * self._smooth_d_cte
+            d_cte = self._smooth_d_cte
             self._last_cte = cte
             self._has_prev_cte = True
 
+            # Phase 2: Far-Lookahead braking point (clamped inside observed road)
+            y_far = float(np.clip(y_far_pre, 0.0, la_y))
+            x_far = self._eval_poly(poly_coeffs, y_far)
+            far_target_bev = (x_far, y_far)
+
             pp_wheel = self._compute_pure_pursuit_wheel(target_x, la_y)
             d_term = float(np.clip(self.cfg.kd_cte * d_cte, -14.0, 14.0))
-            raw_wheel = float(np.clip(pp_wheel + d_term, 0.0, 100.0))
-            self._last_valid_wheel = raw_wheel
-            speed = self._compute_speed(raw_wheel, curvature_a=a, fallback=using_asphalt_fallback)
+            bumper_offset = self._compute_virtual_bumper_offset(bw, bh, edge_conf)
 
+            # Near-bumper centering (Stanley-like): steer back toward centerline at y=0.90*bh,
+            # but never oppose an upcoming sharp turn indicated by Pure Pursuit or Far-Lookahead.
+            y_near = float(int(0.90 * bh))
+            x_near_poly = self._eval_poly(poly_coeffs, y_near)
+            near_err_px = x_near_poly - (bw * 0.5)
+            near_steer_offset = float(
+                np.clip(
+                    near_err_px * self.cfg.near_centering_gain,
+                    -self.cfg.near_centering_max_pct,
+                    self.cfg.near_centering_max_pct,
+                )
+            )
+            far_dir = x_far - (bw * 0.5)
+            pp_dir = pp_wheel - 50.0
+            if (abs(far_dir) > 25.0 and near_steer_offset * far_dir < 0.0) or (
+                abs(pp_dir) > 12.0 and near_steer_offset * pp_dir < 0.0
+            ):
+                near_steer_offset = 0.0
+
+            raw_wheel = float(
+                np.clip(pp_wheel + d_term + bumper_offset + near_steer_offset, 0.0, 100.0)
+            )
+            self._last_valid_wheel = raw_wheel
+
+            speed = self._compute_speed(
+                wheel=raw_wheel,
+                curvature_a=a,
+                far_dx=abs(x_far - target_x),
+                far_dy=max(12.0, la_y - y_far),
+                fallback=using_asphalt_fallback,
+            )
+
+        prev_wheel = self._smooth_wheel
         alpha_w = self.cfg.wheel_ema_alpha
-        self._smooth_wheel = alpha_w * raw_wheel + (1.0 - alpha_w) * self._smooth_wheel
+        ema_wheel = alpha_w * raw_wheel + (1.0 - alpha_w) * prev_wheel
+        max_step = float(np.clip(self.cfg.max_wheel_step_pct * (dt * 25.0), 14.0, 32.0))
+        slew_wheel = float(np.clip(ema_wheel, prev_wheel - max_step, prev_wheel + max_step))
+        self._smooth_wheel = slew_wheel
         wheel = float(np.clip(self._smooth_wheel, 0.0, 100.0))
         speed = float(np.clip(speed, 0.0, 100.0))
 
@@ -385,6 +511,8 @@ class LaneController:
                 using_fallback=using_asphalt_fallback,
                 left_edge_bev=left_curve_bev,
                 right_edge_bev=right_curve_bev,
+                near_target_bev=near_target_bev,
+                far_target_bev=far_target_bev,
             )
         else:
             overlay = frame
@@ -433,14 +561,16 @@ class LaneController:
             return np.where(labels == best_lid, np.uint8(255), np.uint8(0))
         return np.zeros_like(binary_mask)
 
-    def _lab_masks(self, bev_lab: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Return (dash_mask, eroded_corridor, raw_corridor) in BEV."""
+    def _lab_masks(
+        self, bev_lab: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]:
+        """Return (dash_mask, eroded_corridor, raw_corridor, walls_mask_or_None) in BEV."""
         L, A, B = cv2.split(bev_lab)
 
         # Reject completely blank / covered-lens frames
         if float(np.std(L)) < 4.0:
             empty = np.zeros_like(L)
-            return empty, empty, empty
+            return empty, empty, empty, None
 
         polarity = self._resolve_polarity(bev_lab)
         bh = L.shape[0]
@@ -466,7 +596,7 @@ class LaneController:
                 w = int(stats[lid, cv2.CC_STAT_WIDTH])
                 h = int(stats[lid, cv2.CC_STAT_HEIGHT])
                 span = max(w, h)
-                if span > self.cfg.max_bev_dash_dim or area > self.cfg.max_bev_dash_area:
+                if span > self.cfg.bw_max_dash_dim or area > self.cfg.bw_max_dash_area:
                     border_mask[labels == lid] = 255
                 elif area >= self.cfg.min_bev_dash_area:
                     dash_mask[labels == lid] = 255
@@ -488,7 +618,7 @@ class LaneController:
             corridor_raw = cv2.morphologyEx(corridor_raw, cv2.MORPH_CLOSE, self._asphalt_close_kernel)
             corridor_raw = self._trim_corridor_leaks(corridor_raw)
             corridor = cv2.erode(corridor_raw, self._asphalt_erode_kernel)
-            return dash_mask, corridor, corridor_raw
+            return dash_mask, corridor, corridor_raw, walls
 
         l_thresh = min(210, max(self.cfg.lab_l_min, int(l_median + self.cfg.lab_l_contrast_delta)))
         white_mask = np.where((L >= l_thresh) & neutral_a & neutral_b, np.uint8(255), np.uint8(0))
@@ -503,7 +633,7 @@ class LaneController:
             prev_center_x=self._prev_corridor_center_x,
         )
         corridor = cv2.erode(corridor_raw, self._asphalt_erode_kernel)
-        return white_mask, corridor, corridor_raw
+        return white_mask, corridor, corridor_raw, None
 
     @staticmethod
     def _trim_corridor_leaks(corridor_raw: np.ndarray) -> np.ndarray:
@@ -535,6 +665,8 @@ class LaneController:
         xs = np.array([p[0] for p in pts], dtype=np.float64)
         ys = np.array([p[1] for p in pts], dtype=np.float64)
         y_span = float(np.max(ys) - np.min(ys))
+        if y_span < 4.0:
+            return prev_poly
         if len(pts) >= 5 and y_span >= 40.0:
             a, b, c = np.polyfit(ys, xs, deg=2)
             a = float(np.clip(a, -0.012, 0.012))
@@ -579,8 +711,14 @@ class LaneController:
         raw_corridor: np.ndarray,
         rows: np.ndarray,
         use_prior: bool,
+        walls_mask: Optional[np.ndarray] = None,
     ) -> tuple[list[tuple[float, float]], list[tuple[float, float]]]:
-        """Scan bottom-to-top enforcing strict spatial continuity and optional temporal band."""
+        """Scan bottom-to-top enforcing strict spatial continuity and optional temporal band.
+
+        When `walls_mask` is provided (black_on_white mode), raycasts outward left/right
+        from the estimated lane center directly onto `walls_mask` so flood-fill leaks in
+        sharp turns never erase the road borders.
+        """
         _, bw = raw_corridor.shape
         margin = self.cfg.edge_margin_px
         max_jump = self.cfg.edge_max_row_jump_px
@@ -594,22 +732,54 @@ class LaneController:
         left_stopped, right_stopped = False, False
 
         for y in rows:
-            xs = np.flatnonzero(raw_corridor[y, :] > 0)
-            if len(xs) < 18:
-                if prev_xl is not None:
-                    left_breaks += 1
-                    if left_breaks >= 2:
-                        left_stopped = True
-                if prev_xr is not None:
-                    right_breaks += 1
-                    if right_breaks >= 2:
-                        right_stopped = True
-                continue
-            xl, xr = float(xs[0]), float(xs[-1])
-            if xr - xl < 24.0:
-                continue
+            xl: Optional[float] = None
+            xr: Optional[float] = None
 
-            if not left_stopped and xl > margin:
+            if walls_mask is not None:
+                # Raycast outward from estimated lane center on this row
+                if prev_xl is not None and prev_xr is not None:
+                    cx = int(np.clip(round(0.5 * (prev_xl + prev_xr)), 12, bw - 13))
+                elif self._smooth_poly is not None:
+                    cx = int(np.clip(round(self._eval_poly(self._smooth_poly, float(y))), 12, bw - 13))
+                elif self._prev_corridor_center_x is not None:
+                    cx = int(np.clip(round(self._prev_corridor_center_x), 12, bw - 13))
+                else:
+                    cx = bw // 2
+
+                row_w = walls_mask[y, :]
+                left_hits = np.flatnonzero(row_w[:cx] > 0)
+                if len(left_hits) > 0:
+                    cand_xl = float(left_hits[-1])
+                    if 10.0 <= (cx - cand_xl) <= 170.0 and cand_xl > margin:
+                        xl = cand_xl
+                right_hits = np.flatnonzero(row_w[cx:] > 0)
+                if len(right_hits) > 0:
+                    cand_xr = float(cx + right_hits[0])
+                    if 10.0 <= (cand_xr - cx) <= 170.0 and cand_xr < (bw - 1 - margin):
+                        xr = cand_xr
+                if xl is not None and xr is not None and (xr - xl) < 28.0:
+                    xl, xr = None, None
+            else:
+                xs = np.flatnonzero(raw_corridor[y, :] > 0)
+                if len(xs) < 18:
+                    if prev_xl is not None:
+                        left_breaks += 1
+                        if left_breaks >= 2:
+                            left_stopped = True
+                    if prev_xr is not None:
+                        right_breaks += 1
+                        if right_breaks >= 2:
+                            right_stopped = True
+                    continue
+                cand_xl, cand_xr = float(xs[0]), float(xs[-1])
+                if cand_xr - cand_xl < 24.0:
+                    continue
+                if cand_xl > margin:
+                    xl = cand_xl
+                if cand_xr < (bw - 1 - margin):
+                    xr = cand_xr
+
+            if not left_stopped and xl is not None:
                 ok_l = True
                 if use_prior and self._smooth_left_poly is not None:
                     pred_l = self._eval_poly(self._smooth_left_poly, float(y))
@@ -627,8 +797,12 @@ class LaneController:
                     left_breaks += 1
                     if left_breaks >= 2:
                         left_stopped = True
+            elif not left_stopped and prev_xl is not None:
+                left_breaks += 1
+                if left_breaks >= 2:
+                    left_stopped = True
 
-            if not right_stopped and xr < (bw - 1 - margin):
+            if not right_stopped and xr is not None:
                 ok_r = True
                 if use_prior and self._smooth_right_poly is not None:
                     pred_r = self._eval_poly(self._smooth_right_poly, float(y))
@@ -646,6 +820,10 @@ class LaneController:
                     right_breaks += 1
                     if right_breaks >= 2:
                         right_stopped = True
+            elif not right_stopped and prev_xr is not None:
+                right_breaks += 1
+                if right_breaks >= 2:
+                    right_stopped = True
 
         return left_pts, right_pts
 
@@ -715,7 +893,9 @@ class LaneController:
         return center_pts, left_curve, right_curve, road_min_y
 
     def _extract_corridor_edges(
-        self, raw_corridor: np.ndarray
+        self,
+        raw_corridor: np.ndarray,
+        walls_mask: Optional[np.ndarray] = None,
     ) -> tuple[
         list[tuple[float, float]],
         list[tuple[float, float]],
@@ -731,7 +911,9 @@ class LaneController:
 
         prev_left = self._smooth_left_poly
         prev_right = self._smooth_right_poly
-        left_pts, right_pts = self._scan_continuous_edges(raw_corridor, rows, use_prior=True)
+        left_pts, right_pts = self._scan_continuous_edges(
+            raw_corridor, rows, use_prior=True, walls_mask=walls_mask
+        )
 
         # --- Left border update with patience hysteresis & anti-swap guard ---
         if len(left_pts) >= 4:
@@ -744,7 +926,9 @@ class LaneController:
                 # Coast previous border across 1-3 frame glitches instead of jumping to parallel road
                 left_pts = []
             else:
-                cand_l, _ = self._scan_continuous_edges(raw_corridor, rows, use_prior=False)
+                cand_l, _ = self._scan_continuous_edges(
+                    raw_corridor, rows, use_prior=False, walls_mask=walls_mask
+                )
                 if len(cand_l) >= 4 and not self._is_border_swap(cand_l, prev_right, is_left=True):
                     left_pts = cand_l
                     self._left_missed = 0
@@ -765,7 +949,9 @@ class LaneController:
             if prev_right is not None and self._right_missed <= self.cfg.edge_reacquire_patience:
                 right_pts = []
             else:
-                _, cand_r = self._scan_continuous_edges(raw_corridor, rows, use_prior=False)
+                _, cand_r = self._scan_continuous_edges(
+                    raw_corridor, rows, use_prior=False, walls_mask=walls_mask
+                )
                 if len(cand_r) >= 4 and not self._is_border_swap(cand_r, prev_left, is_left=False):
                     right_pts = cand_r
                     self._right_missed = 0
@@ -860,6 +1046,8 @@ class LaneController:
         xs = np.array([p[0] for p in chained_pts], dtype=np.float64)
         ys = np.array([p[1] for p in chained_pts], dtype=np.float64)
         y_span = float(np.max(ys) - np.min(ys))
+        if y_span < 4.0:
+            return 0.0
         deg = 2 if (n >= 4 and y_span >= 35.0) else 1
         coeffs = np.polyfit(ys, xs, deg=deg)
         preds = np.polyval(coeffs, ys)
@@ -883,7 +1071,10 @@ class LaneController:
         """When dashes are strong and borders are weak, reject any border contradicting the dashes."""
         xs = np.array([p[0] for p in dash_pts], dtype=np.float64)
         ys = np.array([p[1] for p in dash_pts], dtype=np.float64)
-        deg = 2 if (len(dash_pts) >= 4 and float(np.max(ys) - np.min(ys)) >= 35.0) else 1
+        y_span = float(np.max(ys) - np.min(ys))
+        if y_span < 4.0:
+            return left_curve, right_curve, edge_center_pts
+        deg = 2 if (len(dash_pts) >= 4 and y_span >= 35.0) else 1
         dash_poly = np.polyfit(ys, xs, deg=deg)
         half_w = self._lane_half_width_ema
 
@@ -944,6 +1135,15 @@ class LaneController:
             if road_min_y is not None and cy < road_min_y - 24.0:
                 continue
 
+            # Reject stray outer-edge fragments in black_on_white when borders aren't locked
+            if (
+                self._detected_polarity == "black_on_white"
+                and left_poly is None
+                and right_poly is None
+                and (cx < 18.0 or cx > bw - 18.0)
+            ):
+                continue
+
             # Strictly gate dashes inside the continuous road borders (zero out-of-bounds pink dots)
             bounds = self._get_road_x_bounds(cy, left_poly, right_poly)
             if bounds is not None:
@@ -998,11 +1198,17 @@ class LaneController:
 
     def _asphalt_mass_center(self, asphalt_corridor: np.ndarray) -> Optional[float]:
         """Fallback: compute geometric X-center of asphalt in bottom half of BEV."""
-        bh, _ = asphalt_corridor.shape
+        bh, bw = asphalt_corridor.shape
         bottom_half = asphalt_corridor[bh // 2:, :]
         _, xs = np.where(bottom_half > 0)
         if len(xs) < self.cfg.min_asphalt_fallback_px:
             return None
+        # Reject open-floor blobs (no borders & >88% of frame width) in black_on_white mode
+        if self._detected_polarity == "black_on_white":
+            row_widths = np.count_nonzero(bottom_half > 0, axis=1)
+            valid_rows = row_widths[row_widths > 0]
+            if len(valid_rows) > 0 and float(np.median(valid_rows)) > 0.88 * bw:
+                return None
         return float(np.mean(xs))
 
     def _fit_and_smooth_bev_poly(
@@ -1013,7 +1219,9 @@ class LaneController:
             return self._smooth_poly
 
         y_span = float(np.max(ys) - np.min(ys))
-        if len(xs) >= 4 and y_span >= 35.0:
+        if y_span < 4.0:
+            coeffs = (0.0, 0.0, float(np.mean(xs)))
+        elif len(xs) >= 4 and y_span >= 35.0:
             a, b, c = np.polyfit(ys, xs, deg=2)
             a = float(np.clip(a, -self.cfg.max_poly_curvature_a, self.cfg.max_poly_curvature_a))
             # Anti-bulge guard: if the parabola's vertex bulges far outside the
@@ -1061,18 +1269,64 @@ class LaneController:
             return 50.0
         return wheel
 
-    def _compute_speed(
-        self, wheel: float, curvature_a: float = 0.0, fallback: bool = False
+    def _compute_virtual_bumper_offset(
+        self, bw: int, bh: int, edge_conf: float
     ) -> float:
-        """Proactively brake only when curvature |a| exceeds mild-curve deadzone."""
+        """Compute smooth exponential steering repulsion when close to a confident road edge."""
+        if edge_conf < self.cfg.bumper_min_edge_conf:
+            return 0.0
+
+        y_check = float(int(0.88 * bh))
+        car_cx = bw * 0.5
+        lane_half_width = max(32.0, self._lane_half_width_ema)
+        margin_px = max(1.0, lane_half_width * self.cfg.bumper_margin_pct)
+        k = self.cfg.bumper_exponential_k
+        denom = max(math.exp(k) - 1.0, 1e-6)
+
+        offset = 0.0
+        if self._smooth_left_poly is not None:
+            x_left = self._eval_poly(self._smooth_left_poly, y_check)
+            dist_to_left = car_cx - x_left
+            if dist_to_left < margin_px:
+                pen = float(np.clip((margin_px - dist_to_left) / margin_px, 0.0, 1.0))
+                offset += self.cfg.max_bumper_steer_pct * ((math.exp(k * pen) - 1.0) / denom)
+
+        if self._smooth_right_poly is not None:
+            x_right = self._eval_poly(self._smooth_right_poly, y_check)
+            dist_to_right = x_right - car_cx
+            if dist_to_right < margin_px:
+                pen = float(np.clip((margin_px - dist_to_right) / margin_px, 0.0, 1.0))
+                offset -= self.cfg.max_bumper_steer_pct * ((math.exp(k * pen) - 1.0) / denom)
+
+        return offset
+
+    def _compute_speed(
+        self,
+        wheel: float = 50.0,
+        curvature_a: float = 0.0,
+        far_dx: float = 0.0,
+        far_dy: float = 60.0,
+        fallback: bool = False,
+    ) -> float:
+        """Early-braking speed controller with far-lookahead, slope, and steering-based floor."""
         if fallback:
             return self.cfg.min_speed
 
+        gain_a = self.cfg.curvature_brake_gain
+        gain_b = self.cfg.far_offset_brake_gain
+        curv_sev = max(0.0, abs(curvature_a) - self.cfg.curvature_deadzone_a) * gain_a
+        offset_sev = max(0.0, far_dx - self.cfg.far_offset_deadzone_px) * gain_b
+        slope_sev = max(0.0, (far_dx / max(far_dy, 12.0)) - 0.35) * 0.90 if far_dx > 6.0 else 0.0
+        far_turn_severity = float(np.clip(max(curv_sev, offset_sev, slope_sev), 0.0, 1.0))
+
+        # Steering-based safety floor: never accelerate to max speed while wheel is turned hard
         turn_ratio = abs(wheel - 50.0) / 50.0
-        excess_a = max(0.0, abs(curvature_a) - self.cfg.curvature_deadzone_a)
-        curv_penalty = min(1.0, excess_a * self.cfg.curvature_brake_gain)
-        combined = max(turn_ratio ** self.cfg.speed_curve_gamma, curv_penalty)
-        speed = self.cfg.max_speed - (self.cfg.max_speed - self.cfg.min_speed) * combined
+        braking_factor = max(
+            far_turn_severity ** self.cfg.speed_curve_gamma,
+            turn_ratio ** self.cfg.speed_curve_gamma,
+        )
+
+        speed = self.cfg.max_speed - (self.cfg.max_speed - self.cfg.min_speed) * braking_factor
         return float(np.clip(speed, self.cfg.min_speed, self.cfg.max_speed))
 
     def _project_bev_to_orig(
@@ -1109,6 +1363,8 @@ class LaneController:
         using_fallback: bool,
         left_edge_bev: Optional[list[tuple[float, float]]] = None,
         right_edge_bev: Optional[list[tuple[float, float]]] = None,
+        near_target_bev: Optional[tuple[float, float]] = None,
+        far_target_bev: Optional[tuple[float, float]] = None,
     ) -> np.ndarray:
         """Draw translucent road layer, continuous cyan borders, magenta dashes, yellow centerline, and HUD."""
         out = frame.copy()
@@ -1163,8 +1419,14 @@ class LaneController:
 
             la_ratio = self._smooth_la_ratio
             la_y = bh * (1.0 - la_ratio)
-            la_x = a * (la_y ** 2) + b * la_y + c
+            la_x = near_target_bev[0] if near_target_bev is not None else (a * (la_y ** 2) + b * la_y + c)
             la_fpv = self._project_bev_to_orig([(la_x, la_y)], orig_w, orig_h)[0]
+
+            if far_target_bev is not None:
+                far_fpv = self._project_bev_to_orig([far_target_bev], orig_w, orig_h)[0]
+                cv2.line(out, la_fpv, far_fpv, (0, 230, 80), max(2, thickness // 2), cv2.LINE_AA)
+                cv2.circle(out, far_fpv, max(5, thickness + 1), (0, 230, 80), -1)
+
             cv2.circle(out, la_fpv, max(6, thickness + 2), (0, 180, 255), -1)
 
         font = cv2.FONT_HERSHEY_SIMPLEX

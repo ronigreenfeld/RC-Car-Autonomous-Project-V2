@@ -49,12 +49,13 @@ VALID_STATIC_MODES = {
     "live:manual",
     "live:auto",
 }
-LIVE_SPEED_CAP = 12.0
+LIVE_SPEED_CAP = 14.0
 LIVE_SPEED_CAP_MIN = 5.0
 LIVE_SPEED_CAP_MAX = 40.0
 MANUAL_WATCHDOG_S = 0.35
 LIVE_STALE_FRAME_MS = 150.0
 LIVE_FRAME_TIMEOUT_S = 0.50
+LIVE_TRACK_LOST_STOP_S = 0.35
 
 # Global latest JPEG frame (Consumer reads this without blocking Producer)
 latest_jpeg_frame: Optional[bytes] = None
@@ -261,6 +262,8 @@ def _run_live_car_loop(mode: str, controller: LaneController) -> None:
             fps_t0 = t_start
             fps_frames = 0
             measured_fps = 0.0
+            track_lost_since: Optional[float] = None
+            turn_entry_ts: Optional[float] = None
 
             while not _stop_event.is_set():
                 now = time.perf_counter()
@@ -299,6 +302,7 @@ def _run_live_car_loop(mode: str, controller: LaneController) -> None:
                         with _state_lock:
                             _state["speed"] = 0.0
                             _state["rtsp_status"] = f"STALE ({pkt.age_ms:.0f}ms)"
+                    time.sleep(0.002)
                     continue
 
                 dt = max(0.01, min(0.15, now - last_frame_t))
@@ -309,20 +313,52 @@ def _run_live_car_loop(mode: str, controller: LaneController) -> None:
                     with _state_lock:
                         speed_cap = float(_state["speed_cap"])
                     res = controller.process_frame(raw_frame, dt=dt, draw_overlay=True)
-                    # Map controller speed [34..92] into [min_turn_speed..speed_cap] so car never stalls in turns
-                    min_turn_speed = min(speed_cap, max(8.5, speed_cap * 0.65))
-                    speed_norm = float(np.clip((res.speed - 34.0) / (92.0 - 34.0), 0.0, 1.0))
-                    cmd_speed = min_turn_speed + speed_norm * (speed_cap - min_turn_speed)
-                    cmd_wheel = res.wheel
+                    if res.track_lost:
+                        turn_entry_ts = None
+                        if track_lost_since is None:
+                            track_lost_since = now
+                        if (now - track_lost_since) >= LIVE_TRACK_LOST_STOP_S:
+                            cmd_speed = 0.0
+                            cmd_wheel = 50.0
+                        else:
+                            min_turn_speed = min(speed_cap, max(10.0, speed_cap * 0.70))
+                            cmd_speed = min_turn_speed
+                            cmd_wheel = res.wheel
+                    else:
+                        track_lost_since = None
+                        # Two-stage corner throttle: brake down to ~70% cap on turn entry (0.35s)
+                        # to prevent overshooting, then ramp to ~85% cap mid-corner for brisk turns.
+                        in_turn = (abs(res.wheel - 50.0) >= 15.0) or (res.speed < 72.0)
+                        if in_turn:
+                            if turn_entry_ts is None:
+                                turn_entry_ts = now
+                            turn_elapsed = now - turn_entry_ts
+                            mid_blend = float(np.clip((turn_elapsed - 0.35) / 0.35, 0.0, 1.0))
+                            entry_floor = min(speed_cap, max(10.0, speed_cap * 0.70))
+                            mid_floor = min(speed_cap, max(12.5, speed_cap * 0.85))
+                            min_turn_speed = entry_floor + mid_blend * (mid_floor - entry_floor)
+                        else:
+                            turn_entry_ts = None
+                            min_turn_speed = min(speed_cap, max(10.0, speed_cap * 0.70))
+                        lo_s = controller.cfg.min_speed
+                        hi_s = max(lo_s + 1.0, controller.cfg.max_speed)
+                        speed_norm = float(np.clip((res.speed - lo_s) / (hi_s - lo_s), 0.0, 1.0))
+                        cmd_speed = min_turn_speed + speed_norm * (speed_cap - min_turn_speed)
+                        cmd_wheel = res.wheel
                     car.drive(throttle_pct=cmd_speed, steering_pct=cmd_wheel)
                     vis_frame = res.overlay_frame
+                    label_auto = (
+                        f"LIVE AUTO | TRACK LOST - STOPPED"
+                        if (res.track_lost and cmd_speed == 0.0)
+                        else f"LIVE AUTO | CAP {int(round(speed_cap))}% | OUT {cmd_speed:.1f}%"
+                    )
                     cv2.putText(
                         vis_frame,
-                        f"LIVE AUTO | CAP {int(round(speed_cap))}% | OUT {cmd_speed:.1f}%",
+                        label_auto,
                         (12, 52),
                         cv2.FONT_HERSHEY_SIMPLEX,
                         0.55,
-                        (0, 220, 255),
+                        (0, 80, 255) if (res.track_lost and cmd_speed == 0.0) else (0, 220, 255),
                         2,
                         cv2.LINE_AA,
                     )
@@ -783,8 +819,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <label><input type="checkbox" id="chkOverlay" checked onchange="updateOptions()" /> Real-Time Vision Overlay</label>
         <label><input type="checkbox" id="chkRecord" checked onchange="updateOptions()" /> Record Video</label>
         <label style="margin-left:auto;">
-          Speed Cap: <strong id="capVal" style="color:var(--warn)">12%</strong>
-          <input type="range" id="speedCapSlider" min="5" max="40" step="1" value="12" oninput="onCapInput()" onchange="updateOptions()" style="width:110px;accent-color:var(--warn);" />
+          Speed Cap: <strong id="capVal" style="color:var(--warn)">14%</strong>
+          <input type="range" id="speedCapSlider" min="5" max="40" step="1" value="14" oninput="onCapInput()" onchange="updateOptions()" style="width:110px;accent-color:var(--warn);" />
         </label>
       </div>
 
@@ -829,7 +865,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <script>
     let activeMode = 'simulator';
     let isRunning = false;
-    let currentSpeedCap = 12.0;
+    let currentSpeedCap = 14.0;
     const heldKeys = new Set();
     let manualWs = null;
     let manualInFlight = false;

@@ -13,10 +13,10 @@ Given a continuous First-Person View (FPV) video feed from a mini RC car, implem
 ## 2. Implemented System Modules
 
 1. **Real-Time Vision & Control Core (`src/vision_core.py`)**
-   * **Dynamic Polarity Detection:** Automatically detects `white_on_dark` (dark asphalt + white dashes) or `black_on_white` (white mat + black lines via Black Top-Hat + geometric border/dash separation) from the first valid frames.
-   * **IPM + Continuous Border Tracking + Bidirectional Dash Fusion:** Warps FPV frames to Bird's-Eye View (BEV), tracks continuous left/right road borders with 3-frame hysteresis and an anti-border-swap guard, gates chained centerline dashes strictly inside the detected road, cross-validates borders and dashes by confidence, and fits a smoothed 2nd-degree polynomial (`deg=1` fallback).
-   * **Damped Pure Pursuit & Proactive Braking:** Computes normalized **Wheel** (`0%–100%`, `50%` = straight) and **Speed** (`0%–100%`, forward only) using `max_steer_deg = 19.0°`, camera blind-spot offset (`0.14 m`), smooth curvature-blended lookahead, clamped derivative damping, and curvature deadzone braking.
-   * **Overlay Rendering:** Draws a translucent road-surface layer, continuous cyan road borders, magenta centerline dashes, yellow fitted centerline curve, orange lookahead point, and live `Wheel` / `Speed` HUD.
+   * **Rolling Dynamic Polarity Detection:** Continuously adapts between `white_on_dark` (dark asphalt + white dashes) and `black_on_white` (white mat + black lines via Black Top-Hat + geometric border/dash separation) using a 15-frame hysteresis window so startup handling never locks the wrong polarity.
+   * **IPM + Raycast Border Tracking + Bidirectional Dash Fusion:** Warps FPV frames to Bird's-Eye View (BEV), tracks continuous left/right road borders via direct wall raycasting (`black_on_white`, immune to flood-fill leaks) with 3-frame hysteresis and an anti-border-swap guard, gates chained centerline dashes strictly inside the detected road, cross-validates borders and dashes by confidence, and fits a smoothed 2nd-degree polynomial (`deg=1` fallback).
+   * **Dual-Lookahead Pure Pursuit, Virtual Bumper & Early Braking:** Computes normalized **Wheel** (`0%–100%`, `50%` = straight) and **Speed** (`45%–92%`, `28%` recovery) using `max_steer_deg = 19.0°`, camera blind-spot offset (`0.14 m`), speed/curvature-adaptive near lookahead (`0.36–0.56`) for steering, far lookahead (`0.80`) + steering safety floor for early braking, a post-D-term exponential Virtual Bumper, turn-aligned near-bumper centering, temporal jump guard, and steering slew-rate limiting.
+   * **Overlay Rendering:** Draws a translucent road-surface layer, continuous cyan road borders, magenta centerline dashes, yellow fitted centerline curve, orange steering lookahead point, green braking lookahead point with connecting trajectory line, and live `Wheel` / `Speed` HUD.
 2. **FPV Kinematic Simulator (`src/simulator.py`)**
    * Ackermann kinematic bicycle model (`RCVehicle`) with first-order motor lag, Gaussian steering noise, EMA servo filtering, slew-rate limiting, and steering deadband.
    * Three C2-smoothed closed-loop tracks:
@@ -27,7 +27,7 @@ Given a continuous First-Person View (FPV) video feed from a mini RC car, implem
 3. **KISS Web Application (`src/app.py`)**
    * Browser-based dashboard (desktop & smartphone friendly) supporting 3 simulator tracks, recorded `.mp4` videos in `data/`, and **Live WiFi FPV RC Car** modes:
      * `live:manual`: Low-latency WebSocket control (`/ws/manual`, `W/A/S/D` + arrows + touch pad, layout-independent, `350 ms` server watchdog) with toggleable real-time Vision Overlay.
-     * `live:auto`: Closed-loop autonomous driving with a live `Speed Cap` slider (`5%–40%`, default `12%`), stale-frame protection (`> 150 ms` skip, `> 500 ms` stop), and `SPACE` Emergency Stop.
+     * `live:auto`: Closed-loop autonomous driving with a live `Speed Cap` slider (`5%–40%`, default `14%`), two-stage corner throttle (`~70%` entry braking → `~85%` mid-corner), `0.35 s` `TRACK LOST` auto-stop, stale-frame protection (`> 150 ms` skip, `> 500 ms` stop), and `SPACE` Emergency Stop.
    * Includes live telemetry (`Wheel`, `Speed`, `Laps`, `Off-Track`, `Time`), `Pause/Resume`, one-click `Snapshot`, optional hardware recording, and artifact downloads (`raw.mp4`, `overlay.mp4`, `telemetry.csv`, `snapshot.jpg`).
 4. **Physical WiFi FPV Car Hardware Layer (`src/hardware/`, `manual_drive.py`)**
    * Thread-safe 16-byte UDP controller (`40 Hz` heartbeat + instant dispatch + fail-safe stop) calibrated to `max_steer_deg = 19.0°` and `steering_raw_center = 0x74` (`116`), aligned across hardware, simulator, and vision core.

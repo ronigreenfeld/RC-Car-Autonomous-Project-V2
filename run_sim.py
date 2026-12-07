@@ -183,101 +183,102 @@ def run_simulation(
         off_track_frames = 0
         score_60s = None
 
-    with open(out_path / "telemetry.csv", "w", newline="", encoding="utf-8") as f:
-        csv_writer = csv.writer(f)
-        csv_writer.writerow(["time", "frame", "wheel", "speed"])
+    try:
+        with open(out_path / "telemetry.csv", "w", newline="", encoding="utf-8") as f:
+            csv_writer = csv.writer(f)
+            csv_writer.writerow(["time", "frame", "wheel", "speed"])
 
-        while True:
-            if not gui and step >= total_steps:
-                break
+            while True:
+                if not gui and step >= total_steps:
+                    break
 
-            if not paused or step_once:
-                step_once = False
-                fpv_frame = env.render_fpv(car.x, car.y, car.theta)
-                res = controller.process_frame(fpv_frame, dt=dt, draw_overlay=True)
+                if not paused or step_once:
+                    step_once = False
+                    fpv_frame = env.render_fpv(car.x, car.y, car.theta)
+                    res = controller.process_frame(fpv_frame, dt=dt, draw_overlay=True)
 
-                car.update(res.wheel, res.speed, dt)
-                on_track, laps = env.check_state(car.x, car.y)
-                if not on_track:
-                    off_track_frames += 1
+                    car.update(res.wheel, res.speed, dt)
+                    on_track, laps = env.check_state(car.x, car.y)
+                    if not on_track:
+                        off_track_frames += 1
 
-                sim_time_s = step * dt
-                if gui and score_60s is None and sim_time_s >= duration_s:
-                    score_60s = (
-                        f"{duration_s:g}s MARK: {laps} LAPS | {env.off_track_events} OFF "
-                        f"(Continuing...)"
+                    sim_time_s = step * dt
+                    if gui and score_60s is None and sim_time_s >= duration_s:
+                        score_60s = (
+                            f"{duration_s:g}s MARK: {laps} LAPS | {env.off_track_events} OFF "
+                            f"(Continuing...)"
+                        )
+
+                    mini_map = env.render_global_map(car.x, car.y, car.theta, size=260)
+                    last_canvas = compose_pip_canvas(
+                        fpv_overlay=res.overlay_frame,
+                        mini_map=mini_map,
+                        laps=laps,
+                        sim_time_s=sim_time_s,
+                        on_track=on_track,
+                        off_track_events=env.off_track_events,
+                        track_label=track_label,
+                        paused=paused,
+                        score_60s=score_60s,
+                        show_controls=gui,
                     )
 
-                mini_map = env.render_global_map(car.x, car.y, car.theta, size=260)
-                last_canvas = compose_pip_canvas(
-                    fpv_overlay=res.overlay_frame,
-                    mini_map=mini_map,
-                    laps=laps,
-                    sim_time_s=sim_time_s,
-                    on_track=on_track,
-                    off_track_events=env.off_track_events,
-                    track_label=track_label,
-                    paused=paused,
-                    score_60s=score_60s,
-                    show_controls=gui,
-                )
+                    raw_writer.write(fpv_frame)
+                    overlay_writer.write(last_canvas)
+                    csv_writer.writerow([
+                        f"{sim_time_s:.4f}",
+                        step,
+                        f"{res.wheel:.2f}",
+                        f"{res.speed:.2f}",
+                    ])
+                    proc_times.append(res.processing_ms)
+                    step += 1
+                elif last_canvas is not None:
+                    # Re-render paused banner on top of the frozen frame
+                    display = last_canvas.copy()
+                    cv2.rectangle(display, (350, 18), (930, 62), (25, 25, 35), -1)
+                    cv2.rectangle(display, (350, 18), (930, 62), (0, 200, 255), 2)
+                    cv2.putText(
+                        display,
+                        "PAUSED  |  [SPACE] Resume  |  [N] Step 1 Frame",
+                        (370, 47),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.62,
+                        (0, 220, 255),
+                        2,
+                        cv2.LINE_AA,
+                    )
+                    cv2.imshow(win_name, display)
 
-                raw_writer.write(fpv_frame)
-                overlay_writer.write(last_canvas)
-                csv_writer.writerow([
-                    f"{sim_time_s:.4f}",
-                    step,
-                    f"{res.wheel:.2f}",
-                    f"{res.speed:.2f}",
-                ])
-                proc_times.append(res.processing_ms)
-                step += 1
-            elif last_canvas is not None:
-                # Re-render paused banner on top of the frozen frame
-                display = last_canvas.copy()
-                cv2.rectangle(display, (350, 18), (930, 62), (25, 25, 35), -1)
-                cv2.rectangle(display, (350, 18), (930, 62), (0, 200, 255), 2)
-                cv2.putText(
-                    display,
-                    "PAUSED  |  [SPACE] Resume  |  [N] Step 1 Frame",
-                    (370, 47),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.62,
-                    (0, 220, 255),
-                    2,
-                    cv2.LINE_AA,
-                )
-                cv2.imshow(win_name, display)
-
-            if gui:
-                if not paused and last_canvas is not None:
-                    cv2.imshow(win_name, last_canvas)
-                key = cv2.waitKey(25 if paused else 1) & 0xFF
-                if key in (ord("q"), ord("Q"), ord("/"), 27):
-                    break
-                if key == ord(" "):
-                    paused = not paused
-                elif key in (ord("n"), ord("N")) and paused:
-                    step_once = True
-                elif key in (ord("r"), ord("R")):
-                    reset_run(current_track)
-                    paused = False
-                elif key == ord("1"):
-                    reset_run("lab")
-                    paused = False
-                elif key == ord("2"):
-                    reset_run("original")
-                    paused = False
-                elif key == ord("3"):
-                    reset_run("white")
-                    paused = False
-                if cv2.getWindowProperty(win_name, cv2.WND_PROP_VISIBLE) < 1:
-                    break
-
-    raw_writer.release()
-    overlay_writer.release()
-    if gui:
-        cv2.destroyAllWindows()
+                if gui:
+                    if not paused and last_canvas is not None:
+                        cv2.imshow(win_name, last_canvas)
+                    key = cv2.waitKey(25 if paused else 1) & 0xFF
+                    if key in (ord("q"), ord("Q"), ord("/"), 27):
+                        break
+                    if key == ord(" "):
+                        paused = not paused
+                    elif key in (ord("n"), ord("N")) and paused:
+                        step_once = True
+                    elif key in (ord("r"), ord("R")):
+                        reset_run(current_track)
+                        paused = False
+                    elif key == ord("1"):
+                        reset_run("lab")
+                        paused = False
+                    elif key == ord("2"):
+                        reset_run("original")
+                        paused = False
+                    elif key == ord("3"):
+                        reset_run("white")
+                        paused = False
+                    if cv2.getWindowProperty(win_name, cv2.WND_PROP_VISIBLE) < 1:
+                        break
+    finally:
+        raw_writer.release()
+        overlay_writer.release()
+        if gui:
+            cv2.destroyAllWindows()
 
     wall_elapsed = time.perf_counter() - wall_start
     avg_proc_ms = sum(proc_times) / max(1, len(proc_times))

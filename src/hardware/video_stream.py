@@ -163,6 +163,7 @@ class VideoStream:
             raise ValueError(f"Unsupported backend: {backend!r} (expected 'auto', 'ffmpeg', or 'opencv')")
 
         self._lock = threading.Lock()
+        self._frame_cond = threading.Condition(self._lock)
         self._stop_event = threading.Event()
         self._frame_ready_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -207,6 +208,7 @@ class VideoStream:
                 frame_id=self._frames_received,
                 timestamp=now,
             )
+            self._frame_cond.notify_all()
         self._frame_ready_event.set()
 
     def _read_exact_into(self, stream: Any, buf: bytearray) -> bool:
@@ -217,7 +219,10 @@ class VideoStream:
         while received < size:
             if self._stop_event.is_set():
                 return False
-            n = stream.readinto(view[received:])
+            try:
+                n = stream.readinto(view[received:])
+            except (OSError, ValueError):
+                return False
             if not n:
                 return False
             received += n
@@ -227,15 +232,21 @@ class VideoStream:
         with self._lock:
             proc = self._proc
             self._proc = None
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.kill()
-            except OSError:
-                pass
-            try:
-                proc.wait(timeout=1.0)
-            except Exception:
-                pass
+        if proc is not None:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
 
     def _run_ffmpeg_loop(self) -> None:
         assert self._ffmpeg_exe is not None
@@ -265,7 +276,7 @@ class VideoStream:
                 cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
-                bufsize=65536,
+                bufsize=max(65536, yuv_frame_bytes),
                 creationflags=creationflags,
             )
             with self._lock:
@@ -367,6 +378,25 @@ class VideoStream:
             return self.get_latest_packet()
         return None
 
+    def wait_for_next_packet(
+        self, last_frame_id: int, timeout_s: float = 0.05
+    ) -> FramePacket | None:
+        """Block until a packet newer than `last_frame_id` arrives or `timeout_s` elapses."""
+        with self._frame_cond:
+            if self._latest_packet is not None and self._latest_packet.frame_id != last_frame_id:
+                return self._latest_packet
+            self._frame_cond.wait_for(
+                lambda: self._stop_event.is_set()
+                or (
+                    self._latest_packet is not None
+                    and self._latest_packet.frame_id != last_frame_id
+                ),
+                timeout=timeout_s,
+            )
+            if self._latest_packet is not None and self._latest_packet.frame_id != last_frame_id:
+                return self._latest_packet
+            return None
+
     def get_stats(self) -> StreamStats:
         """Return live FPS, frame age, resolution, backend, and connection state."""
         with self._lock:
@@ -392,6 +422,8 @@ class VideoStream:
     def stop(self) -> None:
         """Immediately terminate capture and stop the background reader thread."""
         self._stop_event.set()
+        with self._frame_cond:
+            self._frame_cond.notify_all()
         self._terminate_proc()
         thread = self._thread
         if thread is not None and thread.is_alive():

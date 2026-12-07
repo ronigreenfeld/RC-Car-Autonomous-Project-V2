@@ -1,7 +1,7 @@
 # Software Requirements Specification (SRS)
 
 **Project:** Real-time Autonomous Control of RC Cars (Ex4: The Amazing Race)  
-**Version:** 1.5  
+**Version:** 1.6  
 
 ---
 
@@ -51,11 +51,11 @@ The system processes real-time FPV video from a mini RC car or a calibrated FPV 
 
 ### 2.5 KISS Web Application (Smartphone & Desktop UI)
 * **FR-8 (Web Interface):** The system shall provide a lightweight FastAPI web dashboard (`python -m src.app`, port `8000`) accessible from desktop and mobile browsers to:
-  * Select the operating mode (3 Simulator tracks, Live RC Car Manual/Autonomous, or any recorded `.mp4` in `data/`).
-  * Start, pause/resume (Simulator & Video), stop, or trigger Emergency Stop (`SPACE` in Live modes).
-  * Drive manually over a low-latency WebSocket (`/ws/manual`, `W/A/S/D` or touch pad with a `350 ms` server watchdog) with toggleable real-time Vision Overlay, or run Live Autonomous mode with an adjustable `Speed Cap` (`5%–40%`, default `14%`), two-stage corner throttle, `0.35 s` `TRACK LOST` auto-stop, and stale-frame safety stop.
-  * View the live MJPEG stream, RTSP status, and real-time telemetry (`Wheel`, `Speed`, `Laps`, `Off-Track`, `Time`).
-  * Capture instant snapshots (`snapshot.jpg`) and download `raw.mp4`, `overlay.mp4`, `telemetry.csv`, and `snapshot.jpg`.
+  * Select the operating mode from the browser dropdown (3 Simulator tracks and Live RC Car Manual/Autonomous; recorded `.mp4` videos in `data/` are supported via `run_video.py` and the `/api/mode` backend endpoint).
+  * Start, restart (`R`), pause/resume (Simulator & Video), stop, or trigger Emergency Stop (`SPACE` in Live modes), with an F1 3-2-1-GO start countdown (`M` mute) and 60s progress bar.
+  * Drive manually over a low-latency WebSocket (`/ws/manual`, `W/A/S/D` or touch pad with a `350 ms` server watchdog) with independent `Manual Speed` (`10%–100%`, default `40%`) and toggleable real-time Vision Overlay, or run Live Autonomous mode with an adjustable `Speed Cap` (`5%–40%`, default `16%`), two-stage corner throttle, `0.35 s` `TRACK LOST` auto-stop, and stale-frame safety stop.
+  * View the live MJPEG stream, SVG cockpit gauges, RTSP status, and real-time telemetry (`Wheel`, `Speed`, `Laps`, `Off-Track`, `Time`).
+  * Capture instant snapshots (`snapshot.jpg`) and download `raw.mp4`, `overlay.mp4`, `telemetry.csv`, `snapshot.jpg`, or a bundled archive (`rc_run_artifacts.zip` via `/download/all.zip`).
 
 ---
 
@@ -85,6 +85,6 @@ The system processes real-time FPV video from a mini RC car or a calibrated FPV 
 | :--- | :--- | :--- |
 | FR-3, FR-4 | Visual inspection on dark-asphalt & white-mat FPV videos | Correct auto-polarity; yellow centerline tracks dashes; Wheel/Speed HUD visible |
 | FR-5, FR-7 | Automated CSV & video check (`tests/test_system.py`) | CSV matches `time,frame,wheel,speed` schema and source frame count |
-| PR-1, PR-2 | 60-second headless simulator runs (`run_sim.py`) | $\ge 1$ lap in 60s; `0` off-track fouls on Lab Mat and Track 3 (White/Black) |
+| PR-1, PR-2 | 60-second headless simulator runs (`run_sim.py`) | $\ge 1$ lap in 60s; `0` off-track fouls across Lab Mat, Original, and Track 3 (White/Black) |
 | PR-3 | Per-frame latency benchmark | Mean vision time `< 15 ms/frame` (well under 33–40 ms budget) |
 | FR-8, SR-3 | Web API integration tests & browser check | Launch via `python -m src.app`; operate and download artifacts via browser |

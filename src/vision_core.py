@@ -98,7 +98,7 @@ class VisionConfig:
     steering_deadband_pct: float = 2.5
 
     min_speed: float = 45.0
-    max_speed: float = 92.0
+    max_speed: float = 95.0
     curvature_deadzone_a: float = 0.0018
     curvature_brake_gain: float = 200.0
     far_offset_deadzone_px: float = 14.0
@@ -106,11 +106,12 @@ class VisionConfig:
     speed_curve_gamma: float = 1.35
     recovery_speed: float = 28.0
 
-    # --- 7. Virtual Bumper (Corridor Guard — injected after D-term) ---
-    bumper_margin_pct: float = 0.38
-    max_bumper_steer_pct: float = 18.0
-    bumper_exponential_k: float = 2.5
+    # --- 7. Virtual Bumper & Anti-Chord-Cutting (injected after D-term) ---
+    bumper_margin_pct: float = 0.56
+    max_bumper_steer_pct: float = 26.0
+    bumper_exponential_k: float = 2.2
     bumper_min_edge_conf: float = 0.45
+    apex_outer_shift_ratio: float = 0.11
 
 
 @dataclass
@@ -183,6 +184,7 @@ class LaneController:
         self._last_fallback: bool = False
         self._last_valid_wheel: float = 50.0
         self._detected_polarity: Optional[str] = None
+        self._active_polarity: str = "white_on_dark"
         self._polarity_votes: list[str] = []
         self._lane_half_width_ema: float = self.cfg.default_lane_half_width_px
         self._smooth_left_poly: Optional[tuple[float, float, float]] = None
@@ -192,6 +194,7 @@ class LaneController:
         self._last_left_y_span: Optional[tuple[float, float]] = None
         self._last_right_y_span: Optional[tuple[float, float]] = None
         self._prev_corridor_center_x: Optional[float] = None
+        self._last_overlay_ctx: Optional[dict] = None
 
     def _resolve_polarity(self, bev_lab: np.ndarray) -> str:
         """Auto-detect white-on-dark vs black-on-white continuously with hysteresis.
@@ -280,8 +283,12 @@ class LaneController:
         pw, ph = self.cfg.proc_width, self.cfg.proc_height
         bw, bh = self.cfg.bev_width, self.cfg.bev_height
 
-        # 1. Resize & Warp to Bird's-Eye View (IPM)
-        small = cv2.resize(frame, (pw, ph), interpolation=cv2.INTER_AREA)
+        # 1. Resize (skip if already proc_width x proc_height) & Warp to Bird's-Eye View (IPM)
+        small = (
+            frame
+            if (orig_w == pw and orig_h == ph)
+            else cv2.resize(frame, (pw, ph), interpolation=cv2.INTER_AREA)
+        )
         bev = cv2.warpPerspective(small, self._M, (bw, bh), flags=cv2.INTER_LINEAR)
 
         # 2. LAB Filtering & Primary Road Corridor (+ walls mask for black_on_white raycast)
@@ -412,6 +419,14 @@ class LaneController:
             if edge_blend_x is not None:
                 raw_target_x = 0.55 * raw_target_x + 0.45 * edge_blend_x
 
+            # Anti-Chord-Cutting: subtle outward shift (<=8px) in sharp turns keeps all 4 wheels centered
+            if not using_asphalt_fallback and edge_conf >= self.cfg.bumper_min_edge_conf:
+                far_dx_signed = x_far_pre - raw_target_x
+                if abs(far_dx_signed) > 18.0:
+                    turn_strength = min(1.0, (abs(far_dx_signed) - 18.0) / 50.0)
+                    max_shift = min(8.0, self._lane_half_width_ema * self.cfg.apex_outer_shift_ratio)
+                    raw_target_x -= math.copysign(turn_strength * max_shift, far_dx_signed)
+
             # Temporal jump guard: reject sudden opposite-side target flips (e.g. 2 outlier dots)
             bev_center_x = bw * 0.5
             if self._smooth_target_x is None:
@@ -495,25 +510,25 @@ class LaneController:
         wheel = float(np.clip(self._smooth_wheel, 0.0, 100.0))
         speed = float(np.clip(speed, 0.0, 100.0))
 
-        # 5. Back-project detections & curved centerline to original FPV frame
+        # 5. Store lightweight overlay context so live callers can actuate before drawing
+        self._last_overlay_ctx = {
+            "orig_w": orig_w,
+            "orig_h": orig_h,
+            "poly_coeffs": poly_coeffs,
+            "raw_bev_pts": chained_pts,
+            "wheel": wheel,
+            "speed": speed,
+            "confidence": confidence,
+            "track_lost": track_lost,
+            "dash_count": dash_count,
+            "using_fallback": using_asphalt_fallback,
+            "left_edge_bev": left_curve_bev,
+            "right_edge_bev": right_curve_bev,
+            "near_target_bev": near_target_bev,
+            "far_target_bev": far_target_bev,
+        }
         if draw_overlay:
-            overlay = self._render_overlay(
-                frame=frame,
-                orig_w=orig_w,
-                orig_h=orig_h,
-                poly_coeffs=poly_coeffs,
-                raw_bev_pts=chained_pts,
-                wheel=wheel,
-                speed=speed,
-                confidence=confidence,
-                track_lost=track_lost,
-                dash_count=dash_count,
-                using_fallback=using_asphalt_fallback,
-                left_edge_bev=left_curve_bev,
-                right_edge_bev=right_curve_bev,
-                near_target_bev=near_target_bev,
-                far_target_bev=far_target_bev,
-            )
+            overlay = self._render_overlay(frame=frame, **self._last_overlay_ctx)
         else:
             overlay = frame
 
@@ -527,6 +542,12 @@ class LaneController:
             processing_ms=elapsed_ms,
             cte=cte,
         )
+
+    def render_last_overlay(self, frame: np.ndarray) -> np.ndarray:
+        """Render the vision overlay for the most recently processed frame."""
+        if self._last_overlay_ctx is None:
+            return frame.copy()
+        return self._render_overlay(frame=frame, **self._last_overlay_ctx)
 
     @staticmethod
     def _select_anchor_component(
@@ -573,6 +594,7 @@ class LaneController:
             return empty, empty, empty, None
 
         polarity = self._resolve_polarity(bev_lab)
+        self._active_polarity = polarity
         bh = L.shape[0]
         l_median = float(np.median(L[bh // 2:, :]))
         neutral_a = (A >= self.cfg.lab_a_min) & (A <= self.cfg.lab_a_max)
@@ -1137,7 +1159,7 @@ class LaneController:
 
             # Reject stray outer-edge fragments in black_on_white when borders aren't locked
             if (
-                self._detected_polarity == "black_on_white"
+                self._active_polarity == "black_on_white"
                 and left_poly is None
                 and right_poly is None
                 and (cx < 18.0 or cx > bw - 18.0)
@@ -1204,7 +1226,7 @@ class LaneController:
         if len(xs) < self.cfg.min_asphalt_fallback_px:
             return None
         # Reject open-floor blobs (no borders & >88% of frame width) in black_on_white mode
-        if self._detected_polarity == "black_on_white":
+        if self._active_polarity == "black_on_white":
             row_widths = np.count_nonzero(bottom_half > 0, axis=1)
             valid_rows = row_widths[row_widths > 0]
             if len(valid_rows) > 0 and float(np.median(valid_rows)) > 0.88 * bw:
@@ -1319,8 +1341,12 @@ class LaneController:
         slope_sev = max(0.0, (far_dx / max(far_dy, 12.0)) - 0.35) * 0.90 if far_dx > 6.0 else 0.0
         far_turn_severity = float(np.clip(max(curv_sev, offset_sev, slope_sev), 0.0, 1.0))
 
-        # Steering-based safety floor: never accelerate to max speed while wheel is turned hard
+        # Steering-based safety floor: never accelerate to max speed while wheel is turned hard.
+        # Corner-Exit Boost: once green far-lookahead already sees a straight exit ahead,
+        # relax the steering brake penalty so the car accelerates briskly out of the turn.
         turn_ratio = abs(wheel - 50.0) / 50.0
+        if far_dx < 16.0 and abs(curvature_a) < self.cfg.curvature_deadzone_a * 1.3:
+            turn_ratio *= 0.55
         braking_factor = max(
             far_turn_severity ** self.cfg.speed_curve_gamma,
             turn_ratio ** self.cfg.speed_curve_gamma,

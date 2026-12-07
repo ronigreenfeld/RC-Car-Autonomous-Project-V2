@@ -34,7 +34,8 @@ def process_video(video_path: str, output_root: str = "runs") -> None:
 
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+    raw_fps = cap.get(cv2.CAP_PROP_FPS)
+    fps = raw_fps if (raw_fps and raw_fps > 1.0) else 25.0
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     dt = 1.0 / fps
 
@@ -56,33 +57,34 @@ def process_video(video_path: str, output_root: str = "runs") -> None:
     lost_frames = 0
     frame_idx = 0
 
-    with open(csv_out, "w", newline="", encoding="utf-8") as f:
-        csv_writer = csv.writer(f)
-        csv_writer.writerow(["time", "frame", "wheel", "speed"])
+    try:
+        with open(csv_out, "w", newline="", encoding="utf-8") as f:
+            csv_writer = csv.writer(f)
+            csv_writer.writerow(["time", "frame", "wheel", "speed"])
 
-        while True:
-            ret, frame = cap.read()
-            if not ret:
-                break
+            while True:
+                ret, frame = cap.read()
+                if not ret:
+                    break
 
-            res = controller.process_frame(frame, dt=dt, draw_overlay=True)
-            writer.write(res.overlay_frame)
+                res = controller.process_frame(frame, dt=dt, draw_overlay=True)
+                writer.write(res.overlay_frame)
 
-            timestamp = frame_idx * dt
-            csv_writer.writerow([
-                f"{timestamp:.4f}",
-                frame_idx,
-                f"{res.wheel:.2f}",
-                f"{res.speed:.2f}",
-            ])
+                timestamp = frame_idx * dt
+                csv_writer.writerow([
+                    f"{timestamp:.4f}",
+                    frame_idx,
+                    f"{res.wheel:.2f}",
+                    f"{res.speed:.2f}",
+                ])
 
-            proc_times.append(res.processing_ms)
-            if res.track_lost:
-                lost_frames += 1
-            frame_idx += 1
-
-    cap.release()
-    writer.release()
+                proc_times.append(res.processing_ms)
+                if res.track_lost:
+                    lost_frames += 1
+                frame_idx += 1
+    finally:
+        cap.release()
+        writer.release()
 
     avg_ms = sum(proc_times) / max(1, len(proc_times))
     max_ms = max(proc_times) if proc_times else 0.0

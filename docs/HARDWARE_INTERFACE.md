@@ -44,7 +44,7 @@
 
 ## 3. Integration with `LaneController` & Web Dashboard
 
-* **Web Dashboard (`src/app.py`):** Exposes `live:manual` (low-latency `/ws/manual` WebSocket + `POST /api/manual` fallback, `W/A/S/D` + touch pad, `350 ms` browser watchdog, toggleable real-time Vision Overlay) and `live:auto` (closed-loop `LaneController` with a live `Speed Cap` slider `5%–40%`, default `14%`, two-stage corner throttle, `0.35 s` `TRACK LOST` auto-stop, stale-frame safety timeout, `SPACE` Emergency Stop, hardware recording, and `snapshot.jpg` capture).
+* **Web Dashboard (`src/app.py`):** Exposes `live:manual` (low-latency `/ws/manual` WebSocket + `POST /api/manual` fallback, `W/A/S/D` + touch pad, `350 ms` browser watchdog, independent `Manual Speed` `10%–100%` with default `40%`, `1`–`0` presets and `+`/`-` `±10%`, toggleable real-time Vision Overlay) and `live:auto` (closed-loop `LaneController` with a live `Speed Cap` slider `5%–40%`, default `16%`, two-stage corner throttle, `0.35 s` `TRACK LOST` auto-stop, stale-frame safety timeout, `SPACE` Emergency Stop, hardware recording, `snapshot.jpg` capture, and bundled ZIP export `/download/all.zip`).
 
 ```python
 from src.hardware import CarController, VideoStream

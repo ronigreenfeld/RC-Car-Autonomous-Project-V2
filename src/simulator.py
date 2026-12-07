@@ -322,13 +322,14 @@ class TrackEnvironment:
         ])
 
         M = cv2.getPerspectiveTransform(src_pts, dst_pts)
+        border_bgr = (90, 90, 90) if self.surface_theme == "white_black" else (0, 120, 0)
         road_view = cv2.warpPerspective(
             self.map_img,
             M,
             (self.fpv_width, road_h),
             flags=cv2.INTER_LINEAR,
             borderMode=cv2.BORDER_CONSTANT,
-            borderValue=(0, 120, 0),
+            borderValue=border_bgr,
         )
 
         fpv = np.empty((self.fpv_height, self.fpv_width, 3), dtype=np.uint8)

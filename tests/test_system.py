@@ -191,6 +191,7 @@ class TestWebAPI(unittest.TestCase):
         app_module.RUN_DIR = Path(self._tmp_dir.name)
 
     def tearDown(self) -> None:
+        TestClient(app).post("/api/stop")
         app_module.RUN_DIR = self._orig_run_dir
         self._tmp_dir.cleanup()
 
@@ -275,7 +276,12 @@ class TestWebAPI(unittest.TestCase):
 
         client.post(
             "/api/options",
-            json={"show_overlay": True, "record_live": True, "speed_cap": 14.0, "manual_speed": 40.0},
+            json={
+                "show_overlay": True,
+                "record_live": True,
+                "speed_cap": app_module.LIVE_SPEED_CAP,
+                "manual_speed": app_module.MANUAL_SPEED_DEFAULT,
+            },
         )
 
         # Live modes accepted by /api/mode

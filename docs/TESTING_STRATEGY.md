@@ -24,13 +24,13 @@
 
 ### Level 2 — Web UI & API Integration Tests (`TestWebAPI`)
 * Exercises FastAPI `TestClient` across `/`, `/api/status`, `/api/mode`, `/api/start`, `/api/pause`, `/api/stop`, `/api/options`, `/api/manual`, `/ws/manual`, `/api/snapshot`, and `/download/{telemetry.csv, overlay.mp4, raw.mp4, snapshot.jpg}`.
-* Verifies Simulator, Recorded Video, and Live mode endpoints, pause frame-freezing, snapshot export, and live `Speed Cap` (`5%–40%`) clamping.
+* Verifies Simulator, Recorded Video, and Live mode endpoints, pause frame-freezing, snapshot export, autonomous `Speed Cap` (`5%–40%`, default `16%`), and `manual_speed` (`10%–100%`, default `40%`) clamping.
 
 ### Level 3 — Closed-Loop Simulation Benchmark (`run_sim.py --headless`)
 * **Pass Criteria:** Complete $\ge 1$ full lap in 60 seconds (`Laps >= 1`).
 * **Optimization Metrics:** Maximize laps in 60 seconds while minimizing `off_track_events` (foul count) and `off_track_frames` across all 3 tracks (`--track lab`, `--track original`, `--track white`).
 * **Tuning Mechanism:**
-  * Closed-loop sweeps over Dual-Lookahead Pure Pursuit, Virtual Bumper, and braking parameters in `VisionConfig` (`straight_lookahead_ratio`, `lookahead_from_bottom_ratio`, `sharp_turn_lookahead_ratio`, `far_lookahead_ratio`, `steer_gain`, `kd_cte`, `bumper_margin_pct`, `max_bumper_steer_pct`, `far_offset_deadzone_px`, `far_offset_brake_gain`, `min_speed`, `max_speed`) under realistic `RCVehicle` servo dynamics and `1.2%` steering noise.
+  * Closed-loop sweeps over Dual-Lookahead Pure Pursuit, Virtual Bumper, Anti-Chord-Cutting, and braking parameters in `VisionConfig` (`straight_lookahead_ratio`, `lookahead_from_bottom_ratio`, `sharp_turn_lookahead_ratio`, `far_lookahead_ratio`, `steer_gain`, `kd_cte`, `near_centering_gain`, `bumper_margin_pct`, `max_bumper_steer_pct`, `bumper_exponential_k`, `apex_outer_shift_ratio`, `far_offset_deadzone_px`, `far_offset_brake_gain`, `speed_curve_gamma`, `min_speed`, `max_speed`) under realistic `RCVehicle` servo dynamics and `1.2%` steering noise.
   * Exported `telemetry.csv` and `overlay.mp4` enable frame-by-frame analysis of steering smoothness and cornering behavior.
 
 ### Level 4 — Real FPV Video Regression (`run_video.py`)

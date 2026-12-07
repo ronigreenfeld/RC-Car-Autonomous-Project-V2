@@ -168,7 +168,10 @@ class CarController:
                 self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             self._stop_event.clear()
             self._running = True
-            self._send_unlocked(self._state)
+            try:
+                self._send_unlocked(self._state)
+            except OSError:
+                pass
 
             self._heartbeat_thread = threading.Thread(
                 target=self._heartbeat_loop,
@@ -242,7 +245,10 @@ class CarController:
 
         for i in range(self.config.emergency_stop_repeats):
             with self._lock:
-                self._send_unlocked(state)
+                try:
+                    self._send_unlocked(state)
+                except OSError:
+                    pass
             if i + 1 < self.config.emergency_stop_repeats:
                 time.sleep(self.config.emergency_stop_interval_s)
 
@@ -265,13 +271,14 @@ class CarController:
         if thread is not None and thread.is_alive():
             thread.join(timeout=2.0)
 
-        if was_running:
-            self.emergency_stop()
-
-        with self._lock:
-            if self._sock is not None and not self._external_sock:
-                self._sock.close()
-                self._sock = None
+        try:
+            if was_running:
+                self.emergency_stop()
+        finally:
+            with self._lock:
+                if self._sock is not None and not self._external_sock:
+                    self._sock.close()
+                    self._sock = None
 
     def __enter__(self) -> CarController:
         self.start()

@@ -255,42 +255,42 @@ def run_manual_drive(
     blank_canvas = np.full((CANVAS_HEIGHT, CANVAS_WIDTH, 3), 28, dtype=np.uint8)
 
     owned_stream: VideoStream | None = None
-    if frame_provider is None and enable_video:
-        owned_stream = VideoStream(
-            rtsp_url=rtsp_url,
-            config=cfg,
-            width=CANVAS_WIDTH,
-            height=CANVAS_HEIGHT,
-            transport=rtsp_transport,
-            backend=video_backend,
-        )
-        owned_stream.start()
-        frame_provider = owned_stream.get_latest_frame
+    try:
+        if frame_provider is None and enable_video:
+            owned_stream = VideoStream(
+                rtsp_url=rtsp_url,
+                config=cfg,
+                width=CANVAS_WIDTH,
+                height=CANVAS_HEIGHT,
+                transport=rtsp_transport,
+                backend=video_backend,
+            )
+            owned_stream.start()
+            frame_provider = owned_stream.get_latest_frame
 
-    last_cmd: tuple[float, float] = (0.0, 50.0)
-    last_rendered: np.ndarray | None = None
-    last_frame_id = -1
-    last_ui_signature: Any = None
-    last_render_time = 0.0
+        last_cmd: tuple[float, float] = (0.0, 50.0)
+        last_rendered: np.ndarray | None = None
+        last_frame_id = -1
+        last_ui_signature: Any = None
+        last_render_time = 0.0
 
-    print("Manual Hold-to-Drive started.")
-    print(f"Target car: {cfg.car_ip}:{cfg.control_port} (heartbeat {cfg.heartbeat_hz:.0f} Hz)")
-    if owned_stream is not None:
-        print(
-            f"Video stream: {owned_stream.rtsp_url} "
-            f"(backend={owned_stream.backend}, transport={rtsp_transport}, low-latency)"
-        )
-    print("Controls (click the window first; works in English or Hebrew layout):")
-    print("  HOLD W / S          drive forward / reverse (release = instant stop)")
-    print("  HOLD A / D          steer full left / full right (release = center)")
-    print("  UP / DOWN or +/-    change speed preset by +/-10%")
-    print("  1..9, 0             set speed preset to 10%..90%, 0 = 100%")
-    print("  P                   save screenshot to ./assets")
-    print("  SPACE               emergency stop")
-    print("  Q / ESC             quit safely")
+        print("Manual Hold-to-Drive started.")
+        print(f"Target car: {cfg.car_ip}:{cfg.control_port} (heartbeat {cfg.heartbeat_hz:.0f} Hz)")
+        if owned_stream is not None:
+            print(
+                f"Video stream: {owned_stream.rtsp_url} "
+                f"(backend={owned_stream.backend}, transport={rtsp_transport}, low-latency)"
+            )
+        print("Controls (click the window first; works in English or Hebrew layout):")
+        print("  HOLD W / S          drive forward / reverse (release = instant stop)")
+        print("  HOLD A / D          steer full left / full right (release = center)")
+        print("  UP / DOWN or +/-    change speed preset by +/-10%")
+        print("  1..9, 0             set speed preset to 10%..90%, 0 = 100%")
+        print("  P                   save screenshot to ./assets")
+        print("  SPACE               emergency stop")
+        print("  Q / ESC             quit safely")
 
-    with CarController(config=cfg) as car:
-        try:
+        with CarController(config=cfg) as car:
             while True:
                 # Exit if the user closed the OpenCV window via the title-bar X button
                 if cv2.getWindowProperty(WINDOW_TITLE, cv2.WND_PROP_VISIBLE) < 1:
@@ -404,10 +404,10 @@ def run_manual_drive(
 
                 # Pump Win32 window messages with 1ms wait (no 5-10ms artificial display lag)
                 cv2.waitKey(1)
-        finally:
-            if owned_stream is not None:
-                owned_stream.stop()
-            cv2.destroyAllWindows()
+    finally:
+        if owned_stream is not None:
+            owned_stream.stop()
+        cv2.destroyAllWindows()
 
 
 def _parse_args() -> argparse.Namespace:

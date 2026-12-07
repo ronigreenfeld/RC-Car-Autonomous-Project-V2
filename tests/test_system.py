@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+import tempfile
 import time
 import unittest
 
@@ -9,6 +11,7 @@ import cv2
 from fastapi.testclient import TestClient
 import numpy as np
 
+import src.app as app_module
 from src.app import app
 from src.simulator import RCVehicle, TrackEnvironment, VehicleConfig, WhiteLabTrackEnvironment
 from src.vision_core import LaneController, VisionConfig
@@ -182,6 +185,15 @@ class TestTrackEnvironment(unittest.TestCase):
 class TestWebAPI(unittest.TestCase):
     """Integration tests for FastAPI KISS Web UI endpoints."""
 
+    def setUp(self) -> None:
+        self._orig_run_dir = app_module.RUN_DIR
+        self._tmp_dir = tempfile.TemporaryDirectory(prefix="rc_web_test_")
+        app_module.RUN_DIR = Path(self._tmp_dir.name)
+
+    def tearDown(self) -> None:
+        app_module.RUN_DIR = self._orig_run_dir
+        self._tmp_dir.cleanup()
+
     def test_dashboard_and_sim_lifecycle(self) -> None:
         client = TestClient(app)
         self.assertEqual(client.get("/").status_code, 200)
@@ -242,20 +254,29 @@ class TestWebAPI(unittest.TestCase):
 
         self.assertEqual(client.post("/api/stop").status_code, 200)
 
-        # Live options + dynamic speed cap enforcement (default 12%, adjustable 5%-40%)
+        # Live options: autonomous speed_cap (5%-40%) & manual_speed (10%-100%, default 40%)
         r_opt = client.post(
-            "/api/options", json={"show_overlay": False, "record_live": False, "speed_cap": 15.0}
+            "/api/options",
+            json={"show_overlay": False, "record_live": False, "speed_cap": 15.0, "manual_speed": 60.0},
         )
         self.assertEqual(r_opt.status_code, 200)
         self.assertFalse(r_opt.json()["show_overlay"])
         self.assertFalse(r_opt.json()["record_live"])
         self.assertEqual(r_opt.json()["speed_cap"], 15.0)
+        self.assertEqual(r_opt.json()["manual_speed"], 60.0)
 
         r_man = client.post("/api/manual", json={"throttle": 95.0, "steering": 80.0})
         self.assertEqual(r_man.status_code, 200)
-        self.assertEqual(r_man.json()["throttle"], 15.0)
+        self.assertEqual(r_man.json()["throttle"], 60.0)
         self.assertEqual(r_man.json()["steering"], 80.0)
-        client.post("/api/options", json={"show_overlay": True, "record_live": True, "speed_cap": 12.0})
+
+        with client.websocket_connect("/ws/manual") as ws:
+            ws.send_json({"throttle": 10.0, "steering": 40.0})
+
+        client.post(
+            "/api/options",
+            json={"show_overlay": True, "record_live": True, "speed_cap": 14.0, "manual_speed": 40.0},
+        )
 
         # Live modes accepted by /api/mode
         self.assertEqual(client.post("/api/mode", json={"mode": "live:manual"}).status_code, 200)

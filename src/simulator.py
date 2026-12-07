@@ -372,7 +372,7 @@ class TrackEnvironment:
     def render_global_map(
         self, x: float, y: float, theta: float, size: int = 280
     ) -> np.ndarray:
-        """Render a downscaled top-down mini-map with car pose and heading arrow."""
+        """Render a downscaled top-down mini-map with a rotated race-car sprite."""
         scale = size / float(self.map_size_px)
         base = self._mini_cache.get(size)
         if base is None:
@@ -380,13 +380,68 @@ class TrackEnvironment:
             self._mini_cache[size] = base
         vis = base.copy()
 
-        cx = int(round(x * self.px_per_meter * scale))
-        cy = int(round(y * self.px_per_meter * scale))
-        hx = int(round(cx + 16.0 * math.cos(theta)))
-        hy = int(round(cy + 16.0 * math.sin(theta)))
+        cx = x * self.px_per_meter * scale
+        cy = y * self.px_per_meter * scale
+        ct, st = math.cos(theta), math.sin(theta)
+        # Scale sprite cleanly for both 128px Web PiP and 260px GUI mini-map
+        car_s = max(0.55, size / 240.0)
 
-        cv2.circle(vis, (cx, cy), 6, (0, 255, 255), -1)
-        cv2.arrowedLine(vis, (cx, cy), (hx, hy), (0, 0, 255), 2, tipLength=0.4)
+        def to_pts(local_pts: list[tuple[float, float]]) -> np.ndarray:
+            arr = [
+                [
+                    int(round(cx + (fx * ct - ly * st) * car_s)),
+                    int(round(cy + (fx * st + ly * ct) * car_s)),
+                ]
+                for fx, ly in local_pts
+            ]
+            return np.array(arr, dtype=np.int32)
+
+        # 4 wheels (dark rubber)
+        for wf, wl in [(5.5, -5.8), (5.5, 5.8), (-5.5, -5.8), (-5.5, 5.8)]:
+            wheel_poly = to_pts([
+                (wf + 2.4, wl - 1.3),
+                (wf + 2.4, wl + 1.3),
+                (wf - 2.4, wl + 1.3),
+                (wf - 2.4, wl - 1.3),
+            ])
+            cv2.fillConvexPoly(vis, wheel_poly, (25, 25, 25), cv2.LINE_AA)
+
+        # Main aerodynamic car body (tapered nose) with crisp white outline
+        body_poly = to_pts([
+            (10.5, -3.4),
+            (10.5, 3.4),
+            (4.0, 5.2),
+            (-9.5, 5.0),
+            (-9.5, -5.0),
+            (4.0, -5.2),
+        ])
+        cv2.fillConvexPoly(vis, body_poly, (35, 65, 245), cv2.LINE_AA)
+        cv2.polylines(vis, [body_poly], True, (255, 255, 255), 1, cv2.LINE_AA)
+
+        # Cockpit windshield (dark cyan-tinted glass)
+        glass_poly = to_pts([
+            (5.0, -3.2),
+            (5.0, 3.2),
+            (-1.5, 3.6),
+            (-1.5, -3.6),
+        ])
+        cv2.fillConvexPoly(vis, glass_poly, (75, 50, 35), cv2.LINE_AA)
+
+        # Rear spoiler wing
+        wing_poly = to_pts([
+            (-7.8, -5.6),
+            (-7.8, 5.6),
+            (-10.2, 5.6),
+            (-10.2, -5.6),
+        ])
+        cv2.fillConvexPoly(vis, wing_poly, (20, 20, 20), cv2.LINE_AA)
+
+        # Front headlights (bright yellow-white)
+        for hl_y in (-2.4, 2.4):
+            hx = int(round(cx + (9.6 * ct - hl_y * st) * car_s))
+            hy = int(round(cy + (9.6 * st + hl_y * ct) * car_s))
+            cv2.circle(vis, (hx, hy), max(1, int(round(1.6 * car_s))), (180, 255, 255), -1, cv2.LINE_AA)
+
         return vis
 
 

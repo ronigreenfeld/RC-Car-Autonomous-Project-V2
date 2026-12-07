@@ -228,7 +228,7 @@ def draw_hud(
 
 def run_manual_drive(
     config: CarConfig | None = None,
-    initial_speed_pct: int = 70,
+    initial_speed_pct: int = 40,
     enable_video: bool = True,
     rtsp_transport: str = "udp",
     video_backend: str = "auto",
@@ -438,8 +438,8 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--speed",
         type=int,
-        default=70,
-        help="Initial speed preset percentage 10..100 (default: 70).",
+        default=40,
+        help="Initial speed preset percentage 10..100 (default: 40).",
     )
     return parser.parse_args()
 

@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import csv
 import glob
+import io
 import os
 from pathlib import Path
 import queue
@@ -27,10 +28,11 @@ import shutil
 import threading
 import time
 from typing import AsyncGenerator, Optional
+import zipfile
 
 import cv2
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
 import numpy as np
 from pydantic import BaseModel
 
@@ -52,6 +54,9 @@ VALID_STATIC_MODES = {
 LIVE_SPEED_CAP = 14.0
 LIVE_SPEED_CAP_MIN = 5.0
 LIVE_SPEED_CAP_MAX = 40.0
+MANUAL_SPEED_DEFAULT = 40.0
+MANUAL_SPEED_MIN = 10.0
+MANUAL_SPEED_MAX = 100.0
 MANUAL_WATCHDOG_S = 0.35
 LIVE_STALE_FRAME_MS = 150.0
 LIVE_FRAME_TIMEOUT_S = 0.50
@@ -77,6 +82,7 @@ _state: dict = {
     "mode": "simulator",
     "wheel": 50.0,
     "speed": 0.0,
+    "algo_speed": 0.0,
     "laps": 0,
     "off_track": 0,
     "elapsed_s": 0.0,
@@ -85,6 +91,7 @@ _state: dict = {
     "show_overlay": True,
     "record_live": True,
     "speed_cap": LIVE_SPEED_CAP,
+    "manual_speed": MANUAL_SPEED_DEFAULT,
     "rtsp_status": "",
 }
 
@@ -128,6 +135,7 @@ class OptionsRequest(BaseModel):
     show_overlay: Optional[bool] = None
     record_live: Optional[bool] = None
     speed_cap: Optional[float] = None
+    manual_speed: Optional[float] = None
 
 
 class ManualCmdRequest(BaseModel):
@@ -345,6 +353,7 @@ def _run_live_car_loop(mode: str, controller: LaneController) -> None:
                         speed_norm = float(np.clip((res.speed - lo_s) / (hi_s - lo_s), 0.0, 1.0))
                         cmd_speed = min_turn_speed + speed_norm * (speed_cap - min_turn_speed)
                         cmd_wheel = res.wheel
+                    algo_speed = 0.0 if (res.track_lost and cmd_speed == 0.0) else res.speed
                     car.drive(throttle_pct=cmd_speed, steering_pct=cmd_wheel)
                     vis_frame = res.overlay_frame
                     label_auto = (
@@ -365,6 +374,7 @@ def _run_live_car_loop(mode: str, controller: LaneController) -> None:
                 else:
                     cmd_speed = m_throttle
                     cmd_wheel = m_steering
+                    algo_speed = cmd_speed
                     if show_overlay:
                         res = controller.process_frame(raw_frame, dt=dt, draw_overlay=True)
                         vis_frame = res.overlay_frame
@@ -397,6 +407,7 @@ def _run_live_car_loop(mode: str, controller: LaneController) -> None:
                 with _state_lock:
                     _state["wheel"] = round(cmd_wheel, 1)
                     _state["speed"] = round(cmd_speed, 1)
+                    _state["algo_speed"] = round(algo_speed, 1)
                     _state["elapsed_s"] = round(now - t_start, 1)
                     _state["fps"] = round(measured_fps, 1)
                     _state["frame"] = step
@@ -504,6 +515,7 @@ def run_simulation_loop() -> None:
             with _state_lock:
                 _state["wheel"] = round(res.wheel, 1)
                 _state["speed"] = round(res.speed, 1)
+                _state["algo_speed"] = round(res.speed, 1)
                 _state["laps"] = laps
                 _state["off_track"] = env.off_track_events
                 _state["elapsed_s"] = round(step * dt, 1)
@@ -581,6 +593,7 @@ def run_simulation_loop() -> None:
                 with _state_lock:
                     _state["wheel"] = round(res.wheel, 1)
                     _state["speed"] = round(res.speed, 1)
+                    _state["algo_speed"] = round(res.speed, 1)
                     _state["laps"] = 0
                     _state["elapsed_s"] = round(step * dt, 1)
                     _state["fps"] = round(measured_fps, 1)
@@ -622,18 +635,30 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       background: var(--bg);
       color: var(--text);
-      padding: 12px;
-      max-width: 920px;
+      padding: 8px 12px;
+      max-width: 900px;
       margin: 0 auto;
     }
     header {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      margin-bottom: 12px;
+      margin-bottom: 6px;
       gap: 8px;
     }
-    h1 { font-size: 1.15rem; font-weight: 600; letter-spacing: 0.2px; }
+    h1 { font-size: 1.05rem; font-weight: 600; letter-spacing: 0.2px; }
+    .header-right { display: flex; align-items: center; gap: 8px; }
+    .mute-btn {
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--text);
+      font-size: 0.78rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .mute-btn.muted { color: var(--muted); opacity: 0.7; }
     .badge {
       font-size: 0.78rem;
       padding: 4px 10px;
@@ -644,14 +669,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
     .badge.live { background: rgba(16,185,129,0.16); color: var(--accent); border-color: var(--accent); }
     .badge.paused { background: rgba(245,158,11,0.16); color: var(--warn); border-color: var(--warn); }
-    .tabs { display: flex; gap: 8px; margin-bottom: 12px; }
+    .tabs { display: flex; gap: 6px; margin-bottom: 6px; }
     .tab-btn {
       flex: 1;
-      padding: 10px;
-      border-radius: 10px;
+      padding: 7px;
+      border-radius: 8px;
       border: 1px solid var(--border);
       background: var(--card);
       color: var(--muted);
+      font-size: 0.86rem;
       font-weight: 600;
       cursor: pointer;
     }
@@ -659,53 +685,155 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     .panel { display: none; }
     .panel.active { display: block; }
     .video-box {
+      position: relative;
       background: #000;
       border: 1px solid var(--border);
-      border-radius: 12px;
+      border-radius: 10px;
       overflow: hidden;
-      aspect-ratio: 16 / 9;
-      margin-bottom: 12px;
+      width: 100%;
+      height: min(46vh, 420px);
+      margin-bottom: 6px;
     }
     .video-box img { width: 100%; height: 100%; object-fit: contain; display: block; }
-    .telemetry {
-      display: grid;
-      grid-template-columns: repeat(5, 1fr);
+    .countdown-overlay {
+      position: absolute;
+      inset: 0;
+      display: none;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      background: rgba(10, 14, 22, 0.62);
+      backdrop-filter: blur(2px);
+      z-index: 5;
+    }
+    .countdown-overlay.active { display: flex; }
+    .f1-lights {
+      display: flex;
+      gap: 14px;
+      padding: 10px 18px;
+      border-radius: 999px;
+      background: rgba(15, 19, 26, 0.9);
+      border: 1px solid #334155;
+    }
+    .f1-bulb {
+      width: 26px;
+      height: 26px;
+      border-radius: 50%;
+      background: #263042;
+      border: 2px solid #3f4e68;
+      transition: background 0.12s, box-shadow 0.12s;
+    }
+    .f1-bulb.red { background: #ef4444; border-color: #fca5a5; box-shadow: 0 0 18px #ef4444; }
+    .f1-bulb.green { background: #10b981; border-color: #6ee7b7; box-shadow: 0 0 22px #10b981; }
+    .countdown-text {
+      font-size: 2.6rem;
+      font-weight: 900;
+      letter-spacing: 2px;
+      color: #fff;
+      text-shadow: 0 2px 14px rgba(0, 0, 0, 0.8);
+    }
+    .countdown-text.go { color: #34d399; }
+    .race-bar-wrap {
+      display: flex;
+      align-items: center;
       gap: 8px;
-      margin-bottom: 12px;
+      margin-bottom: 6px;
+    }
+    .race-bar-track {
+      flex: 1;
+      height: 6px;
+      background: #1f2937;
+      border-radius: 999px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+    }
+    .race-bar-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, #3b82f6, #10b981);
+      transition: width 0.25s linear;
+    }
+    .race-bar-fill.done { background: linear-gradient(90deg, #10b981, #f59e0b); }
+    .race-bar-label {
+      font-size: 0.72rem;
+      font-weight: 700;
+      color: var(--muted);
+      min-width: 72px;
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+    }
+    .race-bar-label.done { color: var(--accent); }
+    .cockpit {
+      display: grid;
+      grid-template-columns: 112px 1fr 130px;
+      gap: 6px;
+      align-items: stretch;
+      margin-bottom: 6px;
+    }
+    .gauge-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 4px 6px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 1px;
+    }
+    .gauge-title { font-size: 0.62rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.5px; }
+    .gauge-digital { font-size: 0.88rem; font-weight: 800; font-variant-numeric: tabular-nums; }
+    .gauge-sub { font-size: 0.62rem; color: var(--warn); font-weight: 700; min-height: 11px; }
+    .steer-wheel-g { transform-origin: 50px 50px; transition: transform 0.12s ease-out; }
+    .speed-needle { transform-origin: 60px 66px; transition: transform 0.14s ease-out; }
+    .center-stats {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 6px;
     }
     .stat {
       background: var(--card);
       border: 1px solid var(--border);
       border-radius: 10px;
-      padding: 10px 6px;
+      padding: 6px 4px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
       text-align: center;
     }
-    .stat .label { font-size: 0.7rem; color: var(--muted); text-transform: uppercase; }
-    .stat .val { font-size: 1.05rem; font-weight: 700; margin-top: 2px; }
+    .stat .label { font-size: 0.65rem; color: var(--muted); text-transform: uppercase; }
+    .stat .val { font-size: 1.05rem; font-weight: 800; margin-top: 2px; font-variant-numeric: tabular-nums; }
+    @media (max-width: 540px) {
+      .video-box { height: auto; aspect-ratio: 16 / 9; }
+      .cockpit { grid-template-columns: 1fr 1fr; }
+      .center-stats { grid-column: 1 / -1; order: 3; }
+    }
     .controls {
       background: var(--card);
       border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 12px;
+      border-radius: 10px;
+      padding: 8px 10px;
       display: flex;
       flex-direction: column;
-      gap: 10px;
+      gap: 6px;
     }
     select {
       width: 100%;
-      padding: 12px;
-      border-radius: 10px;
+      padding: 8px 10px;
+      border-radius: 8px;
       border: 1px solid var(--border);
       background: var(--bg);
       color: var(--text);
-      font-size: 0.95rem;
+      font-size: 0.88rem;
     }
-    .btn-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+    .btn-row { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; }
     .btn {
-      padding: 13px 10px;
+      padding: 9px 6px;
       border: none;
-      border-radius: 10px;
-      font-size: 0.92rem;
+      border-radius: 8px;
+      font-size: 0.84rem;
       font-weight: 700;
       cursor: pointer;
       color: #fff;
@@ -713,52 +841,69 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
     .btn-start { background: var(--accent); }
     .btn-pause { background: var(--warn); color: #111827; }
+    .btn-estop-inline { background: #b91c1c; display: none; }
+    .btn-restart { background: #6366f1; }
     .btn-stop { background: var(--danger); }
     .btn-snap { background: var(--primary); }
-    .btn-estop { background: #b91c1c; width: 100%; padding: 14px; font-size: 1rem; letter-spacing: 0.5px; }
-    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .live-flex-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
     .options-bar {
       display: flex;
       flex-wrap: wrap;
-      gap: 14px;
+      gap: 10px 14px;
       align-items: center;
-      font-size: 0.88rem;
+      font-size: 0.84rem;
       color: var(--muted);
-      padding-top: 4px;
+      flex: 1;
     }
-    .options-bar label { display: flex; align-items: center; gap: 6px; cursor: pointer; color: var(--text); }
-    .cap-pill {
-      margin-left: auto;
-      font-size: 0.78rem;
-      padding: 3px 9px;
-      border-radius: 999px;
-      background: rgba(245,158,11,0.16);
-      color: var(--warn);
-      border: 1px solid var(--warn);
-    }
+    .options-bar label { display: flex; align-items: center; gap: 5px; cursor: pointer; color: var(--text); }
     .manual-pad {
       display: none;
       flex-direction: column;
       align-items: center;
-      gap: 8px;
-      padding-top: 8px;
-      border-top: 1px solid var(--border);
+      gap: 4px;
     }
-    .pad-row { display: flex; gap: 8px; }
+    .pad-row { display: flex; gap: 5px; }
     .pad-btn {
-      width: 72px;
-      height: 54px;
-      border-radius: 10px;
+      width: 56px;
+      height: 36px;
+      border-radius: 8px;
       border: 1px solid var(--border);
       background: #232c3d;
       color: #fff;
-      font-size: 1.1rem;
+      font-size: 0.9rem;
       font-weight: 700;
       user-select: none;
       touch-action: none;
       cursor: pointer;
     }
     .pad-btn.active { background: var(--primary); border-color: var(--primary); }
+    .hotkey-legend {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 6px 10px;
+      font-size: 0.7rem;
+      color: var(--muted);
+      padding-top: 4px;
+      border-top: 1px solid rgba(38, 48, 66, 0.7);
+    }
+    .hotkey-legend kbd {
+      background: #1f2937;
+      border: 1px solid #334155;
+      border-radius: 4px;
+      padding: 1px 5px;
+      font-family: inherit;
+      font-size: 0.68rem;
+      font-weight: 700;
+      color: #e2e8f0;
+    }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
     .dl-list { display: flex; flex-direction: column; gap: 10px; }
     .dl-card {
       background: var(--card);
@@ -779,13 +924,17 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       font-size: 0.9rem;
     }
     .dl-link.disabled { background: #263042; color: var(--muted); pointer-events: none; }
-    .toast { font-size: 0.82rem; color: var(--accent); min-height: 18px; text-align: center; }
+    .toast { font-size: 0.8rem; color: var(--accent); text-align: center; display: none; }
+    .toast.show { display: block; }
   </style>
 </head>
 <body>
   <header>
     <h1>Autonomous RC Control</h1>
-    <span id="statusBadge" class="badge">STANDBY</span>
+    <div class="header-right">
+      <button id="btnMute" class="mute-btn" onclick="toggleMute()" title="Toggle Sound &amp; Voice">🔊 Sound</button>
+      <span id="statusBadge" class="badge">STANDBY</span>
+    </div>
   </header>
 
   <div class="tabs">
@@ -796,14 +945,67 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <div id="tab-live" class="panel active">
     <div class="video-box">
       <img src="/video_feed" alt="Live FPV Overlay Stream" />
+      <div id="countdownOverlay" class="countdown-overlay">
+        <div class="f1-lights">
+          <div id="f1b1" class="f1-bulb"></div>
+          <div id="f1b2" class="f1-bulb"></div>
+          <div id="f1b3" class="f1-bulb"></div>
+        </div>
+        <div id="countdownText" class="countdown-text">3</div>
+      </div>
     </div>
 
-    <div class="telemetry">
-      <div class="stat"><div class="label">Wheel</div><div id="vWheel" class="val">50%</div></div>
-      <div class="stat"><div class="label">Speed</div><div id="vSpeed" class="val">0%</div></div>
-      <div class="stat"><div class="label">Laps</div><div id="vLaps" class="val">0</div></div>
-      <div class="stat"><div class="label">Off-Track</div><div id="vOffTrack" class="val">0</div></div>
-      <div class="stat"><div class="label">Time</div><div id="vTime" class="val">0.0s</div></div>
+    <div class="race-bar-wrap">
+      <div class="race-bar-track"><div id="raceBarFill" class="race-bar-fill"></div></div>
+      <div id="raceBarLabel" class="race-bar-label">0.0s / 60s</div>
+    </div>
+
+    <div class="cockpit">
+      <div class="gauge-card">
+        <div class="gauge-title">Steering</div>
+        <svg viewBox="0 0 100 100" width="46" height="46" aria-label="Steering Wheel">
+          <g id="steerWheelG" class="steer-wheel-g">
+            <circle cx="50" cy="50" r="40" fill="none" stroke="#3b4963" stroke-width="10" />
+            <circle cx="50" cy="50" r="40" fill="none" stroke="#94a3b8" stroke-width="2" opacity="0.45" />
+            <rect x="46" y="5" width="8" height="10" rx="2" fill="#ef4444" />
+            <line x1="50" y1="50" x2="14" y2="56" stroke="#475569" stroke-width="8" stroke-linecap="round" />
+            <line x1="50" y1="50" x2="86" y2="56" stroke="#475569" stroke-width="8" stroke-linecap="round" />
+            <line x1="50" y1="50" x2="50" y2="88" stroke="#475569" stroke-width="8" stroke-linecap="round" />
+            <circle cx="50" cy="50" r="12" fill="#1e293b" stroke="#3b82f6" stroke-width="2.5" />
+          </g>
+        </svg>
+        <div id="vWheel" class="gauge-digital">50%</div>
+      </div>
+
+      <div class="center-stats">
+        <div class="stat"><div class="label">Laps</div><div id="vLaps" class="val">0</div></div>
+        <div class="stat"><div class="label">Off-Track</div><div id="vOffTrack" class="val">0</div></div>
+        <div class="stat"><div class="label">Time</div><div id="vTime" class="val">0.0s</div></div>
+      </div>
+
+      <div class="gauge-card">
+        <div class="gauge-title">Speed</div>
+        <svg viewBox="0 0 120 76" width="80" height="48" aria-label="Speedometer">
+          <defs>
+            <linearGradient id="spdGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+              <stop offset="0%" stop-color="#10b981" />
+              <stop offset="55%" stop-color="#f59e0b" />
+              <stop offset="100%" stop-color="#ef4444" />
+            </linearGradient>
+          </defs>
+          <path d="M 14 66 A 46 46 0 0 1 106 66" fill="none" stroke="#263042" stroke-width="10" stroke-linecap="round" />
+          <path d="M 14 66 A 46 46 0 0 1 106 66" fill="none" stroke="url(#spdGrad)" stroke-width="8" stroke-linecap="round" opacity="0.9" />
+          <g id="speedNeedle" class="speed-needle" style="transform: rotate(-90deg);">
+            <line x1="60" y1="66" x2="60" y2="22" stroke="#f8fafc" stroke-width="3.2" stroke-linecap="round" />
+            <circle cx="60" cy="66" r="6" fill="#3b82f6" stroke="#f8fafc" stroke-width="2" />
+          </g>
+          <text x="12" y="75" fill="#8b98ad" font-size="8" font-weight="700">0</text>
+          <text x="54" y="13" fill="#8b98ad" font-size="8" font-weight="700">50</text>
+          <text x="98" y="75" fill="#8b98ad" font-size="8" font-weight="700">100</text>
+        </svg>
+        <div id="vSpeed" class="gauge-digital">0%</div>
+        <div id="vSpeedOut" class="gauge-sub"></div>
+      </div>
     </div>
 
     <div class="controls">
@@ -811,38 +1013,45 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="btn-row">
         <button id="btnStart" class="btn btn-start" onclick="startRace()">Start</button>
         <button id="btnPause" class="btn btn-pause" onclick="togglePause()">Pause</button>
+        <button id="btnEstop" class="btn btn-estop-inline" onclick="emergencyStop()">E-STOP</button>
+        <button id="btnRestart" class="btn btn-restart" onclick="restartRace()">Restart</button>
         <button id="btnStop" class="btn btn-stop" onclick="stopRace()">Stop</button>
         <button id="btnSnap" class="btn btn-snap" onclick="takeSnapshot()">Snapshot</button>
       </div>
 
-      <div id="liveOptions" class="options-bar" style="display:none;">
-        <label><input type="checkbox" id="chkOverlay" checked onchange="updateOptions()" /> Real-Time Vision Overlay</label>
-        <label><input type="checkbox" id="chkRecord" checked onchange="updateOptions()" /> Record Video</label>
-        <label style="margin-left:auto;">
-          Speed Cap: <strong id="capVal" style="color:var(--warn)">14%</strong>
-          <input type="range" id="speedCapSlider" min="5" max="40" step="1" value="14" oninput="onCapInput()" onchange="updateOptions()" style="width:110px;accent-color:var(--warn);" />
-        </label>
+      <div id="liveRow" class="live-flex-row" style="display:none;">
+        <div id="liveOptions" class="options-bar">
+          <label><input type="checkbox" id="chkOverlay" checked onchange="updateOptions()" /> Overlay</label>
+          <label><input type="checkbox" id="chkRecord" checked onchange="updateOptions()" /> Record</label>
+          <label>
+            <span id="capLabel">Cap:</span> <strong id="capVal" style="color:var(--warn)">14%</strong>
+            <input type="range" id="speedCapSlider" min="5" max="40" step="1" value="14" oninput="onCapInput()" onchange="updateOptions()" style="width:96px;accent-color:var(--warn);" />
+          </label>
+        </div>
+
+        <div id="manualPad" class="manual-pad">
+          <div class="pad-row">
+            <button class="pad-btn" data-key="w">▲ W</button>
+          </div>
+          <div class="pad-row">
+            <button class="pad-btn" data-key="a">◀ A</button>
+            <button class="pad-btn" data-key="s">▼ S</button>
+            <button class="pad-btn" data-key="d">▶ D</button>
+          </div>
+        </div>
       </div>
 
-      <button id="btnEstop" class="btn btn-estop" style="display:none;" onclick="emergencyStop()">EMERGENCY STOP (SPACE)</button>
-
-      <div id="manualPad" class="manual-pad">
-        <small style="color:var(--muted)">Hold W/A/S/D or touch buttons (auto-stops on release / focus loss)</small>
-        <div class="pad-row">
-          <button class="pad-btn" data-key="w">▲ W</button>
-        </div>
-        <div class="pad-row">
-          <button class="pad-btn" data-key="a">◀ A</button>
-          <button class="pad-btn" data-key="s">▼ S</button>
-          <button class="pad-btn" data-key="d">▶ D</button>
-        </div>
-      </div>
+      <div id="hotkeyLegend" class="hotkey-legend"></div>
       <div id="toast" class="toast"></div>
     </div>
   </div>
 
   <div id="tab-logs" class="panel">
     <div class="dl-list">
+      <div class="dl-card" style="border-color: var(--accent);">
+        <div><strong>All Run Artifacts (rc_run_artifacts.zip)</strong><br><small style="color:var(--muted)">Bundle all available CSV, videos &amp; snapshot in one ZIP</small></div>
+        <a id="dlAllZip" class="dl-link disabled" style="background: var(--accent);" href="/download/all.zip">Download ZIP</a>
+      </div>
       <div class="dl-card">
         <div><strong>telemetry.csv</strong><br><small style="color:var(--muted)">&lt;time, frame, wheel, speed&gt;</small></div>
         <a id="dlCsv" class="dl-link disabled" href="/download/telemetry.csv">Download</a>
@@ -866,10 +1075,105 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     let activeMode = 'simulator';
     let isRunning = false;
     let currentSpeedCap = 14.0;
+    let currentManualSpeed = 40.0;
     const heldKeys = new Set();
     let manualWs = null;
     let manualInFlight = false;
     let statusInFlight = false;
+    let soundMuted = false;
+    let countdownActive = false;
+    let countdownTimers = [];
+    let finishChimePlayed = false;
+    let audioCtx = null;
+
+    function getAudioCtx() {
+      if (!audioCtx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (AC) audioCtx = new AC();
+      }
+      if (audioCtx && audioCtx.state === 'suspended') {
+        audioCtx.resume().catch(() => {});
+      }
+      return audioCtx;
+    }
+
+    function playTone(freq, durationMs, gainVal = 0.16, type = 'sine') {
+      if (soundMuted) return;
+      try {
+        const ctx = getAudioCtx();
+        if (!ctx) return;
+        const osc = ctx.createOscillator();
+        const g = ctx.createGain();
+        osc.type = type;
+        osc.frequency.value = freq;
+        g.gain.setValueAtTime(gainVal, ctx.currentTime);
+        g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + durationMs / 1000);
+        osc.connect(g);
+        g.connect(ctx.destination);
+        osc.start();
+        osc.stop(ctx.currentTime + durationMs / 1000);
+      } catch (e) {}
+    }
+
+    function playFinishChime() {
+      if (soundMuted) return;
+      playTone(587.3, 140, 0.18, 'triangle');
+      setTimeout(() => playTone(784.0, 140, 0.18, 'triangle'), 140);
+      setTimeout(() => playTone(1046.5, 360, 0.22, 'triangle'), 280);
+      speakText('One minute complete!');
+    }
+
+    function speakText(text) {
+      if (soundMuted || !('speechSynthesis' in window)) return;
+      try {
+        window.speechSynthesis.cancel();
+        const u = new SpeechSynthesisUtterance(text);
+        u.lang = 'en-US';
+        u.rate = 1.15;
+        u.pitch = 1.05;
+        window.speechSynthesis.speak(u);
+      } catch (e) {}
+    }
+
+    function toggleMute() {
+      soundMuted = !soundMuted;
+      const btn = document.getElementById('btnMute');
+      btn.textContent = soundMuted ? '🔇 Muted' : '🔊 Sound';
+      btn.classList.toggle('muted', soundMuted);
+      if (soundMuted && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+    }
+
+    function cancelCountdown() {
+      countdownTimers.forEach(id => clearTimeout(id));
+      countdownTimers = [];
+      countdownActive = false;
+      const ov = document.getElementById('countdownOverlay');
+      if (ov) ov.classList.remove('active');
+    }
+
+    function setF1Lights(step) {
+      const ov = document.getElementById('countdownOverlay');
+      const txt = document.getElementById('countdownText');
+      const b1 = document.getElementById('f1b1');
+      const b2 = document.getElementById('f1b2');
+      const b3 = document.getElementById('f1b3');
+      ov.classList.add('active');
+      txt.classList.remove('go');
+      [b1, b2, b3].forEach(b => { b.className = 'f1-bulb'; });
+      if (step === 3) {
+        b1.classList.add('red'); txt.textContent = '3';
+      } else if (step === 2) {
+        b1.classList.add('red'); b2.classList.add('red'); txt.textContent = '2';
+      } else if (step === 1) {
+        b1.classList.add('red'); b2.classList.add('red'); b3.classList.add('red'); txt.textContent = '1';
+      } else if (step === 0) {
+        [b1, b2, b3].forEach(b => b.classList.add('green'));
+        txt.textContent = 'GO!';
+        txt.classList.add('go');
+      }
+    }
 
     function showTab(name, btn) {
       document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
@@ -881,10 +1185,47 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     function showToast(msg) {
       const el = document.getElementById('toast');
       el.textContent = msg;
-      setTimeout(() => { if (el.textContent === msg) el.textContent = ''; }, 2500);
+      el.classList.add('show');
+      setTimeout(() => {
+        if (el.textContent === msg) {
+          el.textContent = '';
+          el.classList.remove('show');
+        }
+      }, 2500);
+    }
+
+    function updateHotkeyLegend(mode) {
+      const el = document.getElementById('hotkeyLegend');
+      el.style.display = 'flex';
+      if (mode === 'live:manual') {
+        el.innerHTML =
+          '<span><kbd>W/A/S/D</kbd> Drive</span>' +
+          '<span><kbd>+</kbd>/<kbd>-</kbd> Speed ±10%</span>' +
+          '<span><kbd>1</kbd>-<kbd>0</kbd> Speed 10-100%</span>' +
+          '<span><kbd>P</kbd> Snapshot</span>' +
+          '<span><kbd>O</kbd> Overlay</span>' +
+          '<span><kbd>SPACE</kbd> E-Stop</span>';
+      } else if (mode === 'live:auto') {
+        el.innerHTML =
+          '<span><kbd>SPACE</kbd> E-Stop</span>' +
+          '<span><kbd>R</kbd> Restart</span>' +
+          '<span><kbd>P</kbd> Snapshot</span>' +
+          '<span><kbd>O</kbd> Overlay</span>' +
+          '<span><kbd>+</kbd>/<kbd>-</kbd> Cap ±1%</span>' +
+          '<span><kbd>M</kbd> Mute</span>';
+      } else {
+        el.innerHTML =
+          '<span><kbd>SPACE</kbd> Pause</span>' +
+          '<span><kbd>R</kbd> Restart</span>' +
+          '<span><kbd>P</kbd> Snapshot</span>' +
+          '<span><kbd>1</kbd>-<kbd>3</kbd> Tracks</span>' +
+          '<span><kbd>M</kbd> Mute</span>' +
+          '<span><kbd>ESC</kbd> Stop</span>';
+      }
     }
 
     async function changeMode() {
+      cancelCountdown();
       const mode = document.getElementById('modeSelect').value;
       if (document.activeElement) document.activeElement.blur();
       activeMode = mode;
@@ -899,8 +1240,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     function onCapInput() {
-      currentSpeedCap = parseFloat(document.getElementById('speedCapSlider').value) || 12.0;
-      document.getElementById('capVal').textContent = Math.round(currentSpeedCap) + '%';
+      const val = parseFloat(document.getElementById('speedCapSlider').value);
+      if (activeMode === 'live:manual') {
+        currentManualSpeed = val || 40.0;
+        document.getElementById('capVal').textContent = Math.round(currentManualSpeed) + '%';
+      } else {
+        currentSpeedCap = val || 14.0;
+        document.getElementById('capVal').textContent = Math.round(currentSpeedCap) + '%';
+      }
     }
 
     async function updateOptions() {
@@ -912,15 +1259,45 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         body: JSON.stringify({
           show_overlay: document.getElementById('chkOverlay').checked,
           record_live: document.getElementById('chkRecord').checked,
-          speed_cap: currentSpeedCap
+          speed_cap: currentSpeedCap,
+          manual_speed: currentManualSpeed
         })
       });
     }
 
     async function startRace() {
       if (document.activeElement) document.activeElement.blur();
-      await fetch('/api/start', { method: 'POST' });
-      refreshStatus();
+      if (isRunning || countdownActive) return;
+      finishChimePlayed = false;
+
+      // Option A: 3-2-1-GO countdown in Simulator & Live Autonomous (skip in Manual)
+      if (activeMode === 'live:manual') {
+        await fetch('/api/start', { method: 'POST' });
+        refreshStatus();
+        return;
+      }
+
+      countdownActive = true;
+      document.getElementById('btnStart').disabled = true;
+      document.getElementById('btnStop').disabled = false;
+      getAudioCtx();
+
+      setF1Lights(3); playTone(440, 140, 0.16); speakText('3');
+      countdownTimers.push(setTimeout(() => {
+        if (!countdownActive) return;
+        setF1Lights(2); playTone(440, 140, 0.16); speakText('2');
+      }, 1000));
+      countdownTimers.push(setTimeout(() => {
+        if (!countdownActive) return;
+        setF1Lights(1); playTone(440, 140, 0.16); speakText('1');
+      }, 2000));
+      countdownTimers.push(setTimeout(async () => {
+        if (!countdownActive) return;
+        setF1Lights(0); playTone(880, 280, 0.22); speakText('Go!');
+        await fetch('/api/start', { method: 'POST' });
+        refreshStatus();
+        countdownTimers.push(setTimeout(() => cancelCountdown(), 450));
+      }, 3000));
     }
 
     async function togglePause() {
@@ -928,13 +1305,49 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       refreshStatus();
     }
 
+    async function restartRace() {
+      if (document.activeElement) document.activeElement.blur();
+      cancelCountdown();
+      heldKeys.clear();
+      await fetch('/api/stop', { method: 'POST' });
+      isRunning = false;
+      await refreshStatus();
+      startRace();
+    }
+
+    async function adjustSpeedCap(delta) {
+      if (!activeMode.startsWith('live:')) return;
+      const slider = document.getElementById('speedCapSlider');
+      if (activeMode === 'live:manual') {
+        const next = Math.max(10, Math.min(100, Math.round(currentManualSpeed + delta)));
+        currentManualSpeed = next;
+        slider.min = '10';
+        slider.max = '100';
+        slider.value = next;
+        document.getElementById('capVal').textContent = next + '%';
+        await updateOptions();
+        showToast('Manual Speed: ' + next + '%');
+      } else {
+        const next = Math.max(5, Math.min(40, Math.round(currentSpeedCap + delta)));
+        currentSpeedCap = next;
+        slider.min = '5';
+        slider.max = '40';
+        slider.value = next;
+        document.getElementById('capVal').textContent = next + '%';
+        await updateOptions();
+        showToast('Speed Cap: ' + next + '%');
+      }
+    }
+
     async function stopRace() {
+      cancelCountdown();
       heldKeys.clear();
       await fetch('/api/stop', { method: 'POST' });
       refreshStatus();
     }
 
     async function emergencyStop() {
+      cancelCountdown();
       heldKeys.clear();
       await fetch('/api/emergency_stop', { method: 'POST' });
       showToast('EMERGENCY STOP TRIGGERED');
@@ -957,8 +1370,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     function computeManualCmd() {
       let throttle = 0.0;
       let steering = 50.0;
-      if (heldKeys.has('w')) throttle += currentSpeedCap;
-      if (heldKeys.has('s')) throttle -= currentSpeedCap;
+      if (heldKeys.has('w')) throttle += currentManualSpeed;
+      if (heldKeys.has('s')) throttle -= currentManualSpeed;
       if (heldKeys.has('a')) steering -= 50.0;
       if (heldKeys.has('d')) steering += 50.0;
       return { throttle, steering };
@@ -1028,20 +1441,82 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     window.addEventListener('keydown', (e) => {
-      if (e.code === 'Space' && isRunning && activeMode.startsWith('live:')) {
+      const code = e.code || '';
+      const tag = (e.target && e.target.tagName) ? e.target.tagName.toUpperCase() : '';
+      const isLive = activeMode.startsWith('live:');
+
+      // Safety keys always work immediately
+      if (code === 'Space') {
+        if (isLive && (isRunning || countdownActive)) {
+          e.preventDefault();
+          emergencyStop();
+          return;
+        }
+        if (!isLive && isRunning && tag !== 'INPUT') {
+          e.preventDefault();
+          togglePause();
+          return;
+        }
+      }
+      if (code === 'Escape' && (isRunning || countdownActive)) {
         e.preventDefault();
-        emergencyStop();
+        if (isLive) emergencyStop();
+        else stopRace();
         return;
       }
-      if (!isRunning || activeMode !== 'live:manual') return;
-      const mk = mapKeyEvent(e);
-      if (mk) {
-        e.preventDefault();
-        if (!heldKeys.has(mk)) {
-          heldKeys.add(mk);
-          updatePadHighlights();
-          sendManualHeartbeat(true);
+
+      // Hold-to-drive keys take priority in live:manual
+      if (isRunning && activeMode === 'live:manual') {
+        const mk = mapKeyEvent(e);
+        if (mk) {
+          e.preventDefault();
+          if (!heldKeys.has(mk)) {
+            heldKeys.add(mk);
+            updatePadHighlights();
+            sendManualHeartbeat(true);
+          }
+          return;
         }
+      }
+
+      if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || e.repeat) return;
+
+      if (code === 'KeyR') {
+        e.preventDefault();
+        restartRace();
+      } else if (code === 'KeyP') {
+        e.preventDefault();
+        takeSnapshot();
+      } else if (code === 'KeyM') {
+        e.preventDefault();
+        toggleMute();
+      } else if (code === 'KeyO' && isLive) {
+        e.preventDefault();
+        const chk = document.getElementById('chkOverlay');
+        chk.checked = !chk.checked;
+        updateOptions();
+        showToast('Vision Overlay: ' + (chk.checked ? 'ON' : 'OFF'));
+      } else if (code === 'Enter' && !isRunning && !countdownActive) {
+        e.preventDefault();
+        startRace();
+      } else if ((code === 'Equal' || code === 'NumpadAdd') && isLive) {
+        e.preventDefault();
+        const step = activeMode === 'live:manual' ? 10 : (e.shiftKey ? 5 : 1);
+        adjustSpeedCap(step);
+      } else if ((code === 'Minus' || code === 'NumpadSubtract') && isLive) {
+        e.preventDefault();
+        const step = activeMode === 'live:manual' ? -10 : (e.shiftKey ? -5 : -1);
+        adjustSpeedCap(step);
+      } else if (activeMode === 'live:manual' && /^Digit[0-9]$/.test(code)) {
+        e.preventDefault();
+        const d = parseInt(code.slice(5), 10);
+        const preset = d === 0 ? 100 : d * 10;
+        adjustSpeedCap(preset - currentManualSpeed);
+      } else if (!isLive && (code === 'Digit1' || code === 'Digit2' || code === 'Digit3')) {
+        e.preventDefault();
+        const map = { Digit1: 'simulator', Digit2: 'simulator:original', Digit3: 'simulator:white' };
+        document.getElementById('modeSelect').value = map[code];
+        changeMode();
       }
     });
 
@@ -1080,7 +1555,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       btn.addEventListener('pointercancel', release);
     });
 
-    function syncModes(videos, currentMode) {
+    function syncModes(currentMode) {
       const sel = document.getElementById('modeSelect');
       const staticOpts = [
         ['simulator', 'Mode: FPV Simulator (Lab Mat)'],
@@ -1089,7 +1564,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         ['live:manual', 'Mode: Live RC Car — Manual (WiFi FPV)'],
         ['live:auto', 'Mode: Live RC Car — Autonomous (WiFi FPV)']
       ];
-      const expected = [...staticOpts.map(o => o[0]), ...videos.map(v => 'video:' + v)];
+      const expected = staticOpts.map(o => o[0]);
       const existing = Array.from(sel.options).map(o => o.value);
       if (JSON.stringify(expected) !== JSON.stringify(existing)) {
         sel.innerHTML = '';
@@ -1099,14 +1574,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           opt.textContent = txt;
           sel.appendChild(opt);
         });
-        videos.forEach(v => {
-          const opt = document.createElement('option');
-          opt.value = 'video:' + v;
-          opt.textContent = 'Mode: Recorded Video (' + v + ')';
-          sel.appendChild(opt);
-        });
       }
-      sel.value = currentMode;
+      if (expected.includes(currentMode)) {
+        sel.value = currentMode;
+      }
     }
 
     async function refreshStatus() {
@@ -1119,15 +1590,52 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         isRunning = data.running;
         ensureManualWs();
 
-        document.getElementById('vWheel').textContent = data.wheel + '%';
-        document.getElementById('vSpeed').textContent = data.speed + '%';
+        const wheelVal = Number(data.wheel ?? 50);
+        const algoSpd = Number(data.algo_speed ?? data.speed ?? 0);
+        const motorSpd = Number(data.speed ?? 0);
+        const elapsed = Number(data.elapsed_s ?? 0);
+        const isLive = data.mode.startsWith('live:');
+
+        // Update SVG Steering Wheel (-90 deg full left .. +90 deg full right)
+        const wheelDeg = ((wheelVal - 50.0) / 50.0) * 90.0;
+        document.getElementById('steerWheelG').style.transform = `rotate(${wheelDeg.toFixed(1)}deg)`;
+        document.getElementById('vWheel').textContent = Math.round(wheelVal) + '%';
+
+        // Update SVG Speedometer (0%..100% mapped to -90..+90 deg; shows algorithm speed)
+        const spdAbs = Math.max(0, Math.min(100, Math.abs(algoSpd)));
+        const needleDeg = -90.0 + (spdAbs / 100.0) * 180.0;
+        document.getElementById('speedNeedle').style.transform = `rotate(${needleDeg.toFixed(1)}deg)`;
+        document.getElementById('vSpeed').textContent = Math.round(algoSpd) + '%';
+        document.getElementById('vSpeedOut').textContent =
+          (data.mode === 'live:auto' && data.running) ? `OUT ${motorSpd.toFixed(1)}%` : '';
+
+        // Update center stats & 60s race progress bar
         document.getElementById('vLaps').textContent = data.laps;
         document.getElementById('vOffTrack').textContent = data.off_track ?? 0;
-        document.getElementById('vTime').textContent = data.elapsed_s.toFixed(1) + 's';
+        document.getElementById('vTime').textContent = elapsed.toFixed(1) + 's';
 
-        const isLive = data.mode.startsWith('live:');
+        const pct60 = Math.max(0, Math.min(100, (elapsed / 60.0) * 100.0));
+        const barFill = document.getElementById('raceBarFill');
+        const barLbl = document.getElementById('raceBarLabel');
+        barFill.style.width = pct60.toFixed(1) + '%';
+        barLbl.textContent = `${elapsed.toFixed(1)}s / 60s`;
+        const hit60 = elapsed >= 60.0;
+        barFill.classList.toggle('done', hit60);
+        barLbl.classList.toggle('done', hit60);
+        if (data.running && hit60 && !finishChimePlayed) {
+          finishChimePlayed = true;
+          playFinishChime();
+          showToast('60 SECONDS COMPLETE! (Continuing...)');
+        }
+        if (!data.running && elapsed < 1.0) {
+          finishChimePlayed = false;
+        }
+
         const badge = document.getElementById('statusBadge');
-        if (data.running && data.paused) {
+        if (countdownActive) {
+          badge.textContent = 'GET READY...';
+          badge.className = 'badge paused';
+        } else if (data.running && data.paused) {
           badge.textContent = 'PAUSED';
           badge.className = 'badge paused';
         } else if (data.running) {
@@ -1139,26 +1647,43 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           badge.className = 'badge';
         }
 
-        document.getElementById('btnStart').disabled = data.running;
-        document.getElementById('btnStop').disabled = !data.running;
+        document.getElementById('btnStart').disabled = data.running || countdownActive;
+        document.getElementById('btnStop').disabled = !data.running && !countdownActive;
+        document.getElementById('btnPause').style.display = isLive ? 'none' : 'block';
         document.getElementById('btnPause').disabled = !data.running || isLive;
         document.getElementById('btnPause').textContent = data.paused ? 'Resume' : 'Pause';
-
-        document.getElementById('liveOptions').style.display = isLive ? 'flex' : 'none';
         document.getElementById('btnEstop').style.display = isLive ? 'block' : 'none';
+
+        document.getElementById('liveRow').style.display = isLive ? 'flex' : 'none';
         document.getElementById('manualPad').style.display = (data.mode === 'live:manual') ? 'flex' : 'none';
+        updateHotkeyLegend(data.mode);
         document.getElementById('chkOverlay').checked = !!data.show_overlay;
         document.getElementById('chkRecord').checked = !!data.record_live;
         document.getElementById('chkRecord').disabled = data.running;
-        if (typeof data.speed_cap === 'number' && document.activeElement !== document.getElementById('speedCapSlider')) {
-          currentSpeedCap = data.speed_cap;
-          document.getElementById('speedCapSlider').value = Math.round(data.speed_cap);
-          document.getElementById('capVal').textContent = Math.round(data.speed_cap) + '%';
+        const slider = document.getElementById('speedCapSlider');
+        if (typeof data.speed_cap === 'number') currentSpeedCap = data.speed_cap;
+        if (typeof data.manual_speed === 'number') currentManualSpeed = data.manual_speed;
+        if (document.activeElement !== slider) {
+          if (data.mode === 'live:manual') {
+            document.getElementById('capLabel').textContent = 'Speed:';
+            slider.min = '10';
+            slider.max = '100';
+            slider.value = Math.round(currentManualSpeed);
+            document.getElementById('capVal').textContent = Math.round(currentManualSpeed) + '%';
+          } else {
+            document.getElementById('capLabel').textContent = 'Cap:';
+            slider.min = '5';
+            slider.max = '40';
+            slider.value = Math.round(currentSpeedCap);
+            document.getElementById('capVal').textContent = Math.round(currentSpeedCap) + '%';
+          }
         }
 
-        syncModes(data.available_videos || [], data.mode);
+        syncModes(data.mode);
 
         const art = data.artifacts || {};
+        const anyArt = !!(art['telemetry.csv'] || art['overlay.mp4'] || art['raw.mp4'] || art['snapshot.jpg']);
+        document.getElementById('dlAllZip').className = anyArt ? 'dl-link' : 'dl-link disabled';
         document.getElementById('dlCsv').className = art['telemetry.csv'] ? 'dl-link' : 'dl-link disabled';
         document.getElementById('dlOverlay').className = art['overlay.mp4'] ? 'dl-link' : 'dl-link disabled';
         document.getElementById('dlRaw').className = art['raw.mp4'] ? 'dl-link' : 'dl-link disabled';
@@ -1168,7 +1693,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
     }
 
-    setInterval(refreshStatus, 500);
+    setInterval(refreshStatus, 250);
     setInterval(sendManualHeartbeat, 120);
     refreshStatus();
   </script>
@@ -1245,11 +1770,16 @@ async def api_set_options(req: OptionsRequest) -> dict:
             _state["speed_cap"] = float(
                 np.clip(req.speed_cap, LIVE_SPEED_CAP_MIN, LIVE_SPEED_CAP_MAX)
             )
+        if req.manual_speed is not None:
+            _state["manual_speed"] = float(
+                np.clip(req.manual_speed, MANUAL_SPEED_MIN, MANUAL_SPEED_MAX)
+            )
         return {
             "ok": True,
             "show_overlay": _state["show_overlay"],
             "record_live": _state["record_live"],
             "speed_cap": _state["speed_cap"],
+            "manual_speed": _state["manual_speed"],
         }
 
 
@@ -1259,8 +1789,8 @@ def _apply_manual_command(throttle: float, steering: float) -> tuple[float, floa
     car: Optional[CarController] = None
     should_dispatch = False
     with _state_lock:
-        cap = float(_state["speed_cap"])
-        thr = float(np.clip(throttle, -cap, cap))
+        max_thr = float(_state["manual_speed"])
+        thr = float(np.clip(throttle, -max_thr, max_thr))
         steer = float(np.clip(steering, 0.0, 100.0))
         _manual_throttle = thr
         _manual_steering = steer
@@ -1338,6 +1868,7 @@ async def api_start() -> dict:
         _state["frame"] = 0
         _state["wheel"] = 50.0
         _state["speed"] = 0.0
+        _state["algo_speed"] = 0.0
         _worker_thread = threading.Thread(target=run_simulation_loop, daemon=True)
         _worker_thread.start()
     return {"ok": True, "running": True}
@@ -1365,6 +1896,30 @@ async def api_emergency_stop() -> dict:
     if car is not None:
         await asyncio.to_thread(car.emergency_stop)
     return await api_stop()
+
+
+@app.get("/download/all.zip")
+async def download_all_zip() -> Response:
+    """Bundle all available run artifacts into a single downloadable ZIP archive."""
+    with _state_lock:
+        is_running = bool(_state["running"])
+    files = [
+        RUN_DIR / name
+        for name in sorted(ALLOWED_ARTIFACTS)
+        if (RUN_DIR / name).exists() and (name == "snapshot.jpg" or not is_running)
+    ]
+    if not files:
+        raise HTTPException(status_code=404, detail="No artifacts available yet")
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for path in files:
+            zf.write(path, arcname=path.name)
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/zip",
+        headers={"Content-Disposition": 'attachment; filename="rc_run_artifacts.zip"'},
+    )
 
 
 @app.get("/download/{filename}")

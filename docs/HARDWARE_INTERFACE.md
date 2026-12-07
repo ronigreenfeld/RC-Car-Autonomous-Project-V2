@@ -38,7 +38,7 @@
    * Transfers `yuv420p` frames (half the pipe bandwidth of `bgr24`) via zero-copy `readinto()` and converts to BGR using OpenCV SIMD (`COLOR_YUV2BGR_I420`).
    * Maintains a single latest-frame slot (`FramePacket` with `frame`, `frame_id`, `timestamp`, `age_ms`) and auto-reconnects on transient WiFi drops.
    * **Measured Latency:** Reduced from `> 1.0 s` (stock OpenCV `VideoCapture`) to **`~0.21–0.22 s`** on screen (`~0.18–0.19 s` headless in autonomous mode).
-4. **`manual_drive.py`:** Standalone Windows Hold-to-Drive manual controller (`GetAsyncKeyState`, layout-independent `W/A/S/D`, focus-loss auto-stop, `1`–`9`/`0` and `↑`/`↓` live speed presets, `SPACE` emergency stop).
+4. **`manual_drive.py`:** Standalone Windows Hold-to-Drive manual controller (`GetAsyncKeyState`, layout-independent `W/A/S/D`, focus-loss auto-stop, default `40%` speed with `1`–`9`/`0` presets and `↑`/`↓` or `+`/`-` `±10%` live adjustment, `SPACE` emergency stop).
 
 ---
 

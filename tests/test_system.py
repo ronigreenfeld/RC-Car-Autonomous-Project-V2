@@ -119,6 +119,99 @@ class TestLaneController(unittest.TestCase):
         self.assertFalse(res_w.track_lost)
         self.assertAlmostEqual(res_w.wheel, 50.0, delta=10.0)
 
+    def test_corner_exit_boost_blocked_when_blind(self) -> None:
+        ctrl = LaneController(VisionConfig())
+        # Blind apex (far_dy < 30 px): must NOT get Corner-Exit Boost even when far_dx == 0
+        blind_spd = ctrl._compute_speed(wheel=10.0, curvature_a=0.0, far_dx=0.0, far_dy=15.0, fallback=False)
+        # Clear straight exit (far_dy >= 30 px, low slope & curvature): MUST get boost
+        exit_spd = ctrl._compute_speed(wheel=10.0, curvature_a=0.0, far_dx=4.0, far_dy=60.0, fallback=False)
+        # Fallback mode: always clamped to min_speed
+        fb_spd = ctrl._compute_speed(wheel=10.0, curvature_a=0.0, far_dx=0.0, far_dy=60.0, fallback=True)
+        self.assertGreater(exit_spd, blind_spd + 10.0)
+        self.assertEqual(fb_spd, ctrl.cfg.min_speed)
+
+    def test_corridor_jump_deadlock_recovery(self) -> None:
+        ctrl = LaneController(VisionConfig())
+        bh, bw = ctrl.cfg.bev_height, ctrl.cfg.bev_width
+        # Seed previous corridor centered at x=75 (left=15, right=135), half_width=55 -> jump thresh=74.25px
+        ctrl._prev_corridor_center_x = 75.0
+        ctrl._lane_half_width_ema = 55.0
+        ctrl._smooth_left_poly = (0.0, 0.0, 15.0)
+        ctrl._smooth_right_poly = (0.0, 0.0, 135.0)
+        ctrl._last_left_y_span = (228.0, 20.0)
+        ctrl._last_right_y_span = (228.0, 20.0)
+        # Shifted corridor centered at x=155 (left=95, right=215): delta=+80px > 74.25px, no border swap (95 < 135-32)
+        corridor = np.zeros((bh, bw), dtype=np.uint8)
+        corridor[:, 95:215] = 255
+        # Patience coast (3 frames) + first 2 jump strikes must keep old corridor center
+        for _ in range(ctrl.cfg.edge_reacquire_patience + 2):
+            ctrl._extract_corridor_edges(corridor, walls_mask=None)
+            self.assertLess(ctrl._prev_corridor_center_x, 90.0)
+        # 3rd consecutive same-direction jump breaks deadlock and accepts new center (~155)
+        ctrl._extract_corridor_edges(corridor, walls_mask=None)
+        self.assertGreater(ctrl._prev_corridor_center_x, 145.0)
+        self.assertEqual(ctrl._corridor_jump_strikes, 0)
+
+    def test_single_edge_raycast_cx_uses_half_width(self) -> None:
+        ctrl = LaneController(VisionConfig())
+        bh, bw = ctrl.cfg.bev_height, ctrl.cfg.bev_width
+        ctrl._lane_half_width_ema = 68.0
+        rows = np.linspace(int(bh * 0.95), int(bh * 0.10), 20, dtype=np.int32)
+        walls = np.zeros((bh, bw), dtype=np.uint8)
+        # Left border curves smoothly from x=60 at bottom (y=228) to x=190 at top (y=24)
+        # Right border exists only near bottom (y >= 160) at x=200, then exits frame
+        for y in range(bh):
+            xl = int(round(60.0 + (228.0 - y) * 0.65))
+            if 10 <= xl < bw - 10:
+                walls[y, max(0, xl - 2):min(bw, xl + 3)] = 255
+            if y >= 160:
+                walls[y, 198:203] = 255
+        left_pts, right_pts = ctrl._scan_continuous_edges(
+            np.zeros((bh, bw), dtype=np.uint8), rows, use_prior=False, walls_mask=walls
+        )
+        # Left border must continue tracking well above y=160 even after right border stops
+        self.assertGreater(len(left_pts), 12)
+        self.assertLess(min(p[1] for p in left_pts), 90.0)
+
+    def test_drive_transient_vs_sustained_oserror(self) -> None:
+        from src.hardware.car_control import CarController
+        from src.hardware.car_config import CarConfig
+
+        class _FlakySocket:
+            def __init__(self) -> None:
+                self.fail = True
+                self.sent: list[bytes] = []
+
+            def sendto(self, data: bytes, addr: tuple[str, int]) -> int:
+                if self.fail:
+                    raise OSError("transient WiFi blip")
+                self.sent.append(data)
+                return len(data)
+
+            def close(self) -> None:
+                pass
+
+        sock = _FlakySocket()
+        cfg = CarConfig(emergency_stop_repeats=1, emergency_stop_interval_s=0.0)
+        car = CarController(config=cfg, sock=sock)
+        # 4 transient errors (< 5 threshold) must be swallowed without raising
+        for _ in range(4):
+            car.drive(20.0, 60.0)
+        self.assertEqual(car._consecutive_send_errors, 4)
+        # A single successful send resets the counter to 0
+        sock.fail = False
+        car.drive(20.0, 60.0)
+        self.assertEqual(car._consecutive_send_errors, 0)
+        # 5 consecutive errors must trigger safe stop and raise OSError
+        sock.fail = True
+        for _ in range(4):
+            car.drive(20.0, 60.0)
+        with self.assertRaises(OSError):
+            car.drive(20.0, 60.0)
+        st = car.get_state()
+        self.assertEqual(st.throttle_pct, 0.0)
+        self.assertEqual(st.steering_pct, 50.0)
+
 
 class TestTrackEnvironment(unittest.TestCase):
     """Unit tests for procedural geometric track and FPV renderer."""

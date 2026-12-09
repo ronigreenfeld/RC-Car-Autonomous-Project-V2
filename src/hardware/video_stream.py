@@ -78,11 +78,12 @@ def build_ffmpeg_pipe_cmd(
         ffmpeg_exe,
         "-hide_banner",
         "-loglevel", "error",
-        "-fflags", "nobuffer",
+        "-fflags", "nobuffer+discardcorrupt",
         "-flags", "low_delay",
         "-flags2", "fast",
         "-avioflags", "direct",
         "-rtsp_transport", proto,
+        "-reorder_queue_size", "0",
         "-timeout", str(io_timeout_us),
         "-thread_queue_size", "1",
         "-probesize", "32768",
@@ -184,6 +185,9 @@ class VideoStream:
             if self._thread is not None and self._thread.is_alive():
                 return
             self._stop_event.clear()
+            self._frame_ready_event.clear()
+            self._latest_packet = None
+            self._frame_times.clear()
             self._status = "CONNECTING"
             target = self._run_ffmpeg_loop if self.backend == "ffmpeg" else self._run_opencv_loop
             self._thread = threading.Thread(
@@ -272,17 +276,17 @@ class VideoStream:
                 transport=self.transport,
                 pix_fmt="yuv420p",
             )
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                bufsize=max(65536, yuv_frame_bytes),
-                creationflags=creationflags,
-            )
-            with self._lock:
-                self._proc = proc
-
             try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    bufsize=max(65536, yuv_frame_bytes),
+                    creationflags=creationflags,
+                )
+                with self._lock:
+                    self._proc = proc
+
                 stdout = proc.stdout
                 assert stdout is not None
                 while not self._stop_event.is_set():
@@ -291,6 +295,8 @@ class VideoStream:
                     yuv = np.frombuffer(yuv_buf, dtype=np.uint8).reshape(((h * 3) // 2, w))
                     frame = cv2.cvtColor(yuv, cv2.COLOR_YUV2BGR_I420)
                     self._publish_frame(frame)
+            except OSError:
+                pass
             finally:
                 self._terminate_proc()
                 with self._lock:
@@ -425,7 +431,8 @@ class VideoStream:
         with self._frame_cond:
             self._frame_cond.notify_all()
         self._terminate_proc()
-        thread = self._thread
+        with self._lock:
+            thread = self._thread
         if thread is not None and thread.is_alive():
             thread.join(timeout=2.0)
         with self._lock:

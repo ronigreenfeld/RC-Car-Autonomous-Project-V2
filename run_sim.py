@@ -173,7 +173,7 @@ def run_simulation(
     win_name = "Autonomous RC Simulator (PiP)"
 
     def reset_run(new_track: str) -> None:
-        nonlocal current_track, env, track_label, car, step, off_track_frames, score_60s
+        nonlocal current_track, env, track_label, car, step, off_track_frames, score_60s, wall_start
         current_track = new_track
         env, track_label = _build_track(current_track)
         rx, ry, rtheta = env.spawn_pose()
@@ -182,6 +182,8 @@ def run_simulation(
         step = 0
         off_track_frames = 0
         score_60s = None
+        proc_times.clear()
+        wall_start = time.perf_counter()
 
     try:
         with open(out_path / "telemetry.csv", "w", newline="", encoding="utf-8") as f:
@@ -192,8 +194,10 @@ def run_simulation(
                 if not gui and step >= total_steps:
                     break
 
+                did_step = False
                 if not paused or step_once:
                     step_once = False
+                    did_step = True
                     fpv_frame = env.render_fpv(car.x, car.y, car.theta)
                     res = controller.process_frame(fpv_frame, dt=dt, draw_overlay=True)
 
@@ -218,7 +222,7 @@ def run_simulation(
                         on_track=on_track,
                         off_track_events=env.off_track_events,
                         track_label=track_label,
-                        paused=paused,
+                        paused=False,
                         score_60s=score_60s,
                         show_controls=gui,
                     )
@@ -233,26 +237,26 @@ def run_simulation(
                     ])
                     proc_times.append(res.processing_ms)
                     step += 1
-                elif last_canvas is not None:
-                    # Re-render paused banner on top of the frozen frame
-                    display = last_canvas.copy()
-                    cv2.rectangle(display, (350, 18), (930, 62), (25, 25, 35), -1)
-                    cv2.rectangle(display, (350, 18), (930, 62), (0, 200, 255), 2)
-                    cv2.putText(
-                        display,
-                        "PAUSED  |  [SPACE] Resume  |  [N] Step 1 Frame",
-                        (370, 47),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.62,
-                        (0, 220, 255),
-                        2,
-                        cv2.LINE_AA,
-                    )
-                    cv2.imshow(win_name, display)
 
                 if gui:
-                    if not paused and last_canvas is not None:
-                        cv2.imshow(win_name, last_canvas)
+                    if last_canvas is not None:
+                        if paused:
+                            display = last_canvas.copy()
+                            cv2.rectangle(display, (350, 18), (930, 62), (25, 25, 35), -1)
+                            cv2.rectangle(display, (350, 18), (930, 62), (0, 200, 255), 2)
+                            cv2.putText(
+                                display,
+                                "PAUSED  |  [SPACE] Resume  |  [N] Step 1 Frame",
+                                (370, 47),
+                                cv2.FONT_HERSHEY_SIMPLEX,
+                                0.62,
+                                (0, 220, 255),
+                                2,
+                                cv2.LINE_AA,
+                            )
+                            cv2.imshow(win_name, display)
+                        elif did_step:
+                            cv2.imshow(win_name, last_canvas)
                     key = cv2.waitKey(25 if paused else 1) & 0xFF
                     if key in (ord("q"), ord("Q"), ord("/"), 27):
                         break

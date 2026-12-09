@@ -89,6 +89,7 @@ def _wait_next_jpeg(last_seq: int, timeout_s: float = 0.25) -> tuple[int, Option
 
 # Thread synchronization & run state
 _state_lock = threading.Lock()
+_manual_dispatch_lock = threading.Lock()
 _stop_event = threading.Event()
 _worker_thread: Optional[threading.Thread] = None
 _active_car: Optional[CarController] = None
@@ -221,18 +222,24 @@ def _disk_writer_worker(
     csv_path: Path,
 ) -> None:
     """Background I/O worker so MP4 encoding never stalls the real-time loop."""
-    with open(csv_path, "w", newline="", encoding="utf-8") as f:
-        csv_writer = csv.writer(f)
-        csv_writer.writerow(["time", "frame", "wheel", "speed"])
-        while True:
-            item = q.get()
-            if item is None:
-                break
-            t_val, idx, wheel, speed, raw_f, ov_f = item
-            if raw_writer is not None and raw_f is not None:
-                raw_writer.write(raw_f)
-            overlay_writer.write(ov_f)
-            csv_writer.writerow([f"{t_val:.4f}", idx, f"{wheel:.2f}", f"{speed:.2f}"])
+    try:
+        with open(csv_path, "w", newline="", encoding="utf-8") as f:
+            csv_writer = csv.writer(f)
+            csv_writer.writerow(["time", "frame", "wheel", "speed"])
+            while True:
+                item = q.get()
+                if item is None:
+                    break
+                t_val, idx, wheel, speed, raw_f, ov_f = item
+                if raw_writer is not None and raw_f is not None:
+                    raw_writer.write(raw_f)
+                overlay_writer.write(ov_f)
+                csv_writer.writerow([f"{t_val:.4f}", idx, f"{wheel:.2f}", f"{speed:.2f}"])
+    finally:
+        if raw_writer is not None:
+            raw_writer.release()
+        if overlay_writer is not None:
+            overlay_writer.release()
 
 
 def _stop_io_worker(
@@ -246,12 +253,40 @@ def _stop_io_worker(
         try:
             log_q.put(None, timeout=1.0)
         except queue.Full:
-            pass
+            try:
+                log_q.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                log_q.put_nowait(None)
+            except queue.Full:
+                pass
         io_thread.join(timeout=5.0)
-    if raw_writer is not None:
-        raw_writer.release()
-    if overlay_writer is not None:
-        overlay_writer.release()
+    else:
+        if raw_writer is not None:
+            raw_writer.release()
+        if overlay_writer is not None:
+            overlay_writer.release()
+
+
+class _ActiveCarGuard:
+    """Bind/unbind _active_car inside the CarController context so it clears before car.stop()."""
+
+    def __init__(self, car: CarController) -> None:
+        self._car = car
+
+    def __enter__(self) -> None:
+        global _active_car
+        with _manual_dispatch_lock:
+            with _state_lock:
+                _active_car = self._car
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        global _active_car
+        with _manual_dispatch_lock:
+            with _state_lock:
+                if _active_car is self._car:
+                    _active_car = None
 
 
 def _run_live_car_loop(mode: str, controller: LaneController) -> None:
@@ -282,10 +317,7 @@ def _run_live_car_loop(mode: str, controller: LaneController) -> None:
         io_thread.start()
 
     try:
-        with CarController() as car, VideoStream(width=640, height=360) as stream:
-            with _state_lock:
-                _active_car = car
-
+        with CarController() as car, _ActiveCarGuard(car), VideoStream(width=640, height=360) as stream:
             last_id = 0
             step = 0
             t_start = time.perf_counter()
@@ -298,23 +330,29 @@ def _run_live_car_loop(mode: str, controller: LaneController) -> None:
 
             while not _stop_event.is_set():
                 now = time.perf_counter()
-                watchdog_stop = False
-                with _state_lock:
-                    show_overlay = bool(_state["show_overlay"])
-                    m_throttle = _manual_throttle
-                    m_steering = _manual_steering
-                    m_ts = _manual_cmd_ts
-                    if mode == "live:manual" and (now - m_ts) > MANUAL_WATCHDOG_S:
-                        m_throttle = 0.0
-                        m_steering = 50.0
-                        if _last_dispatched_manual != (0.0, 50.0):
-                            _last_dispatched_manual = (0.0, 50.0)
-                            watchdog_stop = True
+                # Serialize manual watchdog stop with _apply_manual_command to prevent
+                # out-of-order UDP delivery leaving the car moving after timeout.
+                with _manual_dispatch_lock:
+                    watchdog_stop = False
+                    with _state_lock:
+                        show_overlay = bool(_state["show_overlay"])
+                        m_throttle = _manual_throttle
+                        m_steering = _manual_steering
+                        m_ts = _manual_cmd_ts
+                        if mode == "live:manual" and (now - m_ts) > MANUAL_WATCHDOG_S:
+                            m_throttle = 0.0
+                            m_steering = 50.0
+                            if (
+                                _last_dispatched_manual != (0.0, 50.0)
+                                or car.get_state().throttle_pct != 0.0
+                            ):
+                                _last_dispatched_manual = (0.0, 50.0)
+                                watchdog_stop = True
 
-                # Only dispatch on watchdog timeout transition; key changes dispatch
-                # immediately in _apply_manual_command (avoids 200Hz UDP flood)
-                if watchdog_stop:
-                    car.drive(throttle_pct=0.0, steering_pct=50.0)
+                    # Only dispatch on watchdog timeout transition; key changes dispatch
+                    # immediately in _apply_manual_command (avoids 200Hz UDP flood)
+                    if watchdog_stop:
+                        car.drive(throttle_pct=0.0, steering_pct=50.0)
 
                 pkt = stream.wait_for_next_packet(last_id, timeout_s=0.05)
                 now = time.perf_counter()
@@ -348,11 +386,18 @@ def _run_live_car_loop(mode: str, controller: LaneController) -> None:
                         turn_entry_ts = None
                         if track_lost_since is None:
                             track_lost_since = now
-                        if (now - track_lost_since) >= LIVE_TRACK_LOST_STOP_S:
+                        # Allow up to 0.85s while actively executing a full-lock U-turn recovery
+                        # (abs(wheel-50)>=35); keep strict 0.35s safety stop on straightaways.
+                        stop_grace_s = (
+                            0.85
+                            if abs(res.wheel - 50.0) >= 35.0
+                            else LIVE_TRACK_LOST_STOP_S
+                        )
+                        if (now - track_lost_since) >= stop_grace_s:
                             cmd_speed = 0.0
                             cmd_wheel = 50.0
                         else:
-                            min_turn_speed = min(speed_cap, max(10.0, speed_cap * 0.70))
+                            min_turn_speed = min(speed_cap, max(10.0, speed_cap * 0.90))
                             cmd_speed = min_turn_speed
                             cmd_wheel = res.wheel
                     else:
@@ -365,12 +410,12 @@ def _run_live_car_loop(mode: str, controller: LaneController) -> None:
                                 turn_entry_ts = now
                             turn_elapsed = now - turn_entry_ts
                             mid_blend = float(np.clip((turn_elapsed - 0.35) / 0.35, 0.0, 1.0))
-                            entry_floor = min(speed_cap, max(10.0, speed_cap * 0.70))
-                            mid_floor = min(speed_cap, max(12.5, speed_cap * 0.85))
+                            entry_floor = min(speed_cap, max(10.0, speed_cap * 0.90))
+                            mid_floor = min(speed_cap, max(12.5, speed_cap * 0.96))
                             min_turn_speed = entry_floor + mid_blend * (mid_floor - entry_floor)
                         else:
                             turn_entry_ts = None
-                            min_turn_speed = min(speed_cap, max(10.0, speed_cap * 0.70))
+                            min_turn_speed = min(speed_cap, max(10.0, speed_cap * 0.90))
                         lo_s = controller.cfg.min_speed
                         hi_s = max(lo_s + 1.0, controller.cfg.max_speed)
                         speed_norm = float(np.clip((res.speed - lo_s) / (hi_s - lo_s), 0.0, 1.0))
@@ -1822,22 +1867,23 @@ async def api_set_options(req: OptionsRequest) -> dict:
 def _apply_manual_command(throttle: float, steering: float) -> tuple[float, float]:
     """Update manual command, refresh watchdog, and dispatch UDP immediately on change."""
     global _manual_throttle, _manual_steering, _manual_cmd_ts, _last_dispatched_manual
-    car: Optional[CarController] = None
-    should_dispatch = False
-    with _state_lock:
-        max_thr = float(_state["manual_speed"])
-        thr = float(np.clip(throttle, -max_thr, max_thr))
-        steer = float(np.clip(steering, 0.0, 100.0))
-        _manual_throttle = thr
-        _manual_steering = steer
-        _manual_cmd_ts = time.perf_counter()
-        if _active_car is not None and _state["mode"] == "live:manual":
-            if (thr, steer) != _last_dispatched_manual:
-                _last_dispatched_manual = (thr, steer)
-                car = _active_car
-                should_dispatch = True
-    if should_dispatch and car is not None:
-        car.drive(throttle_pct=thr, steering_pct=steer)
+    with _manual_dispatch_lock:
+        car: Optional[CarController] = None
+        should_dispatch = False
+        with _state_lock:
+            max_thr = float(_state["manual_speed"])
+            thr = float(np.clip(throttle, -max_thr, max_thr))
+            steer = float(np.clip(steering, 0.0, 100.0))
+            _manual_throttle = thr
+            _manual_steering = steer
+            _manual_cmd_ts = time.perf_counter()
+            if _active_car is not None and _state["mode"] == "live:manual" and not _stop_event.is_set():
+                if (thr, steer) != _last_dispatched_manual:
+                    _last_dispatched_manual = (thr, steer)
+                    car = _active_car
+                    should_dispatch = True
+        if should_dispatch and car is not None:
+            car.drive(throttle_pct=thr, steering_pct=steer)
     return thr, steer
 
 
@@ -1860,7 +1906,10 @@ async def ws_manual_control(ws: WebSocket) -> None:
             _apply_manual_command(thr, steer)
     except (WebSocketDisconnect, Exception):
         # Safety: immediately zero throttle on disconnect
-        _apply_manual_command(0.0, 50.0)
+        try:
+            _apply_manual_command(0.0, 50.0)
+        except OSError:
+            pass
 
 
 @app.post("/api/pause")
@@ -1889,7 +1938,7 @@ async def api_start() -> dict:
     """Start the background Producer thread."""
     global _worker_thread, _manual_throttle, _manual_steering, _manual_cmd_ts, _last_dispatched_manual
     with _state_lock:
-        if _state["running"]:
+        if _state["running"] or (_worker_thread is not None and _worker_thread.is_alive()):
             return {"ok": True, "running": True}
         _stop_event.clear()
         _manual_throttle = 0.0
@@ -1920,11 +1969,11 @@ async def api_stop() -> dict:
     with _state_lock:
         thread = _worker_thread
     if thread is not None and thread.is_alive():
-        await asyncio.to_thread(thread.join, 3.0)
+        await asyncio.to_thread(thread.join, 6.0)
     with _state_lock:
-        _state["running"] = False
-        _state["paused"] = False
         if _worker_thread is thread:
+            _state["running"] = False
+            _state["paused"] = False
             _worker_thread = None
     return {"ok": True, "running": False}
 

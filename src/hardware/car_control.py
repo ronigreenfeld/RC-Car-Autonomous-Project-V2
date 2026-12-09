@@ -13,12 +13,15 @@ even if video processing or autonomous inference stalls.
 
 from __future__ import annotations
 
+import logging
 import socket
 import threading
 import time
 from dataclasses import dataclass
 
 from src.hardware.car_config import CarConfig, DEFAULT_CONFIG
+
+_logger = logging.getLogger(__name__)
 
 
 def clamp(value: float, low: float, high: float) -> float:
@@ -141,6 +144,8 @@ class CarController:
         self._throttle_pct: float = 0.0
         self._steering_pct: float = 50.0
         self._state = self._make_state(self._throttle_pct, self._steering_pct)
+        self._consecutive_send_errors: int = 0
+        self._max_consecutive_send_errors: int = 5
 
     def _make_state(self, throttle_pct: float, steering_pct: float) -> CarState:
         t_pct = clamp(float(throttle_pct), -100.0, 100.0)
@@ -167,6 +172,7 @@ class CarController:
             if self._sock is None:
                 self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             self._stop_event.clear()
+            self._consecutive_send_errors = 0
             self._running = True
             try:
                 self._send_unlocked(self._state)
@@ -192,14 +198,47 @@ class CarController:
                     # Keep heartbeat thread alive across transient WiFi blips
                     pass
 
+    def _send_with_guard_unlocked(self, caller: str) -> OSError | None:
+        """Send current state with transient OSError tolerance; returns fatal OSError on threshold."""
+        try:
+            self._send_unlocked(self._state)
+            self._consecutive_send_errors = 0
+            return None
+        except OSError as exc:
+            self._consecutive_send_errors += 1
+            if self._consecutive_send_errors < self._max_consecutive_send_errors:
+                _logger.warning(
+                    "Transient UDP send error in %s (%d/%d): %s",
+                    caller,
+                    self._consecutive_send_errors,
+                    self._max_consecutive_send_errors,
+                    exc,
+                )
+                return None
+            _logger.error(
+                "Sustained UDP send failures in %s (%d consecutive): %s — triggering safe stop",
+                caller,
+                self._consecutive_send_errors,
+                exc,
+            )
+            self._state = self._make_state(0.0, 50.0)
+            self._throttle_pct = 0.0
+            self._steering_pct = 50.0
+            return exc
+
     def drive(self, throttle_pct: float, steering_pct: float) -> CarState:
         """Atomically set throttle (-100..+100) and steering (0..100) and send immediately."""
         with self._lock:
             self._state = self._make_state(throttle_pct, steering_pct)
             self._throttle_pct = self._state.throttle_pct
             self._steering_pct = self._state.steering_pct
-            self._send_unlocked(self._state)
-            return self._state
+            fatal_exc = self._send_with_guard_unlocked("drive()")
+            state = self._state
+
+        if fatal_exc is not None:
+            self.emergency_stop()
+            raise fatal_exc
+        return state
 
     def drive_angle(self, throttle_pct: float, steering_deg: float) -> CarState:
         """Atomically set throttle (-100..+100) and wheel angle in degrees, and send immediately."""
@@ -211,16 +250,26 @@ class CarController:
         with self._lock:
             self._state = self._make_state(throttle_pct, self._steering_pct)
             self._throttle_pct = self._state.throttle_pct
-            self._send_unlocked(self._state)
-            return self._state
+            fatal_exc = self._send_with_guard_unlocked("set_throttle()")
+            state = self._state
+
+        if fatal_exc is not None:
+            self.emergency_stop()
+            raise fatal_exc
+        return state
 
     def set_steering(self, steering_pct: float) -> CarState:
         """Set steering (0..100, 50=straight), preserving current throttle, and send immediately."""
         with self._lock:
             self._state = self._make_state(self._throttle_pct, steering_pct)
             self._steering_pct = self._state.steering_pct
-            self._send_unlocked(self._state)
-            return self._state
+            fatal_exc = self._send_with_guard_unlocked("set_steering()")
+            state = self._state
+
+        if fatal_exc is not None:
+            self.emergency_stop()
+            raise fatal_exc
+        return state
 
     def set_steering_angle(self, deg: float) -> CarState:
         """Set steering by wheel angle in degrees (-max_steer_deg..+max_steer_deg)."""

@@ -48,19 +48,26 @@ def steering_pct_to_raw(steering_pct: float, config: CarConfig = DEFAULT_CONFIG)
     if config.invert_steering:
         pct = 100.0 - pct
 
+    center = int(
+        clamp(
+            config.steering_raw_center + config.steering_trim_raw,
+            config.steering_raw_min,
+            config.steering_raw_max,
+        )
+    )
     if pct == 50.0:
-        raw = config.steering_raw_center
+        raw = center
     elif pct < 50.0:
         ratio = pct / 50.0
         raw = round(
             config.steering_raw_min
-            + ratio * (config.steering_raw_center - config.steering_raw_min)
+            + ratio * (center - config.steering_raw_min)
         )
     else:
         ratio = (pct - 50.0) / 50.0
         raw = round(
-            config.steering_raw_center
-            + ratio * (config.steering_raw_max - config.steering_raw_center)
+            center
+            + ratio * (config.steering_raw_max - center)
         )
 
     return int(clamp(raw, 0, 255))

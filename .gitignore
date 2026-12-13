@@ -9,9 +9,11 @@ venv/
 *.mp4
 *.avi
 runs/
+data/benchmarks/
 
-# Local hardware calibration utility (keep repo clean)
-calibrate_car.py
+# Local per-car hardware calibration profiles (keep repo hardware-agnostic)
+car_calibration.json
+car_profiles/
 
 # OS / IDE
 .DS_Store

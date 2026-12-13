@@ -112,8 +112,9 @@ class VisionConfig:
     far_offset_brake_gain: float = 0.018
     speed_curve_gamma: float = 1.35
     recovery_speed: float = 28.0
-    wall_hold_max_frames: int = 20          # 0.80s at 25 FPS when blind (L=0, R=0); off-mat stops on frame 1
-    wall_hold_border_max_frames: int = 60   # 2.40s at 25 FPS when a clear outer border (L>=8 or R>=8) is visible on mat
+    wall_hold_max_frames: int = 20          # 0.80s at 25 FPS when no clear wall; off-mat stops on frame 1
+    wall_hold_border_max_frames: int = 40   # 1.60s at 25 FPS when on-surface with clear outer wall visible
+    wall_hold_min_walls_px: int = 800       # minimum BEV walls_mask pixels to treat horizontal outer wall as clear
 
     # --- 7. Virtual Bumper (gentle third steering layer after D-term) ---
     bumper_margin_pct: float = 0.56
@@ -249,6 +250,7 @@ class LaneController:
         self._pink_border_erode_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
         self._pink_dash_erode_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
         self._border_close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        self._glare_close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
         self._wall_dilate_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
         self._asphalt_close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))
         self._asphalt_erode_kernel = cv2.getStructuringElement(
@@ -565,6 +567,16 @@ class LaneController:
             and len(right_curve_bev) >= 2
             and edge_conf >= 0.72
         )
+        # Unified Wall-Hold cap: 40 frames (1.60s) when on-surface with a clear outer wall
+        # (len(edge_center_pts) >= 2 or walls_px >= 800), else 20 frames (0.80s).
+        # Off-surface (empty corridor) always triggers immediate frame-1 TRACK LOST.
+        walls_px = int(np.count_nonzero(walls_mask)) if walls_mask is not None else 0
+        has_clear_wall = (len(edge_center_pts) >= 2) or (walls_px >= self.cfg.wall_hold_min_walls_px)
+        max_hold = (
+            self.cfg.wall_hold_border_max_frames
+            if has_clear_wall
+            else self.cfg.wall_hold_max_frames
+        )
         if dash_count >= 2:
             self._wall_fallback_hold_frames = 0
             track_lost = False
@@ -625,12 +637,6 @@ class LaneController:
             using_asphalt_fallback = using_weak_fallback
             confidence = max(0.60, edge_conf * 0.80)
             single_border = bool(left_curve_bev) ^ bool(right_curve_bev)
-            has_clear_border = (len(left_curve_bev) >= 8) or (len(right_curve_bev) >= 8)
-            max_hold = (
-                self.cfg.wall_hold_border_max_frames
-                if has_clear_border
-                else self.cfg.wall_hold_max_frames
-            )
             if has_dual_border_lock:
                 self._wall_fallback_hold_frames = 0
             elif (
@@ -658,12 +664,6 @@ class LaneController:
             using_asphalt_fallback = using_weak_fallback
             confidence = max(0.45, edge_conf * 0.75)
             single_border = bool(left_curve_bev) ^ bool(right_curve_bev)
-            has_clear_border = (len(left_curve_bev) >= 8) or (len(right_curve_bev) >= 8)
-            max_hold = (
-                self.cfg.wall_hold_border_max_frames
-                if has_clear_border
-                else self.cfg.wall_hold_max_frames
-            )
             if has_dual_border_lock:
                 self._wall_fallback_hold_frames = 0
             elif (
@@ -687,7 +687,6 @@ class LaneController:
         else:
             # Asphalt Center-of-Mass fallback before going blind
             asphalt_center_x = self._asphalt_mass_center(asphalt_corridor)
-            max_hold = self.cfg.wall_hold_max_frames
             if asphalt_center_x is not None:
                 last_turn = self._last_valid_wheel - 50.0
                 # Wall-Fallback Turn Hold (asphalt fallback, conf=0.25, d<=1): when facing a
@@ -1027,19 +1026,26 @@ class LaneController:
                     np.uint8(0),
                 )
 
-            # Separate long continuous border walls from short centerline dashes geometrically
-            num_l, labels, stats, _ = cv2.connectedComponentsWithStats(strokes, 8)
-            border_mask = np.zeros_like(strokes)
+            # Seal narrow glare cracks ONLY for border-vs-dash connected-component classification;
+            # keep original un-closed `strokes` pixels for exact dash centroids and border edges.
+            strokes_closed = cv2.morphologyEx(strokes, cv2.MORPH_CLOSE, self._glare_close_kernel)
+            num_c, labels_c, stats_c, _ = cv2.connectedComponentsWithStats(strokes_closed, 8)
+            border_region = np.zeros_like(strokes)
+            for cid in range(1, num_c):
+                area_c = int(stats_c[cid, cv2.CC_STAT_AREA])
+                w_c = int(stats_c[cid, cv2.CC_STAT_WIDTH])
+                h_c = int(stats_c[cid, cv2.CC_STAT_HEIGHT])
+                span_c = max(w_c, h_c)
+                if (span_c > self.cfg.bw_max_dash_dim and area_c >= 30) or area_c > self.cfg.bw_max_dash_area:
+                    border_region[labels_c == cid] = 255
+
+            border_mask = cv2.bitwise_and(strokes, border_region)
+            rem_strokes = cv2.bitwise_and(strokes, cv2.bitwise_not(border_region))
+            num_d, labels_d, stats_d, _ = cv2.connectedComponentsWithStats(rem_strokes, 8)
             dash_mask = np.zeros_like(strokes)
-            for lid in range(1, num_l):
-                area = int(stats[lid, cv2.CC_STAT_AREA])
-                w = int(stats[lid, cv2.CC_STAT_WIDTH])
-                h = int(stats[lid, cv2.CC_STAT_HEIGHT])
-                span = max(w, h)
-                if (span > self.cfg.bw_max_dash_dim and area >= 30) or area > self.cfg.bw_max_dash_area:
-                    border_mask[labels == lid] = 255
-                elif area >= self.cfg.min_bev_dash_area:
-                    dash_mask[labels == lid] = 255
+            for did in range(1, num_d):
+                if int(stats_d[did, cv2.CC_STAT_AREA]) >= self.cfg.min_bev_dash_area:
+                    dash_mask[labels_d == did] = 255
 
             if mat_dash_mask is not None:
                 dash_mask = cv2.bitwise_and(dash_mask, mat_dash_mask)
@@ -1722,11 +1728,12 @@ class LaneController:
         if not candidates:
             return []
 
-        # Start at the lowest Y blob (closest to car), preferring closer to road center
+        # Start at the lowest Y blob (closest to car), using mild 0.15 centering tie-break
+        # so a slightly more-centered farther dash cannot steal the seed and chain backward.
         half_bw = bw * 0.5
         start_idx = max(
             range(len(candidates)),
-            key=lambda i: candidates[i][1] - 0.35 * abs(candidates[i][0] - half_bw),
+            key=lambda i: candidates[i][1] - 0.15 * abs(candidates[i][0] - half_bw),
         )
         chain: list[tuple[float, float]] = [candidates[start_idx]]
         visited = {start_idx}
@@ -1740,11 +1747,13 @@ class LaneController:
             best_d2 = max_d2
             prev_dx = (curr_x - chain[-2][0]) if len(chain) >= 2 else 0.0
             prev_dy = (curr_y - chain[-2][1]) if len(chain) >= 2 else 0.0
+            # Never launch step 1 backward toward the car (cy > curr_y + 2.0);
+            # allow slight downward arch progression (+10.0) only after step 1 establishes direction.
+            max_down_step = 2.0 if len(chain) == 1 else 10.0
             for i, (cx, cy) in enumerate(candidates):
                 if i in visited:
                     continue
-                # Chain upwards (allowing slight sideways/horizontal motion in hairpins)
-                if cy >= curr_y + 10.0:
+                if cy >= curr_y + max_down_step:
                     continue
                 dx = cx - curr_x
                 dy = cy - curr_y

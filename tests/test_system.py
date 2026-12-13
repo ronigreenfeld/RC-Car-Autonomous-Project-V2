@@ -920,11 +920,12 @@ class TestRealisticSimulator(unittest.TestCase):
         single_wall_frame = np.full((360, 640, 3), (155, 85, 175), dtype=np.uint8)
         cv2.line(single_wall_frame, (120, 345), (210, 225), (15, 15, 15), 8)
 
-        # Frames 1..60: clear single border on mat enters Hold (hold=1..60), preserves right turn >75%,
+        # Frames 1..40: clear single border on mat enters Hold (hold=1..40), preserves right turn >75%,
         # suppresses Virtual Bumper, and does NOT overwrite _last_valid_wheel.
         max_h = cfg.wall_hold_border_max_frames
         self.assertEqual(cfg.wall_hold_max_frames, 20)
-        self.assertEqual(max_h, 60)
+        self.assertEqual(max_h, 40)
+        self.assertEqual(cfg.wall_hold_min_walls_px, 800)
         for step in range(1, max_h + 1):
             r = ctrl.process_frame(single_wall_frame, draw_overlay=False)
             self.assertFalse(r.track_lost, f"Unexpected track_lost at hold step {step}")
@@ -933,10 +934,86 @@ class TestRealisticSimulator(unittest.TestCase):
             self.assertAlmostEqual(ctrl._last_valid_wheel, 88.0, places=2)
             self.assertAlmostEqual(ctrl._last_bumper_offset, 0.0, places=4)
 
-        # Frame 61 (after 60-frame clear-border cap): expires into explicit TRACK LOST with speed = 0.0
+        # Frame 41 (after 40-frame clear-border cap): expires into explicit TRACK LOST with speed = 0.0
         r_exp = ctrl.process_frame(single_wall_frame, draw_overlay=False)
         self.assertTrue(r_exp.track_lost)
         self.assertEqual(r_exp.speed, 0.0)
+
+    def test_horizontal_wall_hold_40f_vs_off_surface_frame1_stop(self) -> None:
+        """Horizontal U-wall (edge_center_pts<2, walls_px>=800) holds 40f on-surface, stops frame-1 off-surface."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+        ctrl._detected_polarity = "black_on_pink"
+        ctrl._active_polarity = "black_on_pink"
+        ctrl._last_valid_wheel = 94.0
+        ctrl._smooth_wheel = 94.0
+
+        # Pink U-turn lane (with wood floor beyond mat edge) + thick horizontal black blocking wall
+        # (edge_center_pts < 2 because horizontal arch, walls_px >= 800 on pink surface)
+        horiz_wall = np.full((360, 640, 3), (65, 100, 138), dtype=np.uint8)
+        horiz_wall[220:360, 140:560] = (155, 85, 175)
+        cv2.line(horiz_wall, (140, 275), (560, 275), (15, 15, 15), 6)
+
+        for step in range(1, 41):
+            r = ctrl.process_frame(horiz_wall, draw_overlay=False)
+            self.assertFalse(r.track_lost, f"False TRACK LOST at horizontal-wall hold step {step}")
+            self.assertEqual(ctrl._wall_fallback_hold_frames, step)
+            self.assertGreater(r.wheel, 80.0)
+        # Frame 41: 40-frame cap expires cleanly into TRACK LOST (speed = 0.0)
+        r_41 = ctrl.process_frame(horiz_wall, draw_overlay=False)
+        self.assertTrue(r_41.track_lost)
+        self.assertEqual(r_41.speed, 0.0)
+
+        # Off-surface wood table with thick black lines -> immediate frame-1 TRACK LOST (never waits for Hold)
+        ctrl._wall_fallback_hold_frames = 5
+        wood_with_wall = np.full((360, 640, 3), (65, 100, 138), dtype=np.uint8)
+        cv2.line(wood_with_wall, (0, 275), (639, 275), (15, 15, 15), 14)
+        r_off = ctrl.process_frame(wood_with_wall, draw_overlay=False)
+        self.assertTrue(r_off.track_lost)
+        self.assertEqual(r_off.speed, 0.0)
+
+    def test_glare_crack_closing_keeps_border_and_preserves_real_dashes(self) -> None:
+        """A 5px glare gap in a border stays in walls (0 fake dashes) while 25px-apart dashes stay in dash_mask."""
+        vcfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(vcfg)
+        ctrl._detected_polarity = "black_on_pink"
+        ctrl._active_polarity = "black_on_pink"
+
+        bh, bw = vcfg.bev_height, vcfg.bev_width
+        bev = np.full((bh, bw, 3), (155, 85, 175), dtype=np.uint8)
+        # Continuous left border at x=100 split by a 5px white glare gap (y=128..132)
+        # into two <=40px segments (each individually < bw_max_dash_dim=46)
+        cv2.line(bev, (100, 92), (100, 127), (15, 15, 15), 4)
+        cv2.line(bev, (100, 133), (100, 168), (15, 15, 15), 4)
+        # Two real centerline dashes 25px apart at x=200
+        cv2.line(bev, (200, 110), (200, 126), (15, 15, 15), 4)
+        cv2.line(bev, (200, 152), (200, 168), (15, 15, 15), 4)
+
+        bev_lab = cv2.cvtColor(bev, cv2.COLOR_BGR2LAB)
+        dash_mask, _, _, walls = ctrl._lab_masks(bev_lab)
+        self.assertIsNotNone(walls)
+        # Both halves of the glare-split border must be classified as walls with ZERO fake dashes near x=100
+        self.assertGreater(int(np.count_nonzero(walls[90:170, 92:108])), 150)
+        self.assertEqual(int(np.count_nonzero(dash_mask[90:170, 92:108])), 0)
+        # Both real centerline dashes at x=200 must remain intact in dash_mask
+        self.assertGreater(int(np.count_nonzero(dash_mask[105:130, 192:208])), 20)
+        self.assertGreater(int(np.count_nonzero(dash_mask[148:172, 192:208])), 20)
+
+    def test_horizontal_dash_pair_never_chains_backward(self) -> None:
+        """Exact run27 f=585 horizontal pair (138,238) & (156,232) chains forward-right, never backward-left."""
+        vcfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(vcfg)
+        ctrl._active_polarity = "black_on_pink"
+        bh, bw = vcfg.bev_height, vcfg.bev_width
+        dash_m = np.zeros((bh, bw), dtype=np.uint8)
+        corr_m = np.full((bh, bw), 255, dtype=np.uint8)
+        cv2.circle(dash_m, (138, 238), 5, 255, -1)
+        cv2.circle(dash_m, (156, 232), 5, 255, -1)
+        chained = ctrl._chain_bev_dashes(dash_m, corr_m)
+        self.assertEqual(len(chained), 2)
+        # Starts at closer dash (138, 238) and steps forward-right to (156, 232)
+        self.assertLess(chained[0][0], chained[1][0])
+        self.assertGreater(chained[0][1], chained[1][1])
 
     def test_pink_and_white_realistic_tracks_polarity_and_off_mat(self) -> None:
         import math

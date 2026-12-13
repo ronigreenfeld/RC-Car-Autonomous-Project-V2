@@ -119,6 +119,7 @@ print(
     f"bev={_live_vcfg_boot.bev_width}x{_live_vcfg_boot.bev_height} (k={_live_vcfg_boot.bev_width / 320.0:.2f}) | "
     f"steer_gain={_live_vcfg_boot.steer_gain:.2f} | "
     f"alpha={_live_vcfg_boot.progressive_steer_alpha:.1f} | "
+    f"border_hold_cap={_live_vcfg_boot.wall_hold_border_max_frames}f (walls>={_live_vcfg_boot.wall_hold_min_walls_px}) | "
     f"live_corner_floor={_active_calibration.live_corner_floor:.1f}%",
     flush=True,
 )

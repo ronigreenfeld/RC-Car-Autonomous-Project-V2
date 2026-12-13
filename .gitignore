@@ -8,8 +8,9 @@ venv/
 # Large video binaries & generated run artifacts
 *.mp4
 *.avi
+*.zip
 runs/
-data/benchmarks/
+data/
 
 # Local per-car hardware calibration profiles (keep repo hardware-agnostic)
 car_calibration.json

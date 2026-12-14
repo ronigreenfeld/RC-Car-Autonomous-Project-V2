@@ -75,6 +75,12 @@ class RealisticVehicle:
         seed: int = 42,
     ) -> None:
         self.cfg = config or RealisticVehicleConfig()
+        if (
+            self.cfg.wheelbase_m <= 0.0
+            or self.cfg.min_turn_radius_right_m <= 0.0
+            or self.cfg.min_turn_radius_left_m <= 0.0
+        ):
+            raise ValueError("wheelbase_m and min_turn_radius_*_m must be strictly positive")
         self.x = float(x)
         self.y = float(y)
         self.theta = float(theta)

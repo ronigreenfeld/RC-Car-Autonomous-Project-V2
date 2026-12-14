@@ -249,6 +249,8 @@ def run_simulation(
     cmd_queue = sess["cmd_queue"]
     is_realistic = sess["is_realistic"]
     step_dt = sess["dt"] if is_realistic else dt
+    if step_dt <= 0.0:
+        raise ValueError(f"dt must be > 0, got {step_dt}")
     corner_floor = sess["corner_floor"]
     speed_cap = sess["speed_cap"]
     track_lost_since: Optional[float] = None
@@ -654,6 +656,8 @@ def run_realistic_simulation(
                         break
                     elif key in (ord("x"), ord("X")):
                         cur_playback = 2.0 if cur_playback < 1.5 else 1.0
+                    if cv2.getWindowProperty(win_name, cv2.WND_PROP_VISIBLE) < 1:
+                        break
 
                 if target_laps is not None and laps >= target_laps:
                     break

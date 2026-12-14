@@ -36,35 +36,39 @@ def process_video(
 
     cap = cv2.VideoCapture(str(src_path))
     if not cap.isOpened():
+        cap.release()
         raise RuntimeError(f"Failed to open video: {src_path}")
 
-    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    raw_fps = cap.get(cv2.CAP_PROP_FPS)
-    fps = raw_fps if (raw_fps and raw_fps > 1.0) else 25.0
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    dt = 1.0 / fps
-
-    raw_out = run_dir / "raw.mp4"
-    if not raw_out.exists():
-        shutil.copy2(src_path, raw_out)
-
-    overlay_out = run_dir / "overlay.mp4"
-    csv_out = run_dir / "telemetry.csv"
-
-    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-    writer = cv2.VideoWriter(str(overlay_out), fourcc, fps, (width, height))
-    if not writer.isOpened():
-        cap.release()
-        raise RuntimeError(f"Failed to create VideoWriter for {overlay_out}")
-
-    cfg = VisionConfig.for_live_camera() if use_live_ipm else VisionConfig()
-    controller = LaneController(cfg)
+    writer: Optional[cv2.VideoWriter] = None
     proc_times: list[float] = []
     lost_frames = 0
     frame_idx = 0
 
     try:
+        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        if width <= 0 or height <= 0:
+            raise RuntimeError(f"Invalid video dimensions ({width}x{height}) for {src_path}")
+        raw_fps = cap.get(cv2.CAP_PROP_FPS)
+        fps = raw_fps if (raw_fps and raw_fps > 1.0) else 25.0
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        dt = 1.0 / fps
+
+        raw_out = run_dir / "raw.mp4"
+        if not raw_out.exists():
+            shutil.copy2(src_path, raw_out)
+
+        overlay_out = run_dir / "overlay.mp4"
+        csv_out = run_dir / "telemetry.csv"
+
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        writer = cv2.VideoWriter(str(overlay_out), fourcc, fps, (width, height))
+        if not writer.isOpened():
+            raise RuntimeError(f"Failed to create VideoWriter for {overlay_out}")
+
+        cfg = VisionConfig.for_live_camera() if use_live_ipm else VisionConfig()
+        controller = LaneController(cfg)
+
         with open(csv_out, "w", newline="", encoding="utf-8") as f:
             csv_writer = csv.writer(f)
             csv_writer.writerow(["time", "frame", "wheel", "speed"])
@@ -91,7 +95,8 @@ def process_video(
                 frame_idx += 1
     finally:
         cap.release()
-        writer.release()
+        if writer is not None:
+            writer.release()
 
     avg_ms = sum(proc_times) / max(1, len(proc_times))
     max_ms = max(proc_times) if proc_times else 0.0

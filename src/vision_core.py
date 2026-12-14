@@ -473,6 +473,18 @@ class LaneController:
         """Process one raw BGR frame and return Wheel, Speed, and Overlay."""
         t0 = time.perf_counter()
 
+        if frame is None or not isinstance(frame, np.ndarray) or frame.ndim != 3 or frame.shape[0] == 0 or frame.shape[1] == 0:
+            blank = np.zeros((self.cfg.proc_height, self.cfg.proc_width, 3), dtype=np.uint8)
+            return FrameResult(
+                wheel=float(self._smooth_wheel),
+                speed=0.0,
+                overlay_frame=blank,
+                confidence=0.0,
+                track_lost=True,
+                processing_ms=(time.perf_counter() - t0) * 1000.0,
+                cte=self._last_cte,
+            )
+
         orig_h, orig_w = frame.shape[:2]
         pw, ph = self.cfg.proc_width, self.cfg.proc_height
         bw, bh = self.cfg.bev_width, self.cfg.bev_height
@@ -1946,8 +1958,7 @@ class LaneController:
         turn_ratio = min(1.0, abs(wheel - 50.0) / 30.0)
         far_slope = far_dx / max(far_dy, 1.0)
         if (
-            not fallback
-            and far_dy >= 30.0
+            far_dy >= 30.0
             and far_dx < 16.0
             and abs(curvature_a) < self.cfg.curvature_deadzone_a * 1.3
             and far_slope < 0.25
@@ -1965,9 +1976,14 @@ class LaneController:
         self, bev_pts: list[tuple[float, float]], orig_w: int, orig_h: int
     ) -> list[tuple[int, int]]:
         """Project BEV (x, y) coordinates back to original FPV frame coordinates."""
-        if not bev_pts:
+        finite_pts = [
+            (float(bx), float(by))
+            for bx, by in bev_pts
+            if math.isfinite(float(bx)) and math.isfinite(float(by))
+        ]
+        if not finite_pts:
             return []
-        arr = np.array(bev_pts, dtype=np.float32).reshape(-1, 1, 2)
+        arr = np.array(finite_pts, dtype=np.float32).reshape(-1, 1, 2)
         fpv_small = cv2.perspectiveTransform(arr, self._Minv).reshape(-1, 2)
 
         sx = orig_w / float(self.cfg.proc_width)
@@ -1975,6 +1991,8 @@ class LaneController:
 
         out_pts: list[tuple[int, int]] = []
         for x, y in fpv_small:
+            if not (math.isfinite(float(x)) and math.isfinite(float(y))):
+                continue
             px = int(np.clip(round(x * sx), 0, orig_w - 1))
             py = int(np.clip(round(y * sy), 0, orig_h - 1))
             out_pts.append((px, py))
@@ -2050,16 +2068,22 @@ class LaneController:
             cv2.polylines(out, [curve_np], isClosed=False, color=(0, 255, 255), thickness=thickness)
 
             la_ratio = self._smooth_la_ratio
-            la_y = bh * (1.0 - la_ratio)
-            la_x = near_target_bev[0] if near_target_bev is not None else (a * (la_y ** 2) + b * la_y + c)
-            la_fpv = self._project_bev_to_orig([(la_x, la_y)], orig_w, orig_h)[0]
+            if near_target_bev is not None:
+                la_x, la_y = near_target_bev
+            else:
+                la_y = bh * (1.0 - la_ratio)
+                la_x = a * (la_y ** 2) + b * la_y + c
+            la_fpv_list = self._project_bev_to_orig([(la_x, la_y)], orig_w, orig_h)
+            if la_fpv_list:
+                la_fpv = la_fpv_list[0]
+                if far_target_bev is not None:
+                    far_fpv_list = self._project_bev_to_orig([far_target_bev], orig_w, orig_h)
+                    if far_fpv_list:
+                        far_fpv = far_fpv_list[0]
+                        cv2.line(out, la_fpv, far_fpv, (0, 230, 80), max(2, thickness // 2), cv2.LINE_AA)
+                        cv2.circle(out, far_fpv, max(5, thickness + 1), (0, 230, 80), -1)
 
-            if far_target_bev is not None:
-                far_fpv = self._project_bev_to_orig([far_target_bev], orig_w, orig_h)[0]
-                cv2.line(out, la_fpv, far_fpv, (0, 230, 80), max(2, thickness // 2), cv2.LINE_AA)
-                cv2.circle(out, far_fpv, max(5, thickness + 1), (0, 230, 80), -1)
-
-            cv2.circle(out, la_fpv, max(6, thickness + 2), (0, 180, 255), -1)
+                cv2.circle(out, la_fpv, max(6, thickness + 2), (0, 180, 255), -1)
 
         font = cv2.FONT_HERSHEY_SIMPLEX
         scale = max(0.6, orig_w / 1400.0)
@@ -2120,10 +2144,13 @@ class LaneController:
         return out
 
 
-_DEFAULT_CONTROLLER = LaneController()
+_DEFAULT_CONTROLLER: Optional[LaneController] = None
 
 
 def process_frame(frame: np.ndarray) -> tuple[np.ndarray, int, int]:
     """Stateless-style convenience wrapper returning (overlay_frame, wheel_int, speed_int)."""
+    global _DEFAULT_CONTROLLER
+    if _DEFAULT_CONTROLLER is None:
+        _DEFAULT_CONTROLLER = LaneController()
     res = _DEFAULT_CONTROLLER.process_frame(frame, draw_overlay=True)
     return res.overlay_frame, int(round(res.wheel)), int(round(res.speed))

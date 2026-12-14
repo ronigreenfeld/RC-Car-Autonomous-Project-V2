@@ -94,7 +94,8 @@ class RCVehicle:
         # Ackermann kinematic bicycle equations
         self.x += self.v * math.cos(self.theta) * dt
         self.y += self.v * math.sin(self.theta) * dt
-        self.theta += (self.v / self.cfg.wheelbase_m) * math.tan(self.delta_rad) * dt
+        wb = max(1e-4, float(self.cfg.wheelbase_m))
+        self.theta += (self.v / wb) * math.tan(self.delta_rad) * dt
         self.theta = math.atan2(math.sin(self.theta), math.cos(self.theta))
 
 

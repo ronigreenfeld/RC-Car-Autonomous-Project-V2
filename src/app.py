@@ -6,13 +6,13 @@ Single-command launch:
 
 Architecture (Decoupled Producer-Consumer + Async Disk Writer):
 1. Producer: Dedicated daemon threading.Thread running `run_simulation_loop()`
-   for Simulator (3 tracks), Recorded Video, or Live WiFi FPV RC Car
-   (Manual with Watchdog + optional Real-Time Vision Overlay, or Autonomous
-   with 40% safety speed cap).
+   for Simulator (5 tracks: 3 legacy + 2 realistic), Recorded Video, or Live WiFi
+   FPV RC Car (Manual with Watchdog + optional Real-Time Vision Overlay, or
+   Autonomous with adjustable Speed Cap, default 16%, max 40%).
 2. Disk Writer: Dedicated background Queue thread for MP4/CSV logging so
    video encoding never stalls the live loop.
-3. Consumer: Non-blocking async `/video_feed` StreamingResponse yielding
-   `latest_jpeg_frame` with `await asyncio.sleep(0.03)`.
+3. Consumer: Event-driven async `/video_feed` StreamingResponse waking on
+   `_jpeg_cond` (`_wait_next_jpeg`) for minimal streaming latency.
 """
 
 from __future__ import annotations
@@ -21,7 +21,6 @@ import asyncio
 import csv
 import glob
 import io
-import os
 from pathlib import Path
 import queue
 import re
@@ -328,8 +327,8 @@ def _run_live_car_loop(
     controller: LaneController,
     calibration: Optional[CalibrationProfile] = None,
 ) -> None:
-    """Live WiFi FPV RC car loop for both Manual (with Watchdog) and Autonomous (40% cap)."""
-    global latest_jpeg_frame, _active_car, _last_dispatched_manual
+    """Live WiFi FPV RC car loop for both Manual (with Watchdog) and Autonomous modes."""
+    global _active_car, _last_dispatched_manual
     cal = calibration or load_calibration(enabled=True)
     corner_floor = cal.live_corner_floor
 
@@ -366,7 +365,6 @@ def _run_live_car_loop(
             fps_frames = 0
             measured_fps = 0.0
             track_lost_since: Optional[float] = None
-            turn_entry_ts: Optional[float] = None
 
             while not _stop_event.is_set():
                 now = time.perf_counter()
@@ -698,8 +696,11 @@ def run_simulation_loop() -> None:
             vid_path = DATA_DIR / vid_name
             cap = cv2.VideoCapture(str(vid_path), cv2.CAP_FFMPEG)
             if not cap.isOpened():
+                cap.release()
                 cap = cv2.VideoCapture(str(vid_path))
-            if cap.isOpened():
+            if not cap.isOpened():
+                cap.release()
+            else:
                 raw_fps = cap.get(cv2.CAP_PROP_FPS)
                 fps = raw_fps if (raw_fps and raw_fps > 1.0) else 25.0
                 dt = 1.0 / fps
@@ -1525,7 +1526,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         if (target) {
           setModeDirect(target);
         } else {
-          syncModes(activeMode, []);
+          ['drive', 'sim', 'video'].forEach(c => {
+            const btn = document.getElementById('cat_' + c);
+            if (btn) btn.classList.toggle('active', c === 'video');
+          });
+          document.getElementById('subDrive').style.display = 'none';
+          document.getElementById('subSim').style.display = 'none';
+          document.getElementById('subVideo').style.display = 'flex';
           showToast('No .mp4 videos in data/ yet — click + Upload MP4');
         }
       }
@@ -2264,7 +2271,8 @@ async def api_pause() -> dict:
 async def api_snapshot() -> dict:
     """Save the current live frame as snapshot.jpg for immediate download."""
     RUN_DIR.mkdir(parents=True, exist_ok=True)
-    frame_bytes = latest_jpeg_frame
+    with _jpeg_cond:
+        frame_bytes = latest_jpeg_frame
     if not frame_bytes:
         raise HTTPException(status_code=404, detail="No frame available yet")
     snap_path = RUN_DIR / "snapshot.jpg"

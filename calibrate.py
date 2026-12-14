@@ -27,7 +27,8 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import replace
-from pathlib import Path
+import math
+import sys
 import time
 from typing import Optional
 
@@ -50,9 +51,8 @@ from src.hardware.car_control import CarController
 from src.hardware.video_stream import VideoStream
 from src.vision_core import LaneController, VisionConfig
 
-# A4 sheet physical dimensions (portrait: 210mm wide x 297mm tall)
+# A4 sheet physical width (portrait: 210mm wide)
 A4_WIDTH_M = 0.210
-A4_HEIGHT_M = 0.297
 IPM_RATIO_MIN = 2.5
 IPM_RATIO_MAX = 5.0
 
@@ -83,7 +83,10 @@ def _ask_float(prompt: str, default: float, car: Optional[CarController] = None)
     if not raw:
         return default
     try:
-        return float(raw)
+        val = float(raw)
+        if not math.isfinite(val):
+            raise ValueError("non-finite")
+        return val
     except ValueError:
         print(f"  Invalid number '{raw}', keeping {default}.")
         return default
@@ -496,9 +499,12 @@ def run_module_4_ipm(
         win = "BEV Preview (verify A4 edges are parallel to green lines — press any key)"
         cv2.imshow(win, bev)
         cv2.waitKey(0)
-        cv2.destroyWindow(win)
+        try:
+            cv2.destroyWindow(win)
+        except cv2.error:
+            pass
     else:
-        print("  [--dry-run] Generated 320x240 warped BEV preview successfully.")
+        print(f"  [--dry-run] Generated {vcfg.bev_width}x{vcfg.bev_height} warped BEV preview successfully.")
 
     confirm = _safe_input("  Do the A4 edges look straight and parallel in the BEV preview? Save IPM? (y/n): ").strip().lower()
     if not confirm.startswith("y"):
@@ -530,7 +536,11 @@ def main() -> None:
         return
 
     if args.apply:
-        prof = apply_profile(args.apply)
+        try:
+            prof = apply_profile(args.apply)
+        except FileNotFoundError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            sys.exit(1)
         print("Activated profile:")
         print(" ", format_calibration_summary(prof))
         return

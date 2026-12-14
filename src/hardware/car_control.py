@@ -4,7 +4,7 @@ Core control layer for the WiFi FPV RC car.
 Provides a thread-safe `CarController` with normalized percentage/angle APIs:
   - Throttle: -100.0 .. +100.0  (0 = stop, +100 = full forward, -100 = full reverse)
   - Steering:    0.0 ..  100.0  (0 = full left, 50 = straight, 100 = full right)
-  - Steering angle: -max_steer_deg .. +max_steer_deg (default +/-30 deg)
+  - Steering angle: -max_steer_deg .. +max_steer_deg (default +/-19.0 deg)
 
 Commands are dispatched immediately over UDP on every update and continuously
 refreshed by a background heartbeat thread so the car never drops connection

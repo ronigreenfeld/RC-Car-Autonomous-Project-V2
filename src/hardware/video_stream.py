@@ -11,8 +11,8 @@ Why the default `ffmpeg` backend is dramatically lower latency than OpenCV's
   - Driving FFmpeg directly with `-threads 1 -fflags nobuffer+discardcorrupt
     -flags low_delay -avioflags direct -probesize 32768 -analyzeduration 0
     -max_delay 0 -reorder_queue_size 0 -flush_packets 1` eliminates both
-    demuxer and decoder frame buffering, reading raw BGR24 frames over an
-    unbuffered pipe directly into a single latest-frame slot.
+    demuxer and decoder frame buffering, reading raw yuv420p frames over an
+    unbuffered pipe directly into a single latest-frame slot (converted to BGR via OpenCV SIMD).
   - Falls back automatically to OpenCV (`backend="opencv"`) if FFmpeg is not
     available.
 """
@@ -147,6 +147,8 @@ class VideoStream:
         self.rtsp_url = rtsp_url or cfg.rtsp_url
         self.width = int(width)
         self.height = int(height)
+        if self.width < 2 or self.height < 2:
+            raise ValueError(f"VideoStream dimensions must be >= 2x2, got {self.width}x{self.height}")
         self.transport = transport
         self.reconnect_delay_s = max(0.2, float(reconnect_delay_s))
         self.auto_reconnect = auto_reconnect

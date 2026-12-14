@@ -1015,6 +1015,36 @@ class TestRealisticSimulator(unittest.TestCase):
         self.assertLess(chained[0][0], chained[1][0])
         self.assertGreater(chained[0][1], chained[1][1])
 
+    def test_minor_audit_safety_guards(self) -> None:
+        """Verify non-behavioral guards added in overnight audit: None frame, NaN/Inf calibration, VideoStream dims."""
+        from src.hardware.calibration import CalibrationProfile, validate_profile
+        from src.hardware.video_stream import VideoStream
+
+        # 1. Empty / None frame returns safe track_lost=True without crashing
+        ctrl = LaneController(VisionConfig.for_live_camera(use_calibration=False))
+        r_empty = ctrl.process_frame(np.zeros((0, 0, 3), dtype=np.uint8), draw_overlay=False)
+        self.assertTrue(r_empty.track_lost)
+        self.assertEqual(r_empty.speed, 0.0)
+
+        # 2. _project_bev_to_orig ignores non-finite horizon projections safely
+        pts = ctrl._project_bev_to_orig([(float("nan"), 10.0), (200.0, 120.0)], 640, 360)
+        self.assertEqual(len(pts), 1)
+
+        # 3. Calibration loader rejects NaN/Inf cleanly instead of bypassing clamp or raising OverflowError
+        bad = CalibrationProfile(
+            steering_trim_raw=float("inf"),  # type: ignore[arg-type]
+            live_corner_floor=float("nan"),
+            slip_right_pct=float("nan"),
+        )
+        clean = validate_profile(bad)
+        self.assertEqual(clean.steering_trim_raw, CalibrationProfile().steering_trim_raw)
+        self.assertEqual(clean.live_corner_floor, CalibrationProfile().live_corner_floor)
+        self.assertIsNone(clean.slip_right_pct)
+
+        # 4. VideoStream rejects invalid <2x2 dimensions
+        with self.assertRaises(ValueError):
+            VideoStream(width=1, height=360, backend="opencv")
+
     def test_pink_and_white_realistic_tracks_polarity_and_off_mat(self) -> None:
         import math
         from src.realistic_sim import RealisticTrackEnvironment

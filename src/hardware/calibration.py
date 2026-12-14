@@ -17,6 +17,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, replace
 import json
 import logging
+import math
 from pathlib import Path
 import re
 from typing import Optional
@@ -42,8 +43,11 @@ BLIND_SPOT_M_BOUNDS = (0.02, 0.30)
 
 def _clamp_int(val: object, lo: int, hi: int, default: int, name: str) -> int:
     try:
-        v = int(round(float(val)))
-    except (TypeError, ValueError):
+        fv = float(val)
+        if not math.isfinite(fv):
+            raise ValueError("non-finite")
+        v = int(round(fv))
+    except (TypeError, ValueError, OverflowError):
         logger.warning("Calibration field %s=%r invalid; using default %d", name, val, default)
         return default
     if v < lo or v > hi:
@@ -56,7 +60,9 @@ def _clamp_int(val: object, lo: int, hi: int, default: int, name: str) -> int:
 def _clamp_float(val: object, lo: float, hi: float, default: float, name: str) -> float:
     try:
         v = float(val)
-    except (TypeError, ValueError):
+        if not math.isfinite(v):
+            raise ValueError("non-finite")
+    except (TypeError, ValueError, OverflowError):
         logger.warning("Calibration field %s=%r invalid; using default %.4f", name, val, default)
         return default
     if v < lo or v > hi:
@@ -133,8 +139,9 @@ def validate_profile(profile: CalibrationProfile, source: Optional[str] = None) 
         if val is None:
             return None
         try:
-            return round(float(val), 2)
-        except (TypeError, ValueError):
+            fv = float(val)
+            return round(fv, 2) if math.isfinite(fv) else None
+        except (TypeError, ValueError, OverflowError):
             return None
 
     return CalibrationProfile(

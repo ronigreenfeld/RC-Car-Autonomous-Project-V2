@@ -661,12 +661,31 @@ class LaneController:
             using_asphalt_fallback = using_weak_fallback
             confidence = max(0.60, edge_conf * 0.80)
             single_border = bool(left_curve_bev) ^ bool(right_curve_bev)
-            if has_dual_border_lock:
+            ec_dx = float(edge_center_pts[-1][0] - edge_center_pts[0][0])
+            ec_dy = max(1e-6, float(edge_center_pts[0][1] - edge_center_pts[-1][1]))
+            ec_angle_deg = math.degrees(math.atan2(ec_dx, ec_dy))
+            hold_turn = self._last_valid_wheel - 50.0
+            still_angled_into_hold_turn = (
+                self._wall_fallback_hold_frames > 0
+                and abs(hold_turn) >= 25.0
+                and abs(ec_angle_deg) >= 38.0
+                and (ec_angle_deg * hold_turn) > 0.0
+            )
+            if has_dual_border_lock and not still_angled_into_hold_turn:
                 self._wall_fallback_hold_frames = 0
+            elif still_angled_into_hold_turn:
+                # Mirror d==0 slope guard: while centerline still angles >=38 deg into
+                # the turn, a single stray dash + dual borders must NOT break Hold early;
+                # cap at wall_hold_max_frames - 1 (19) to avoid blind-hold debt.
+                self._wall_fallback_hold_frames = min(
+                    self._wall_fallback_hold_frames + 1,
+                    max(1, self.cfg.wall_hold_max_frames - 1),
+                )
+                use_wall_turn_hold = True
             elif (
                 (self._wall_fallback_hold_frames > 0 or single_border)
                 and self._wall_fallback_hold_frames < max_hold
-                and abs(self._last_valid_wheel - 50.0) >= 25.0
+                and abs(hold_turn) >= 25.0
             ):
                 # Symmetric single-wall Hold: coming from a sharp turn (>=25% from center),
                 # a weak single-border/1-dash estimate must NOT straighten steering or
@@ -704,7 +723,25 @@ class LaneController:
                 and abs(ec_angle_deg) >= 38.0
                 and (ec_angle_deg * hold_turn) > 0.0
             )
-            if has_dual_border_lock and not still_angled_into_hold_turn:
+            single_border_straightened_release = False
+            if (
+                self._wall_fallback_hold_frames > 0
+                and not still_angled_into_hold_turn
+                and len(edge_center_pts) >= 3
+                and (len(left_curve_bev) >= 3 or len(right_curve_bev) >= 3)
+            ):
+                ex_chk = np.array([p[0] for p in edge_center_pts], dtype=np.float64)
+                ey_chk = np.array([p[1] for p in edge_center_pts], dtype=np.float64)
+                la_y_chk = max(float(np.min(ey_chk)) - 40.0, bh * (1.0 - self._smooth_la_ratio))
+                if float(np.max(ey_chk) - np.min(ey_chk)) >= 4.0:
+                    b_chk, c_chk = np.polyfit(ey_chk, ex_chk, deg=1)
+                    tx_chk = float(np.clip(b_chk * la_y_chk + c_chk, -40.0, bw + 40.0))
+                else:
+                    tx_chk = float(np.mean(ex_chk))
+                pp_chk = self._compute_pure_pursuit_wheel(tx_chk, la_y_chk)
+                if (hold_turn > 0.0 and pp_chk <= 52.0) or (hold_turn < 0.0 and pp_chk >= 48.0):
+                    single_border_straightened_release = True
+            if (has_dual_border_lock or single_border_straightened_release) and not still_angled_into_hold_turn:
                 self._wall_fallback_hold_frames = 0
             elif still_angled_into_hold_turn:
                 # Dual/edge-center Hold while centerline still angles >=38 deg into the turn:
@@ -915,13 +952,13 @@ class LaneController:
                         100.0,
                     )
                 )
-                # H6 guard: during an active sharp-turn Hold (|lastW - 50| >= 35%),
+                # H6 guard: during an active sharp-turn Hold (|lastW - 50| >= 25%),
                 # reversing to the opposite side of center requires confirmed lock
                 # (d >= 3 or dual borders). Weak d == 2 blobs without dual borders
-                # (e.g. run28 f=1203) must stay in Hold instead of flipping 100% -> 0%.
+                # (e.g. run28 f=1203, run54 f=949) must stay in Hold instead of flipping.
                 if (
                     prev_hold > 0
-                    and abs(self._last_valid_wheel - 50.0) >= 35.0
+                    and abs(self._last_valid_wheel - 50.0) >= 25.0
                     and dash_count == 2
                     and not has_dual_border_lock
                     and (raw_wheel - 50.0) * (self._last_valid_wheel - 50.0) < 0.0
@@ -1523,13 +1560,14 @@ class LaneController:
             return [], left_curve, right_curve, road_min_y
 
         center_pts: list[tuple[float, float]] = []
+        min_half_w = max(32.0, 0.62 * self.cfg.default_lane_half_width_px)
         for y in rows:
             yi = int(y)
             xl = left_by_y.get(yi)
             xr = right_by_y.get(yi)
             if xl is not None and xr is not None:
                 half_w = 0.5 * (xr - xl)
-                if 32.0 <= half_w <= 115.0:
+                if min_half_w <= half_w <= 115.0:
                     self._lane_half_width_ema = 0.15 * half_w + 0.85 * self._lane_half_width_ema
                     if yi >= int(bh * 0.35):
                         center_pts.append((0.5 * (xl + xr), float(yi)))

@@ -1609,6 +1609,50 @@ class TestWebAPI(unittest.TestCase):
         self.assertEqual(ctrl._wall_fallback_hold_frames, 0)
         self.assertLess(res_rel.wheel, 90.0)
 
+    def test_illumination_adaptive_dim_pink_detected_and_warm_wood_rejected(self) -> None:
+        """Adaptive CIELAB thresholds detect dim-lit pink mat (L~70, A~139, A-B~13) while rejecting dim warm wood/floor (A~136, B~142)."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+        ctrl._active_polarity = "black_on_pink"
+        ctrl._detected_polarity = "black_on_pink"
+        bh, bw = cfg.bev_height, cfg.bev_width
+
+        # 1. Dim-lit pink mat with a dark vertical stripe (to ensure non-blank std(L) >= 4)
+        dim_pink_lab = np.zeros((bh, bw, 3), dtype=np.uint8)
+        dim_pink_lab[:, :, 0] = 70   # L ~ 70
+        dim_pink_lab[:, :, 1] = 139  # A ~ 139 (below bright-room 142)
+        dim_pink_lab[:, :, 2] = 126  # B ~ 126 -> A - B = 13 (below bright-room 16)
+        dim_pink_lab[:, 196:204, 0] = 35  # dark center dash/border stroke
+        _, corridor_pink, _, _ = ctrl._lab_masks(dim_pink_lab)
+        self.assertGreater(int(np.count_nonzero(corridor_pink)), 5000)
+
+        # 2. Dim warm wood / off-mat floor (L ~ 70, A ~ 136, B ~ 142 -> A - B = -6) -> rejected
+        dim_wood_lab = np.zeros((bh, bw, 3), dtype=np.uint8)
+        dim_wood_lab[:, :, 0] = 70
+        dim_wood_lab[:, :, 1] = 136
+        dim_wood_lab[:, :, 2] = 142
+        dim_wood_lab[:, 196:204, 0] = 35
+        _, corridor_wood, _, _ = ctrl._lab_masks(dim_wood_lab)
+        self.assertEqual(int(np.count_nonzero(corridor_wood)), 0)
+
+        # 3. Far-BEV desaturated pink under grazing light (L ~ 118, A ~ 138, B ~ 124 -> A - B = 14) -> detected
+        far_pink_lab = np.zeros((bh, bw, 3), dtype=np.uint8)
+        far_pink_lab[:, :, 0] = 118
+        far_pink_lab[:, :, 1] = 138
+        far_pink_lab[:, :, 2] = 124
+        far_pink_lab[:, 196:204, 0] = 45
+        _, corridor_far_pink, _, _ = ctrl._lab_masks(far_pink_lab)
+        self.assertGreater(int(np.count_nonzero(corridor_far_pink)), 5000)
+
+        # 4. Bright off-mat floor (L ~ 118, A ~ 130, B ~ 128 -> A - B = 2) -> rejected
+        floor_lab = np.zeros((bh, bw, 3), dtype=np.uint8)
+        floor_lab[:, :, 0] = 118
+        floor_lab[:, :, 1] = 130
+        floor_lab[:, :, 2] = 128
+        floor_lab[:, 196:204, 0] = 45
+        _, corridor_floor, _, _ = ctrl._lab_masks(floor_lab)
+        self.assertEqual(int(np.count_nonzero(corridor_floor)), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

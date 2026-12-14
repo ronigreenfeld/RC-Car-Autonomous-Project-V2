@@ -1074,8 +1074,16 @@ class LaneController:
             if polarity == "black_on_pink":
                 Ai = A.astype(np.int16)
                 Bi = B.astype(np.int16)
-                pink_core = (Ai >= 142) & ((Ai - Bi) >= 16) & (L >= 55) & valid
-                pink_glare = (L >= 135) & (Ai >= 130) & (Bi <= 130) & valid
+                l_ref = float(np.percentile(L[valid], 75)) if np.any(valid) else 130.0
+                scale = float(np.clip((l_ref - 55.0) / (130.0 - 55.0), 0.0, 1.0))
+                a_min = int(round(133.0 + 3.0 * scale))
+                ab_min = int(round(10.0 + 3.0 * scale))
+                l_min = int(round(38.0 + 17.0 * scale))
+                glare_l_min = int(round(95.0 + 40.0 * scale))
+                bh_thresh = max(12, int(round(self.cfg.blackhat_thresh * (0.65 + 0.35 * scale))))
+
+                pink_core = (Ai >= a_min) & ((Ai - Bi) >= ab_min) & (L >= l_min) & valid
+                pink_glare = (L >= glare_l_min) & (Ai >= 130) & (Bi <= 130) & valid
                 if int(np.count_nonzero(pink_core)) < 400:
                     # Car left the pink mat (e.g. wood table/floor) -> trigger TRACK LOST safely
                     empty = np.zeros_like(L)
@@ -1102,7 +1110,7 @@ class LaneController:
                 # Suppress glare-adjacent saturated pink false strokes (high A + moderate L)
                 glare_side_pink = (Ai >= 154) & (L >= 78)
                 strokes = np.where(
-                    (blackhat >= self.cfg.blackhat_thresh)
+                    (blackhat >= bh_thresh)
                     & (L <= max(105, int(l_pink_p75 - 16)))
                     & (~glare_side_pink)
                     & (mat_border_mask > 0)

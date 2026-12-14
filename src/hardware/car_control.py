@@ -14,6 +14,7 @@ even if video processing or autonomous inference stalls.
 from __future__ import annotations
 
 import logging
+import math
 import socket
 import threading
 import time
@@ -24,13 +25,18 @@ from src.hardware.car_config import CarConfig, DEFAULT_CONFIG
 _logger = logging.getLogger(__name__)
 
 
-def clamp(value: float, low: float, high: float) -> float:
-    return max(low, min(high, value))
+def clamp(value: float, low: float, high: float, default: float | None = None) -> float:
+    fval = float(value)
+    if not math.isfinite(fval):
+        if default is not None:
+            return default
+        return 0.0 if low <= 0.0 <= high else low
+    return max(low, min(high, fval))
 
 
 def steering_pct_to_deg(steering_pct: float, max_steer_deg: float) -> float:
     """Convert normalized steering (0..100, 50=straight) to wheel angle in degrees."""
-    pct = clamp(float(steering_pct), 0.0, 100.0)
+    pct = clamp(float(steering_pct), 0.0, 100.0, default=50.0)
     return ((pct - 50.0) / 50.0) * max_steer_deg
 
 
@@ -38,13 +44,13 @@ def steering_deg_to_pct(deg: float, max_steer_deg: float) -> float:
     """Convert wheel angle in degrees (-max..+max) to normalized steering (0..100)."""
     if max_steer_deg <= 0:
         raise ValueError("max_steer_deg must be positive")
-    clamped_deg = clamp(float(deg), -max_steer_deg, max_steer_deg)
+    clamped_deg = clamp(float(deg), -max_steer_deg, max_steer_deg, default=0.0)
     return 50.0 + (clamped_deg / max_steer_deg) * 50.0
 
 
 def steering_pct_to_raw(steering_pct: float, config: CarConfig = DEFAULT_CONFIG) -> int:
     """Map steering percentage (0..100, 50=center) to raw protocol byte (0..255)."""
-    pct = clamp(float(steering_pct), 0.0, 100.0)
+    pct = clamp(float(steering_pct), 0.0, 100.0, default=50.0)
     if config.invert_steering:
         pct = 100.0 - pct
 
@@ -153,10 +159,12 @@ class CarController:
         self._state = self._make_state(self._throttle_pct, self._steering_pct)
         self._consecutive_send_errors: int = 0
         self._max_consecutive_send_errors: int = 5
+        self._max_heartbeat_send_errors: int = 10
+        self._last_hb_error_log_ts: float = 0.0
 
     def _make_state(self, throttle_pct: float, steering_pct: float) -> CarState:
-        t_pct = clamp(float(throttle_pct), -100.0, 100.0)
-        s_pct = clamp(float(steering_pct), 0.0, 100.0)
+        t_pct = clamp(float(throttle_pct), -100.0, 100.0, default=0.0)
+        s_pct = clamp(float(steering_pct), 0.0, 100.0, default=50.0)
         return CarState(
             throttle_pct=t_pct,
             steering_pct=s_pct,
@@ -201,9 +209,30 @@ class CarController:
                     break
                 try:
                     self._send_unlocked(self._state)
-                except OSError:
-                    # Keep heartbeat thread alive across transient WiFi blips
-                    pass
+                    self._consecutive_send_errors = 0
+                except OSError as exc:
+                    self._consecutive_send_errors += 1
+                    now = time.monotonic()
+                    if self._consecutive_send_errors >= self._max_heartbeat_send_errors:
+                        if self._throttle_pct != 0.0 or self._steering_pct != 50.0:
+                            self._throttle_pct = 0.0
+                            self._steering_pct = 50.0
+                            self._state = self._make_state(0.0, 50.0)
+                        if now - self._last_hb_error_log_ts >= 1.0:
+                            self._last_hb_error_log_ts = now
+                            _logger.error(
+                                "Heartbeat UDP send failures (%d consecutive): %s — state zeroed to safe neutral",
+                                self._consecutive_send_errors,
+                                exc,
+                            )
+                    elif now - self._last_hb_error_log_ts >= 1.0:
+                        self._last_hb_error_log_ts = now
+                        _logger.warning(
+                            "Transient heartbeat UDP error (%d/%d): %s",
+                            self._consecutive_send_errors,
+                            self._max_heartbeat_send_errors,
+                            exc,
+                        )
 
     def _send_with_guard_unlocked(self, caller: str) -> OSError | None:
         """Send current state with transient OSError tolerance; returns fatal OSError on threshold."""

@@ -227,7 +227,7 @@ class VideoStream:
                 return False
             try:
                 n = stream.readinto(view[received:])
-            except (OSError, ValueError):
+            except (OSError, ValueError, RuntimeError):
                 return False
             if not n:
                 return False
@@ -251,7 +251,7 @@ class VideoStream:
             if proc.stdout is not None:
                 try:
                     proc.stdout.close()
-                except OSError:
+                except (OSError, ValueError, RuntimeError):
                     pass
 
     def _run_ffmpeg_loop(self) -> None:

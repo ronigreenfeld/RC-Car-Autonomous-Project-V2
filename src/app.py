@@ -21,6 +21,7 @@ import asyncio
 import csv
 import glob
 import io
+import math
 from pathlib import Path
 import queue
 import re
@@ -2191,6 +2192,42 @@ async def api_set_options(req: OptionsRequest) -> dict:
         }
 
 
+MAX_UPLOAD_VIDEO_BYTES = 500 * 1024 * 1024  # 500 MB safety ceiling
+
+
+def _write_upload_chunked(src_file: io.BufferedIOBase, dest: Path, max_bytes: int) -> int:
+    """Write uploaded file to disk in 1 MB chunks, enforcing max_bytes."""
+    total = 0
+    tmp = dest.with_suffix(".mp4.tmp")
+    try:
+        with tmp.open("wb") as out:
+            while True:
+                chunk = src_file.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise OverflowError(f"Upload exceeds {max_bytes // (1024 * 1024)} MB limit")
+                out.write(chunk)
+        if total < 16:
+            tmp.unlink(missing_ok=True)
+            return total
+        tmp.replace(dest)
+        return total
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _build_artifacts_zip(files: list[Path]) -> bytes:
+    """Build run artifacts ZIP archive synchronously (called inside asyncio.to_thread)."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for path in files:
+            zf.write(path, arcname=path.name)
+    return buf.getvalue()
+
+
 @app.post("/api/upload_video")
 async def api_upload_video(file: UploadFile = File(...)) -> dict:
     """Upload a recorded .mp4 video into data/ and refresh the available video list."""
@@ -2202,10 +2239,14 @@ async def api_upload_video(file: UploadFile = File(...)) -> dict:
     safe_name = f"{safe_stem}.mp4"
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     dest = DATA_DIR / safe_name
-    data_bytes = await file.read()
-    if len(data_bytes) < 16:
+    try:
+        written = await asyncio.to_thread(_write_upload_chunked, file.file, dest, MAX_UPLOAD_VIDEO_BYTES)
+    except OverflowError as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
+    finally:
+        await file.close()
+    if written < 16:
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
-    dest.write_bytes(data_bytes)
     _cached_videos = _list_videos()
     return {"ok": True, "filename": safe_name, "available_videos": _cached_videos}
 
@@ -2213,13 +2254,19 @@ async def api_upload_video(file: UploadFile = File(...)) -> dict:
 def _apply_manual_command(throttle: float, steering: float) -> tuple[float, float]:
     """Update manual command, refresh watchdog, and dispatch UDP immediately on change."""
     global _manual_throttle, _manual_steering, _manual_cmd_ts, _last_dispatched_manual
+    raw_thr = float(throttle)
+    raw_steer = float(steering)
+    if not math.isfinite(raw_thr):
+        raw_thr = 0.0
+    if not math.isfinite(raw_steer):
+        raw_steer = 50.0
     with _manual_dispatch_lock:
         car: Optional[CarController] = None
         should_dispatch = False
         with _state_lock:
             max_thr = float(_state["manual_speed"])
-            thr = float(np.clip(throttle, -max_thr, max_thr))
-            steer = float(np.clip(steering, 0.0, 100.0))
+            thr = float(np.clip(raw_thr, -max_thr, max_thr))
+            steer = float(np.clip(raw_steer, 0.0, 100.0))
             _manual_throttle = thr
             _manual_steering = steer
             _manual_cmd_ts = time.perf_counter()
@@ -2236,7 +2283,7 @@ def _apply_manual_command(throttle: float, steering: float) -> tuple[float, floa
 @app.post("/api/manual")
 async def api_manual_cmd(req: ManualCmdRequest) -> dict:
     """Update manual throttle/steering command and refresh browser watchdog timestamp."""
-    thr, steer = _apply_manual_command(req.throttle, req.steering)
+    thr, steer = await asyncio.to_thread(_apply_manual_command, req.throttle, req.steering)
     return {"ok": True, "throttle": thr, "steering": steer}
 
 
@@ -2249,11 +2296,11 @@ async def ws_manual_control(ws: WebSocket) -> None:
             data = await ws.receive_json()
             thr = float(data.get("throttle", 0.0))
             steer = float(data.get("steering", 50.0))
-            _apply_manual_command(thr, steer)
+            await asyncio.to_thread(_apply_manual_command, thr, steer)
     except (WebSocketDisconnect, Exception):
         # Safety: immediately zero throttle on disconnect
         try:
-            _apply_manual_command(0.0, 50.0)
+            await asyncio.to_thread(_apply_manual_command, 0.0, 50.0)
         except OSError:
             pass
 
@@ -2317,6 +2364,11 @@ async def api_stop() -> dict:
         thread = _worker_thread
     if thread is not None and thread.is_alive():
         await asyncio.to_thread(thread.join, 6.0)
+        if thread.is_alive():
+            raise HTTPException(
+                status_code=503,
+                detail="Worker thread did not stop within timeout; retry stop before restarting.",
+            )
     with _state_lock:
         if _worker_thread is thread:
             _state["running"] = False
@@ -2349,12 +2401,9 @@ async def download_all_zip() -> Response:
     if not files:
         raise HTTPException(status_code=404, detail="No artifacts available yet")
 
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for path in files:
-            zf.write(path, arcname=path.name)
+    zip_bytes = await asyncio.to_thread(_build_artifacts_zip, files)
     return Response(
-        content=buf.getvalue(),
+        content=zip_bytes,
         media_type="application/zip",
         headers={"Content-Disposition": 'attachment; filename="rc_run_artifacts.zip"'},
     )

@@ -1285,6 +1285,89 @@ class TestWebAPI(unittest.TestCase):
         self.assertEqual(client.post("/api/mode", json={"mode": "live:auto"}).status_code, 200)
         self.assertEqual(client.post("/api/mode", json={"mode": "simulator"}).status_code, 200)
 
+    def test_h1_nan_clamping_and_manual_command_safety(self) -> None:
+        """H1: NaN/Inf inputs in clamp, CarController._make_state, and _apply_manual_command fail safe to (0.0, 50.0)."""
+        from src.hardware.car_config import CarConfig
+        from src.hardware.car_control import CarController, clamp
+
+        self.assertEqual(clamp(float("nan"), -100.0, 100.0), 0.0)
+        self.assertEqual(clamp(float("inf"), 0.0, 100.0, default=50.0), 50.0)
+
+        car = CarController(CarConfig())
+        st = car._make_state(float("nan"), float("nan"))
+        self.assertEqual(st.throttle_pct, 0.0)
+        self.assertEqual(st.steering_pct, 50.0)
+
+        thr, steer = app_module._apply_manual_command(float("nan"), float("inf"))
+        self.assertEqual(thr, 0.0)
+        self.assertEqual(steer, 50.0)
+
+    def test_h2_heartbeat_consecutive_oserror_resets_to_neutral(self) -> None:
+        """H2: 10 consecutive OSErrors in _heartbeat_loop reset commanded state to safe neutral (0.0, 50.0)."""
+        from src.hardware.car_config import CarConfig
+        from src.hardware.car_control import CarController
+
+        class _FlakySocket:
+            def __init__(self) -> None:
+                self.fail = False
+                self.fail_count = 0
+
+            def sendto(self, data: bytes, addr: tuple[str, int]) -> int:
+                if self.fail:
+                    self.fail_count += 1
+                    raise OSError("simulated WiFi drop")
+                return len(data)
+
+            def close(self) -> None:
+                pass
+
+        sock = _FlakySocket()
+        cfg = CarConfig(heartbeat_hz=200.0)
+        car = CarController(cfg, sock=sock)  # type: ignore[arg-type]
+        car.start()
+        try:
+            car.drive(throttle_pct=40.0, steering_pct=90.0)
+            self.assertEqual(car._state.throttle_pct, 40.0)
+            self.assertEqual(car._state.steering_pct, 90.0)
+
+            sock.fail = True
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline and car._state.throttle_pct != 0.0:
+                time.sleep(0.01)
+
+            self.assertGreaterEqual(sock.fail_count, 10)
+            self.assertEqual(car._state.throttle_pct, 0.0)
+            self.assertEqual(car._state.steering_pct, 50.0)
+        finally:
+            car.stop()
+
+    def test_h4_api_stop_returns_503_when_worker_still_alive(self) -> None:
+        """H4: POST /api/stop returns 503 and preserves _worker_thread if thread.join times out."""
+        class _StubbornThread:
+            def is_alive(self) -> bool:
+                return True
+
+            def join(self, timeout: float | None = None) -> None:
+                return None
+
+        client = TestClient(app)
+        stubborn = _StubbornThread()
+        with app_module._state_lock:
+            orig_thread = app_module._worker_thread
+            orig_running = app_module._state["running"]
+            app_module._worker_thread = stubborn  # type: ignore[assignment]
+            app_module._state["running"] = True
+        try:
+            resp = client.post("/api/stop")
+            self.assertEqual(resp.status_code, 503)
+            self.assertIs(app_module._worker_thread, stubborn)
+            self.assertTrue(app_module._state["running"])
+        finally:
+            with app_module._state_lock:
+                app_module._worker_thread = orig_thread
+                app_module._state["running"] = orig_running
+            app_module._stop_event.clear()
+
 
 if __name__ == "__main__":
     unittest.main()

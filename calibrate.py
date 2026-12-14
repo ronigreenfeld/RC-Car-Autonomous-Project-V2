@@ -193,6 +193,10 @@ def run_module_2_radii(profile: CalibrationProfile, dry_run: bool) -> Calibratio
 
     with _make_controller(cur_cfg, dry_run) as car:
         slow_speed = _ask_float("  Slow kinematic pass throttle % (recommended 12.0-13.0)", 12.5, car)
+        if slow_speed < 8.0 or slow_speed > 40.0:
+            clamped = max(8.0, min(40.0, slow_speed))
+            print(f"  [SAFETY] Clamped slow throttle from {slow_speed:.1f}% to {clamped:.1f}% (indoor limit 8%-40%).")
+            slow_speed = clamped
 
         _safe_input("  Place car in open space and press ENTER for SLOW FULL RIGHT turn...", car)
         _drive_circle(car, f"SLOW FULL RIGHT ({slow_speed:.1f}%)", 100.0, slow_speed, 5.0, dry_run)
@@ -228,6 +232,10 @@ def run_module_2_radii(profile: CalibrationProfile, dry_run: bool) -> Calibratio
         ).strip().lower()
         if run_fast.startswith("y"):
             fast_speed = _ask_float("  Fast slip test throttle % (recommended 16.0-18.0)", 17.0, car)
+            if fast_speed < 8.0 or fast_speed > 40.0:
+                clamped = max(8.0, min(40.0, fast_speed))
+                print(f"  [SAFETY] Clamped fast throttle from {fast_speed:.1f}% to {clamped:.1f}% (indoor limit 8%-40%).")
+                fast_speed = clamped
 
             _safe_input("  Place car in open space and press ENTER for FAST FULL RIGHT turn...", car)
             _drive_circle(car, f"FAST FULL RIGHT ({fast_speed:.1f}%)", 100.0, fast_speed, 3.8, dry_run)

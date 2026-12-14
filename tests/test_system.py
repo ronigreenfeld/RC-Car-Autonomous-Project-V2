@@ -1498,6 +1498,45 @@ class TestWebAPI(unittest.TestCase):
         for cx, _ in chained_r:
             self.assertGreater(cx, 180.0)
 
+    def test_q1_truncated_horizon_blocks_speed_surge_and_full_straight_accelerates(self) -> None:
+        """Q1: Truncated d<=3/short-far_dy horizon stays at corner speed & la<=0.38; full straight accelerates smoothly and brakes immediately."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+
+        # 1. Truncated horizon (has_straight_horizon=False, far_dy=12, curv=0) -> min_speed & no straight la jump
+        ctrl._smooth_la_ratio = cfg.sharp_turn_lookahead_ratio
+        la_trunc = ctrl._compute_lookahead_ratio(0.0, False, far_dx=1.5, has_straight_horizon=False)
+        self.assertLessEqual(la_trunc, cfg.lookahead_from_bottom_ratio + 1e-6)
+        spd_trunc = ctrl._compute_speed(wheel=50.0, curvature_a=0.0, far_dx=1.5, far_dy=12.0, fallback=False, has_straight_horizon=False)
+        self.assertEqual(spd_trunc, cfg.min_speed)
+
+        # 2. Full-horizon straight (has_straight_horizon=True, far_dy=60, curv=0) -> expands la & accelerates
+        for _ in range(15):
+            la_str = ctrl._compute_lookahead_ratio(0.0, False, far_dx=2.0, has_straight_horizon=True)
+        self.assertGreater(la_str, 0.50)
+        spd_str = ctrl._compute_speed(wheel=50.0, curvature_a=0.0, far_dx=2.0, far_dy=60.0, fallback=False, has_straight_horizon=True)
+        self.assertEqual(spd_str, cfg.max_speed)
+
+        # 3. End-to-end asymmetric speed slew on process_frame: full-horizon pink straight ramps smoothly, sharp turn brakes immediately
+        ctrl.reset()
+        ctrl._active_polarity = "black_on_pink"
+        ctrl._detected_polarity = "black_on_pink"
+        pink = np.full((360, 640, 3), (140, 100, 195), dtype=np.uint8)
+        orig_chain = ctrl._chain_bev_dashes
+        # Feed 15 frames of full-horizon straight (5 dashes, y_span=160 px)
+        ctrl._chain_bev_dashes = lambda *a, **kw: [(200.0, 240.0), (200.0, 200.0), (200.0, 160.0), (200.0, 120.0), (200.0, 80.0)]
+        r1 = ctrl.process_frame(pink, draw_overlay=False)
+        self.assertLess(r1.speed, 65.0)  # slow-release: 1 frame cannot spike to 95
+        for _ in range(14):
+            r_fast = ctrl.process_frame(pink, draw_overlay=False)
+        self.assertGreater(r_fast.speed, 88.0)  # full straight reaches top speed cleanly
+
+        # Single frame with sharp curve -> immediate fast-attack brake
+        ctrl._chain_bev_dashes = lambda *a, **kw: [(200.0, 240.0), (235.0, 210.0), (285.0, 190.0)]
+        r_brake = ctrl.process_frame(pink, draw_overlay=False)
+        ctrl._chain_bev_dashes = orig_chain
+        self.assertAlmostEqual(r_brake.speed, cfg.min_speed, places=1)
+
 
 if __name__ == "__main__":
     unittest.main()

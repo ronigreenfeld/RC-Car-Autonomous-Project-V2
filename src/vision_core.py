@@ -306,6 +306,7 @@ class LaneController:
         self._target_jump_strikes: int = 0
         self._smooth_la_ratio: float = self.cfg.lookahead_from_bottom_ratio
         self._smooth_wheel: float = 50.0
+        self._smooth_speed: float = self.cfg.min_speed
         self._last_cte: float = 0.0
         self._smooth_d_cte: float = 0.0
         self._has_prev_cte: bool = False
@@ -442,13 +443,18 @@ class LaneController:
         return self._detected_polarity
 
     def _compute_lookahead_ratio(
-        self, curvature_a: float, using_fallback: bool, far_dx: float = 999.0
+        self,
+        curvature_a: float,
+        using_fallback: bool,
+        far_dx: float = 999.0,
+        has_straight_horizon: bool = True,
     ) -> float:
         """Smoothly blend lookahead: longer on fast straights (anti-zigzag), shorter in sharp turns."""
         if using_fallback:
             raw_ratio = self.cfg.sharp_turn_lookahead_ratio
         elif (
-            abs(curvature_a) < self.cfg.curvature_deadzone_a
+            has_straight_horizon
+            and abs(curvature_a) < self.cfg.curvature_deadzone_a
             and far_dx < self.cfg.far_offset_deadzone_px
         ):
             raw_ratio = self.cfg.straight_lookahead_ratio
@@ -766,9 +772,15 @@ class LaneController:
             self._smooth_d_cte = 0.0
             self._last_bumper_offset = 0.0
             raw_wheel = self._last_valid_wheel
+            self._smooth_speed = self.cfg.min_speed
             speed = 0.0 if hold_expired_stop else self.cfg.recovery_speed
         else:
             a, b, c = poly_coeffs
+            chain_y_span = (
+                float(max(p[1] for p in chained_pts) - min(p[1] for p in chained_pts))
+                if len(chained_pts) >= 2
+                else 0.0
+            )
             # Estimate far point first so straightaway lookahead can adapt smoothly.
             # Never extrapolate a 5-dash steering polynomial past the 5th dash; instead use
             # raw detected dashes 6..8 when present so early braking remains accurate.
@@ -778,14 +790,20 @@ class LaneController:
                 y_far_pre = max(y_far_pre, float(poly_min_y))
             y_far_pre = float(np.clip(y_far_pre, 0.0, bh * 0.65))
             x_far_pre = self._eval_poly(poly_coeffs, y_far_pre)
-            est_near_x = self._eval_poly(poly_coeffs, bh * (1.0 - self._smooth_la_ratio))
+            est_near_y = bh * (1.0 - self._smooth_la_ratio)
+            est_near_x = self._eval_poly(poly_coeffs, est_near_y)
             pre_far_dx = abs(x_far_pre - est_near_x)
+            pre_far_dy = max(12.0, est_near_y - y_far_pre)
             if extra_far_dashes:
                 raw_far_pt = max(extra_far_dashes, key=lambda p: abs(p[0] - est_near_x))
                 pre_far_dx = max(pre_far_dx, abs(raw_far_pt[0] - est_near_x))
 
+            has_pre_horizon = (pre_far_dy >= 35.0) or (dash_count >= 4 and chain_y_span >= 85.0)
             la_ratio = self._compute_lookahead_ratio(
-                a, using_asphalt_fallback, far_dx=pre_far_dx
+                a,
+                using_asphalt_fallback,
+                far_dx=pre_far_dx,
+                has_straight_horizon=has_pre_horizon,
             )
             la_y = bh * (1.0 - la_ratio)
             # Hard clamp: never extrapolate >40 px above highest observed dash/edge
@@ -898,15 +916,26 @@ class LaneController:
                 self._last_valid_wheel_age = 0
 
             if hold_expired_stop:
+                self._smooth_speed = self.cfg.min_speed
                 speed = 0.0
             else:
-                speed = self._compute_speed(
+                far_dy_actual = max(12.0, la_y - y_far)
+                has_spd_horizon = (far_dy_actual >= 35.0) or (dash_count >= 4 and chain_y_span >= 85.0)
+                raw_speed = self._compute_speed(
                     wheel=raw_wheel,
                     curvature_a=a,
                     far_dx=abs(x_far - target_x),
-                    far_dy=max(12.0, la_y - y_far),
+                    far_dy=far_dy_actual,
                     fallback=using_asphalt_fallback or is_horizontal_u_arch or use_wall_turn_hold,
+                    has_straight_horizon=has_spd_horizon,
                 )
+                # Asymmetric speed slew: immediate braking (fast-attack), smooth acceleration
+                # (slow-release, alpha=0.22) so brief 1-2 frame d=3 dips cannot inject throttle pulses.
+                if raw_speed < self._smooth_speed:
+                    self._smooth_speed = raw_speed
+                else:
+                    self._smooth_speed = 0.22 * raw_speed + 0.78 * self._smooth_speed
+                speed = self._smooth_speed
 
         prev_wheel = self._smooth_wheel
         alpha_w = self.cfg.wheel_ema_alpha
@@ -2045,9 +2074,10 @@ class LaneController:
         far_dx: float = 0.0,
         far_dy: float = 60.0,
         fallback: bool = False,
+        has_straight_horizon: bool = True,
     ) -> float:
         """Early-braking speed controller with far-lookahead, slope, and steering-based floor."""
-        if fallback:
+        if fallback or not has_straight_horizon:
             return self.cfg.min_speed
 
         gain_a = self.cfg.curvature_brake_gain

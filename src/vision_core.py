@@ -329,6 +329,7 @@ class LaneController:
         self._corridor_jump_dir: int = 0
         self._fallback_lock_frames: int = 0
         self._wall_fallback_hold_frames: int = 0
+        self._low_walls_streak: int = 0
         self._last_overlay_ctx: Optional[dict] = None
 
     @staticmethod
@@ -354,6 +355,7 @@ class LaneController:
         self._smooth_d_cte = 0.0
         self._fallback_lock_frames = 0
         self._wall_fallback_hold_frames = 0
+        self._low_walls_streak = 0
         self._last_valid_wheel_age = 999
 
     def _resolve_polarity(self, bev_lab: np.ndarray) -> str:
@@ -588,10 +590,16 @@ class LaneController:
             and edge_conf >= 0.72
         )
         # Unified Wall-Hold cap: 40 frames (1.60s) when on-surface with a clear outer wall
-        # (len(edge_center_pts) >= 2 or walls_px >= 800), else 20 frames (0.80s).
+        # (len(edge_center_pts) >= 2 or walls_px >= 800), dropping to 20 frames (0.80s) only
+        # after 3 consecutive low-wall frames (0.12s debounce against 1-2 frame glare/lighting blips).
         # Off-surface (empty corridor) always triggers immediate frame-1 TRACK LOST.
         walls_px = int(np.count_nonzero(walls_mask)) if walls_mask is not None else 0
-        has_clear_wall = (len(edge_center_pts) >= 2) or (walls_px >= self.cfg.wall_hold_min_walls_px)
+        has_clear_wall_now = (len(edge_center_pts) >= 2) or (walls_px >= self.cfg.wall_hold_min_walls_px)
+        if has_clear_wall_now:
+            self._low_walls_streak = 0
+        else:
+            self._low_walls_streak += 1
+        has_clear_wall = has_clear_wall_now or (self._low_walls_streak < 3)
         max_hold = (
             self.cfg.wall_hold_border_max_frames
             if has_clear_wall
@@ -723,25 +731,7 @@ class LaneController:
                 and abs(ec_angle_deg) >= 38.0
                 and (ec_angle_deg * hold_turn) > 0.0
             )
-            single_border_straightened_release = False
-            if (
-                self._wall_fallback_hold_frames > 0
-                and not still_angled_into_hold_turn
-                and len(edge_center_pts) >= 3
-                and (len(left_curve_bev) >= 3 or len(right_curve_bev) >= 3)
-            ):
-                ex_chk = np.array([p[0] for p in edge_center_pts], dtype=np.float64)
-                ey_chk = np.array([p[1] for p in edge_center_pts], dtype=np.float64)
-                la_y_chk = max(float(np.min(ey_chk)) - 40.0, bh * (1.0 - self._smooth_la_ratio))
-                if float(np.max(ey_chk) - np.min(ey_chk)) >= 4.0:
-                    b_chk, c_chk = np.polyfit(ey_chk, ex_chk, deg=1)
-                    tx_chk = float(np.clip(b_chk * la_y_chk + c_chk, -40.0, bw + 40.0))
-                else:
-                    tx_chk = float(np.mean(ex_chk))
-                pp_chk = self._compute_pure_pursuit_wheel(tx_chk, la_y_chk)
-                if (hold_turn > 0.0 and pp_chk <= 52.0) or (hold_turn < 0.0 and pp_chk >= 48.0):
-                    single_border_straightened_release = True
-            if (has_dual_border_lock or single_border_straightened_release) and not still_angled_into_hold_turn:
+            if has_dual_border_lock and not still_angled_into_hold_turn:
                 self._wall_fallback_hold_frames = 0
             elif still_angled_into_hold_turn:
                 # Dual/edge-center Hold while centerline still angles >=38 deg into the turn:

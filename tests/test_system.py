@@ -1730,6 +1730,41 @@ class TestWebAPI(unittest.TestCase):
         self.assertEqual(ctrl._wall_fallback_hold_frames, 0)
         self.assertLess(res_rel.wheel, 75.0)
 
+    def test_low_walls_3frame_debounce_keeps_40f_cap_then_drops_to_20f(self) -> None:
+        """At h>=21, 1-2 frames with walls_px<800 keep the 40f border Hold cap active; the 3rd consecutive low-wall frame drops cap to 20f and triggers hold_expired_stop."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+        ctrl._active_polarity = "black_on_pink"
+        ctrl._detected_polarity = "black_on_pink"
+        ctrl._last_valid_wheel = 95.0
+        ctrl._smooth_wheel = 95.0
+        ctrl._wall_fallback_hold_frames = 21
+        ctrl._low_walls_streak = 0
+
+        # Pure pink frame (healthy surface, walls_px = 0 < 800, ec_n = 0, d = 0)
+        pink = np.full((360, 640, 3), (140, 100, 195), dtype=np.uint8)
+        ctrl._extract_corridor_edges = lambda *a, **kw: ([], [], [], 0.0, None)
+        ctrl._chain_bev_dashes = lambda *a, **kw: []
+        ctrl._asphalt_mass_center = lambda *a, **kw: 200.0
+
+        # Frame 1 (low_walls_streak=1 < 3): stays in Hold under 40f cap (h=21 -> 22)
+        r1 = ctrl.process_frame(pink, dt=0.04, draw_overlay=False)
+        self.assertFalse(r1.track_lost)
+        self.assertEqual(ctrl._low_walls_streak, 1)
+        self.assertEqual(ctrl._wall_fallback_hold_frames, 22)
+
+        # Frame 2 (low_walls_streak=2 < 3): stays in Hold under 40f cap (h=22 -> 23)
+        r2 = ctrl.process_frame(pink, dt=0.04, draw_overlay=False)
+        self.assertFalse(r2.track_lost)
+        self.assertEqual(ctrl._low_walls_streak, 2)
+        self.assertEqual(ctrl._wall_fallback_hold_frames, 23)
+
+        # Frame 3 (low_walls_streak=3 >= 3): cap drops to 20f -> h=23 >= 20 -> hold_expired_stop (TRACK LOST, speed=0)
+        r3 = ctrl.process_frame(pink, dt=0.04, draw_overlay=False)
+        self.assertTrue(r3.track_lost)
+        self.assertEqual(r3.speed, 0.0)
+        self.assertEqual(ctrl._low_walls_streak, 3)
+
 
 if __name__ == "__main__":
     unittest.main()

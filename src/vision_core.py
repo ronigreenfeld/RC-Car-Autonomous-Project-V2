@@ -214,6 +214,7 @@ class VisionConfig:
             bev_px_to_meters=px_to_m,
             camera_blind_spot_m=blind_spot,
             default_lane_half_width_px=76.0,
+            min_chain_step_px=18.0,
             straight_lookahead_ratio=0.60,
             lookahead_from_bottom_ratio=0.38,
             sharp_turn_lookahead_ratio=0.25,
@@ -249,6 +250,7 @@ class LaneController:
         self._pink_close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
         self._pink_border_erode_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
         self._pink_dash_erode_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        self._pink_halo_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
         self._border_close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
         self._glare_close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
         self._wall_dilate_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
@@ -589,6 +591,7 @@ class LaneController:
             if has_clear_wall
             else self.cfg.wall_hold_max_frames
         )
+        prev_hold = self._wall_fallback_hold_frames
         if dash_count >= 2:
             self._wall_fallback_hold_frames = 0
             track_lost = False
@@ -666,11 +669,14 @@ class LaneController:
                 hold_expired_stop = True
                 track_lost = True
                 confidence = 0.0
-            ex = np.array([p[0] for p in edge_center_pts], dtype=np.float64)
-            ey = np.array([p[1] for p in edge_center_pts], dtype=np.float64)
-            min_obs_y = float(np.min(ey))
-            poly_coeffs = self._fit_and_smooth_bev_poly(ex, ey)
-            edge_blend_x = chained_pts[0][0]
+            if hold_expired_stop:
+                poly_coeffs = self._smooth_poly
+            else:
+                ex = np.array([p[0] for p in edge_center_pts], dtype=np.float64)
+                ey = np.array([p[1] for p in edge_center_pts], dtype=np.float64)
+                min_obs_y = float(np.min(ey))
+                poly_coeffs = self._fit_and_smooth_bev_poly(ex, ey)
+                edge_blend_x = chained_pts[0][0]
         elif len(edge_center_pts) >= 2:
             track_lost = False
             using_asphalt_fallback = using_weak_fallback
@@ -692,10 +698,13 @@ class LaneController:
                 hold_expired_stop = True
                 track_lost = True
                 confidence = 0.0
-            ex = np.array([p[0] for p in edge_center_pts], dtype=np.float64)
-            ey = np.array([p[1] for p in edge_center_pts], dtype=np.float64)
-            min_obs_y = float(np.min(ey))
-            poly_coeffs = self._fit_and_smooth_bev_poly(ex, ey)
+            if hold_expired_stop:
+                poly_coeffs = self._smooth_poly
+            else:
+                ex = np.array([p[0] for p in edge_center_pts], dtype=np.float64)
+                ey = np.array([p[1] for p in edge_center_pts], dtype=np.float64)
+                min_obs_y = float(np.min(ey))
+                poly_coeffs = self._fit_and_smooth_bev_poly(ex, ey)
         else:
             # Asphalt Center-of-Mass fallback before going blind
             asphalt_center_x = self._asphalt_mass_center(asphalt_corridor)
@@ -740,8 +749,10 @@ class LaneController:
             else:
                 if self._wall_fallback_hold_frames >= max_hold:
                     hold_expired_stop = True
-                else:
-                    self._wall_fallback_hold_frames = 0
+                elif self._wall_fallback_hold_frames > 0:
+                    # Do NOT reset active Hold counter on transient None frames;
+                    # keep advancing toward max_hold so interleaved glare cannot bypass cap.
+                    self._wall_fallback_hold_frames += 1
                 track_lost = True
                 confidence = 0.0
                 poly_coeffs = self._smooth_poly
@@ -858,17 +869,44 @@ class LaneController:
                         100.0,
                     )
                 )
+                # H6 guard: during an active sharp-turn Hold (|lastW - 50| >= 35%),
+                # reversing to the opposite side of center requires confirmed lock
+                # (d >= 3 or dual borders). Weak d == 2 blobs without dual borders
+                # (e.g. run28 f=1203) must stay in Hold instead of flipping 100% -> 0%.
+                if (
+                    prev_hold > 0
+                    and abs(self._last_valid_wheel - 50.0) >= 35.0
+                    and dash_count == 2
+                    and not has_dual_border_lock
+                    and (raw_wheel - 50.0) * (self._last_valid_wheel - 50.0) < 0.0
+                ):
+                    if prev_hold < max_hold:
+                        self._wall_fallback_hold_frames = prev_hold + 1
+                        use_wall_turn_hold = True
+                        bumper_offset = 0.0
+                        self._last_bumper_offset = 0.0
+                        raw_wheel = float(np.clip(self._last_valid_wheel, 0.0, 100.0))
+                    else:
+                        hold_expired_stop = True
+                        track_lost = True
+                        confidence = 0.0
+                        bumper_offset = 0.0
+                        self._last_bumper_offset = 0.0
+                        raw_wheel = float(np.clip(self._last_valid_wheel, 0.0, 100.0))
             if not track_lost and not use_wall_turn_hold and confidence >= 0.45:
                 self._last_valid_wheel = raw_wheel
                 self._last_valid_wheel_age = 0
 
-            speed = self._compute_speed(
-                wheel=raw_wheel,
-                curvature_a=a,
-                far_dx=abs(x_far - target_x),
-                far_dy=max(12.0, la_y - y_far),
-                fallback=using_asphalt_fallback or is_horizontal_u_arch or use_wall_turn_hold,
-            )
+            if hold_expired_stop:
+                speed = 0.0
+            else:
+                speed = self._compute_speed(
+                    wheel=raw_wheel,
+                    curvature_a=a,
+                    far_dx=abs(x_far - target_x),
+                    far_dy=max(12.0, la_y - y_far),
+                    fallback=using_asphalt_fallback or is_horizontal_u_arch or use_wall_turn_hold,
+                )
 
         prev_wheel = self._smooth_wheel
         alpha_w = self.cfg.wheel_ema_alpha
@@ -986,8 +1024,9 @@ class LaneController:
                     empty = np.zeros_like(L)
                     return empty, empty, empty, empty
 
+                pink_surf = pink_core | pink_glare
                 mat_raw = np.where(
-                    pink_core | pink_glare,
+                    pink_surf,
                     np.uint8(255),
                     np.uint8(0),
                 )
@@ -1017,6 +1056,7 @@ class LaneController:
             else:
                 mat_mask = None
                 mat_dash_mask = None
+                pink_surf = None
                 # Use 75th-percentile L over valid FOV pixels (immune to dark floor tiles and
                 # out-of-FOV black triangles) so motion-blurred grey dashes in turns stay visible.
                 l_white_p75 = (
@@ -1062,6 +1102,31 @@ class LaneController:
             if mat_dash_mask is not None:
                 dash_mask = cv2.bitwise_and(dash_mask, mat_dash_mask)
             dash_mask = cv2.bitwise_and(dash_mask, self._bev_valid_mask)
+
+            # Guard 1 (black_on_pink): Road-surface pink halo check.
+            # Genuine centerline dashes sit directly on saturated pink vinyl; decorative
+            # sign interiors (white/gray/red) or mat-edge clutter fail the halo check.
+            if pink_surf is not None and np.any(dash_mask):
+                bh_m, bw_m = dash_mask.shape
+                num_h, labels_h, stats_h, _ = cv2.connectedComponentsWithStats(dash_mask, 8)
+                for hid in range(1, num_h):
+                    x0 = max(0, int(stats_h[hid, cv2.CC_STAT_LEFT]) - 5)
+                    y0 = max(0, int(stats_h[hid, cv2.CC_STAT_TOP]) - 5)
+                    x1 = min(bw_m, int(stats_h[hid, cv2.CC_STAT_LEFT] + stats_h[hid, cv2.CC_STAT_WIDTH]) + 5)
+                    y1 = min(bh_m, int(stats_h[hid, cv2.CC_STAT_TOP] + stats_h[hid, cv2.CC_STAT_HEIGHT]) + 5)
+                    comp_roi = (labels_h[y0:y1, x0:x1] == hid).astype(np.uint8) * 255
+                    dil_roi = cv2.dilate(comp_roi, self._pink_halo_kernel)
+                    ring_roi = (
+                        (dil_roi > 0)
+                        & (comp_roi == 0)
+                        & valid[y0:y1, x0:x1]
+                        & (strokes[y0:y1, x0:x1] == 0)
+                    )
+                    n_ring = int(np.count_nonzero(ring_roi))
+                    if n_ring >= 5:
+                        pink_ratio = float(np.count_nonzero(ring_roi & pink_surf[y0:y1, x0:x1])) / n_ring
+                        if pink_ratio < 0.70:
+                            dash_mask[y0:y1, x0:x1][labels_h[y0:y1, x0:x1] == hid] = 0
 
             # Seal small 2-4px cracks in continuous borders before dilating into solid walls
             border_sealed = cv2.morphologyEx(border_mask, cv2.MORPH_CLOSE, self._border_close_kernel)
@@ -1578,10 +1643,10 @@ class LaneController:
             return None
         if left_poly is not None:
             xl = self._eval_poly(left_poly, y)
-            return xl, xl + 3.0 * self._lane_half_width_ema
+            return xl, xl + 2.45 * self._lane_half_width_ema
         if right_poly is not None:
             xr = self._eval_poly(right_poly, y)
-            return xr - 3.0 * self._lane_half_width_ema, xr
+            return xr - 2.45 * self._lane_half_width_ema, xr
         return None
 
     @staticmethod
@@ -1666,8 +1731,10 @@ class LaneController:
     ) -> bool:
         """Return True if the straight segment (x0,y0)->(x1,y1) crosses a solid border wall."""
         bh, bw = walls_mask.shape
-        for step in range(1, 8):
-            t = step / 8.0
+        dist = math.hypot(x1 - x0, y1 - y0)
+        steps = max(8, int(dist / 3.0))
+        for step in range(1, steps):
+            t = step / float(steps)
             ix = int(round(x0 + (x1 - x0) * t))
             iy = int(round(y0 + (y1 - y0) * t))
             if 0 <= ix < bw and 0 <= iy < bh and walls_mask[iy, ix] > 0:
@@ -1739,6 +1806,45 @@ class LaneController:
 
         if not candidates:
             return []
+
+        # Guard 2: Reject dense 2D icon/sign clusters (a 3-clique where all 3 pairwise
+        # distances between 3 candidate blobs are <= 36 px). A 1D dashed centerline
+        # (~48 px median pitch) has dist(A, C) ~ 2*pitch >> 36 px and is NEVER rejected,
+        # whereas 2D decorative signs shatter into tight triangular clusters <= 36 px.
+        if len(candidates) >= 3:
+            clique_r2 = 36.0 * 36.0
+            n_cand = len(candidates)
+            adj = [
+                [
+                    j
+                    for j in range(n_cand)
+                    if j != i
+                    and (candidates[i][0] - candidates[j][0]) ** 2
+                    + (candidates[i][1] - candidates[j][1]) ** 2
+                    <= clique_r2
+                ]
+                for i in range(n_cand)
+            ]
+            in_2d_cluster = [False] * n_cand
+            for i in range(n_cand):
+                nbrs = adj[i]
+                if len(nbrs) < 2:
+                    continue
+                for a_idx in range(len(nbrs)):
+                    u = nbrs[a_idx]
+                    for b_idx in range(a_idx + 1, len(nbrs)):
+                        v = nbrs[b_idx]
+                        if (
+                            (candidates[u][0] - candidates[v][0]) ** 2
+                            + (candidates[u][1] - candidates[v][1]) ** 2
+                            <= clique_r2
+                        ):
+                            in_2d_cluster[i] = True
+                            in_2d_cluster[u] = True
+                            in_2d_cluster[v] = True
+            candidates = [c for idx, c in enumerate(candidates) if not in_2d_cluster[idx]]
+            if not candidates:
+                return []
 
         # Start at the lowest Y blob (closest to car), using mild 0.15 centering tie-break
         # so a slightly more-centered farther dash cannot steal the seed and chain backward.

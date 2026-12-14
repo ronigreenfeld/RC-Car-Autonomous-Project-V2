@@ -578,7 +578,7 @@ class TestLaneController(unittest.TestCase):
             cv2.line(wood, (x, 0), (x, 359), (52, 85, 120), 3)
         r_lost = ctrl_h.process_frame(wood, draw_overlay=False)
         self.assertTrue(r_lost.track_lost)
-        self.assertEqual(ctrl_h._wall_fallback_hold_frames, 0)
+        self.assertEqual(ctrl_h._wall_fallback_hold_frames, 4)
 
     def test_horizontal_tangent_projection_and_multi_dash_jump_bypass(self) -> None:
         cfg = VisionConfig.for_live_camera()
@@ -1367,6 +1367,136 @@ class TestWebAPI(unittest.TestCase):
                 app_module._worker_thread = orig_thread
                 app_module._state["running"] = orig_running
             app_module._stop_event.clear()
+
+    def test_h6_wall_hold_loopholes_and_d2_reversal_guard(self) -> None:
+        """H6: (a) None frame does not reset Hold, (b) hold_expired_stop skips _smooth_poly, (c) d=2 cannot flip active 100% Hold."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+        ctrl._active_polarity = "black_on_pink"
+        ctrl._detected_polarity = "black_on_pink"
+
+        # (a) Off-mat wood frame (asphalt_center_x is None) during active Hold increments hold, never resets to 0
+        ctrl._wall_fallback_hold_frames = 7
+        ctrl._last_valid_wheel = 100.0
+        wood_frame = np.full((360, 640, 3), (95, 130, 165), dtype=np.uint8)
+        r_wood = ctrl.process_frame(wood_frame, draw_overlay=False)
+        self.assertTrue(r_wood.track_lost)
+        self.assertEqual(ctrl._wall_fallback_hold_frames, 8)
+
+        # (b) On hold_expired_stop (edge_center_pts >= 2 path), _smooth_poly must NOT be overwritten
+        ctrl.reset()
+        ctrl._active_polarity = "black_on_pink"
+        ctrl._detected_polarity = "black_on_pink"
+        sentinel_poly = (0.001, -0.2, 210.0)
+        ctrl._smooth_poly = sentinel_poly
+        ctrl._last_valid_wheel = 100.0
+        ctrl._wall_fallback_hold_frames = cfg.wall_hold_border_max_frames  # already at max_hold
+
+        # Build a pink frame with a single left border visible (edge_center_pts >= 2, d = 0)
+        pink_frame = np.full((360, 640, 3), (140, 100, 195), dtype=np.uint8)
+        cv2.line(pink_frame, (120, 220), (40, 355), (15, 15, 15), 14)
+        r_exp = ctrl.process_frame(pink_frame, draw_overlay=False)
+        self.assertTrue(r_exp.track_lost)
+        self.assertEqual(r_exp.speed, 0.0)
+        self.assertEqual(ctrl._smooth_poly, sentinel_poly)
+
+        # (c) Active 100% right Hold rejects opposite-side d=2 without dual borders, but releases on d>=3
+        ctrl.reset()
+        ctrl._active_polarity = "black_on_pink"
+        ctrl._detected_polarity = "black_on_pink"
+        ctrl._last_valid_wheel = 100.0
+        ctrl._smooth_wheel = 100.0
+        ctrl._wall_fallback_hold_frames = 5
+
+        orig_chain = ctrl._chain_bev_dashes
+        # Inject 2 left-side dashes (d=2, no borders) -> must stay in right Hold (hold=6, lastW=100)
+        ctrl._chain_bev_dashes = lambda *a, **kw: [(138.0, 241.0), (129.0, 231.0)]
+        pure_pink = np.full((360, 640, 3), (140, 100, 195), dtype=np.uint8)
+        r_d2 = ctrl.process_frame(pure_pink, draw_overlay=False)
+        self.assertEqual(ctrl._wall_fallback_hold_frames, 6)
+        self.assertEqual(ctrl._last_valid_wheel, 100.0)
+        self.assertGreater(r_d2.wheel, 90.0)
+
+        # Now inject 3 left-side dashes (d=3) -> must release Hold immediately and steer left
+        ctrl._chain_bev_dashes = lambda *a, **kw: [(135.0, 220.0), (120.0, 180.0), (100.0, 140.0)]
+        r_d3 = ctrl.process_frame(pure_pink, draw_overlay=False)
+        ctrl._chain_bev_dashes = orig_chain
+        self.assertEqual(ctrl._wall_fallback_hold_frames, 0)
+        self.assertLess(ctrl._last_valid_wheel, 50.0)
+
+    def test_sign_clutter_pink_halo_and_wall_crossing_guards(self) -> None:
+        """CV guards: (a) 2D sign cluster rejected while 45px dashes pass, (b) non-pink halo rejected, (c) wall-crossing blocked."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+        ctrl._active_polarity = "black_on_pink"
+        ctrl._detected_polarity = "black_on_pink"
+        bh, bw = cfg.bev_height, cfg.bev_width
+        corridor = np.full((bh, bw), 255, dtype=np.uint8)
+
+        # (a) 4 dense blobs within 35px (decorative sign) rejected; 3 real dashes 45px apart pass
+        sign_mask = np.zeros((bh, bw), dtype=np.uint8)
+        for cx, cy in ((140, 200), (154, 192), (132, 184), (146, 178)):
+            cv2.circle(sign_mask, (cx, cy), 4, 255, -1)
+        self.assertEqual(ctrl._chain_bev_dashes(sign_mask, corridor), [])
+
+        real_mask = np.zeros((bh, bw), dtype=np.uint8)
+        for cx, cy in ((200, 210), (200, 165), (200, 120)):
+            cv2.rectangle(real_mask, (cx - 3, cy - 8), (cx + 3, cy + 8), 255, -1)
+        chained_real = ctrl._chain_bev_dashes(real_mask, corridor)
+        self.assertEqual(len(chained_real), 3)
+
+        # (b) Pink-halo check in _lab_masks: dark blob inside white sign patch rejected, pink-surrounded dash passes
+        bev_bgr = np.full((bh, bw, 3), (140, 100, 195), dtype=np.uint8)
+        # White sign patch on left with dark dot inside
+        cv2.circle(bev_bgr, (140, 180), 22, (230, 230, 230), -1)
+        cv2.circle(bev_bgr, (140, 180), 5, (15, 15, 15), -1)
+        # Genuine black dash on saturated pink at center
+        cv2.rectangle(bev_bgr, (197, 172), (203, 188), (15, 15, 15), -1)
+        bev_lab = cv2.cvtColor(bev_bgr, cv2.COLOR_BGR2LAB)
+        dash_m, _, _, _ = ctrl._lab_masks(bev_lab)
+        self.assertEqual(int(np.count_nonzero(dash_m[170:190, 130:150])), 0)
+        self.assertGreater(int(np.count_nonzero(dash_m[170:190, 194:206])), 0)
+
+        # (c) Dash chain blocked from crossing a solid border wall in walls_mask
+        split_mask = np.zeros((bh, bw), dtype=np.uint8)
+        cv2.rectangle(split_mask, (197, 200), (203, 216), 255, -1)
+        cv2.rectangle(split_mask, (197, 140), (203, 156), 255, -1)
+        walls_m = np.zeros((bh, bw), dtype=np.uint8)
+        cv2.line(walls_m, (150, 178), (250, 178), 255, 5)
+        chained_blocked = ctrl._chain_bev_dashes(split_mask, corridor, walls_mask=walls_m)
+        self.assertEqual(len(chained_blocked), 1)
+
+    def test_single_border_bounds_exclude_opposite_border_stub_symmetrically(self) -> None:
+        """Single-border _get_road_x_bounds excludes clipped opposite-border stubs (~2.0*half_w) while keeping real dashes (~1.0*half_w)."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+        ctrl._active_polarity = "black_on_pink"
+        ctrl._detected_polarity = "black_on_pink"
+        ctrl._lane_half_width_ema = 60.0
+        bh, bw = cfg.bev_height, cfg.bev_width
+        corridor = np.full((bh, bw), 255, dtype=np.uint8)
+
+        # Case 1: Left outer border only at xl = 115 -> centerline ~175, right inner border stub ~255
+        left_poly = (0.0, 0.0, 115.0)
+        mask_l = np.zeros((bh, bw), dtype=np.uint8)
+        cv2.rectangle(mask_l, (172, 210), (178, 226), 255, -1)  # real dash near xl + 1.0*half_w
+        cv2.rectangle(mask_l, (182, 165), (188, 181), 255, -1)  # real dash near xl + 1.15*half_w
+        cv2.rectangle(mask_l, (250, 238), (262, 248), 255, -1)  # inner-right border stub near xl + 2.35*half_w
+        chained_l = ctrl._chain_bev_dashes(mask_l, corridor, left_poly=left_poly, right_poly=None)
+        self.assertEqual(len(chained_l), 2)
+        for cx, _ in chained_l:
+            self.assertLess(cx, 220.0)
+
+        # Case 2: Symmetric right outer border only at xr = 285 -> centerline ~225, left inner border stub ~145
+        right_poly = (0.0, 0.0, 285.0)
+        mask_r = np.zeros((bh, bw), dtype=np.uint8)
+        cv2.rectangle(mask_r, (222, 210), (228, 226), 255, -1)  # real dash near xr - 1.0*half_w
+        cv2.rectangle(mask_r, (212, 165), (218, 181), 255, -1)  # real dash near xr - 1.15*half_w
+        cv2.rectangle(mask_r, (138, 238), (150, 248), 255, -1)  # inner-left border stub near xr - 2.35*half_w
+        chained_r = ctrl._chain_bev_dashes(mask_r, corridor, left_poly=None, right_poly=right_poly)
+        self.assertEqual(len(chained_r), 2)
+        for cx, _ in chained_r:
+            self.assertGreater(cx, 180.0)
 
 
 if __name__ == "__main__":

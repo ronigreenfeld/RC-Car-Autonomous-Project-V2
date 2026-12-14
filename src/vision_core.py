@@ -694,19 +694,38 @@ class LaneController:
             using_asphalt_fallback = using_weak_fallback
             confidence = max(0.45, edge_conf * 0.75)
             single_border = bool(left_curve_bev) ^ bool(right_curve_bev)
-            if has_dual_border_lock:
+            ec_dx = float(edge_center_pts[-1][0] - edge_center_pts[0][0])
+            ec_dy = max(1e-6, float(edge_center_pts[0][1] - edge_center_pts[-1][1]))
+            ec_angle_deg = math.degrees(math.atan2(ec_dx, ec_dy))
+            hold_turn = self._last_valid_wheel - 50.0
+            still_angled_into_hold_turn = (
+                self._wall_fallback_hold_frames > 0
+                and abs(hold_turn) >= 25.0
+                and abs(ec_angle_deg) >= 38.0
+                and (ec_angle_deg * hold_turn) > 0.0
+            )
+            if has_dual_border_lock and not still_angled_into_hold_turn:
                 self._wall_fallback_hold_frames = 0
+            elif still_angled_into_hold_turn:
+                # Dual/edge-center Hold while centerline still angles >=38 deg into the turn:
+                # cap at wall_hold_max_frames - 1 (19) so visible angled borders never
+                # accumulate blind-hold debt past the 20f low-wall threshold.
+                self._wall_fallback_hold_frames = min(
+                    self._wall_fallback_hold_frames + 1,
+                    max(1, self.cfg.wall_hold_max_frames - 1),
+                )
+                use_wall_turn_hold = True
             elif (
                 (self._wall_fallback_hold_frames > 0 or single_border)
                 and self._wall_fallback_hold_frames < max_hold
-                and abs(self._last_valid_wheel - 50.0) >= 25.0
+                and abs(hold_turn) >= 25.0
             ):
-                # Symmetric single-wall Hold: single-border frame after sharp turn holds
-                # cleanly within the max_hold cap without overwriting _last_valid_wheel.
+                # Symmetric single-wall Hold (and dual-border Hold while centerline still
+                # angles >=38 deg into the turn): hold cleanly within max_hold cap.
                 self._wall_fallback_hold_frames += 1
                 use_wall_turn_hold = True
             elif self._wall_fallback_hold_frames >= max_hold:
-                # Hold expired without real track re-acquisition (dash_count>=2 or dual borders)
+                # Hold expired without real track re-acquisition (dash_count>=2 or straightened dual borders)
                 hold_expired_stop = True
                 track_lost = True
                 confidence = 0.0

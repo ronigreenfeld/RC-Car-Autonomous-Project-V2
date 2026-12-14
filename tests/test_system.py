@@ -1567,6 +1567,48 @@ class TestWebAPI(unittest.TestCase):
         self.assertGreater(pp, 55.0)
         self.assertGreater(res.wheel, 55.0)
 
+    def test_dual_border_slope_guard_holds_sharp_turn_with_h19_cap_and_releases_straight(self) -> None:
+        """L/R=1/1, d=0 with >=38deg centerline in Hold direction keeps Hold active (capped at h<=19), while ~0deg releases Hold."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+        ctrl._active_polarity = "black_on_pink"
+        ctrl._detected_polarity = "black_on_pink"
+        pink = np.full((360, 640, 3), (140, 100, 195), dtype=np.uint8)
+        ctrl._chain_bev_dashes = lambda *a, **kw: []
+
+        # 1. Start in active sharp-right Wall-Hold at h=19, release candidate L/R=1/1 angled +55 deg right
+        ctrl._last_valid_wheel = 99.6
+        ctrl._smooth_wheel = 99.6
+        ctrl._wall_fallback_hold_frames = 19
+        ys = np.linspace(210.0, 120.0, 8)  # dy = 90, dx = +130 -> ~55.3 deg > 38 deg
+        l_ang = [(120.0 + 130.0 * ((210.0 - y) / 90.0), float(y)) for y in ys]
+        r_ang = [(200.0 + 130.0 * ((210.0 - y) / 90.0), float(y)) for y in ys]
+        ec_ang = [(0.5 * (lp[0] + rp[0]), lp[1]) for lp, rp in zip(l_ang, r_ang)]
+        ctrl._extract_corridor_edges = lambda *a, **kw: (ec_ang, l_ang, r_ang, 0.85, 120.0)
+
+        res_hold = ctrl.process_frame(pink, dt=0.04, draw_overlay=False)
+        self.assertFalse(res_hold.track_lost)
+        self.assertEqual(ctrl._wall_fallback_hold_frames, 19)  # capped at wall_hold_max_frames - 1
+        self.assertAlmostEqual(res_hold.wheel, 99.6, places=1)
+
+        # 2. Subsequent low-wall frame (ec_n=0, walls_px<800) must NOT false-trip hold_expired_stop on frame 1 (h=19 -> 20, still running)
+        ctrl._extract_corridor_edges = lambda *a, **kw: ([], [], [], 0.0, None)
+        ctrl._asphalt_mass_center = lambda *a, **kw: 200.0
+        res_low_wall = ctrl.process_frame(pink, dt=0.04, draw_overlay=False)
+        self.assertFalse(res_low_wall.track_lost)
+        self.assertEqual(ctrl._wall_fallback_hold_frames, 20)
+
+        # 3. Straightened dual borders (~0 deg) release Hold immediately
+        ctrl._wall_fallback_hold_frames = 15
+        l_str = [(140.0, float(y)) for y in ys]
+        r_str = [(260.0, float(y)) for y in ys]
+        ec_str = [(200.0, float(y)) for y in ys]
+        ctrl._extract_corridor_edges = lambda *a, **kw: (ec_str, l_str, r_str, 0.85, 120.0)
+        res_rel = ctrl.process_frame(pink, dt=0.04, draw_overlay=False)
+        self.assertFalse(res_rel.track_lost)
+        self.assertEqual(ctrl._wall_fallback_hold_frames, 0)
+        self.assertLess(res_rel.wheel, 90.0)
+
 
 if __name__ == "__main__":
     unittest.main()

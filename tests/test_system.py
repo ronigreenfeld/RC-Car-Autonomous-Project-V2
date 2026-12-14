@@ -1537,6 +1537,36 @@ class TestWebAPI(unittest.TestCase):
         ctrl._chain_bev_dashes = orig_chain
         self.assertAlmostEqual(r_brake.speed, cfg.min_speed, places=1)
 
+    def test_hold_release_seeds_smooth_state_cleanly_from_new_geometry(self) -> None:
+        """Releasing a >=4-frame Wall-Hold onto a curved dual-border midpoint seeds _smooth_poly/_smooth_target_x cleanly (no center-fallback poisoning)."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+        ctrl._active_polarity = "black_on_pink"
+        ctrl._detected_polarity = "black_on_pink"
+        pink = np.full((360, 640, 3), (140, 100, 195), dtype=np.uint8)
+
+        # Simulate 5 frames of sharp-right Wall-Hold with asphalt_center_x near center (193 px)
+        ctrl._last_valid_wheel = 98.0
+        ctrl._smooth_wheel = 98.0
+        ctrl._wall_fallback_hold_frames = 5
+        ctrl._smooth_poly = (0.0, 0.0, 193.0)
+        ctrl._smooth_target_x = 193.0
+
+        # Release onto dual borders curving right (at la_y~188, center x ~ 225 px > 200)
+        ys = np.linspace(220.0, 120.0, 10)
+        l_pts = [(160.0 + 0.004 * (220.0 - y) ** 2, float(y)) for y in ys]
+        r_pts = [(260.0 + 0.004 * (220.0 - y) ** 2, float(y)) for y in ys]
+        ec_pts = [(0.5 * (lp[0] + rp[0]), lp[1]) for lp, rp in zip(l_pts, r_pts)]
+        ctrl._extract_corridor_edges = lambda *a, **kw: (ec_pts, l_pts, r_pts, 0.85, 120.0)
+        ctrl._chain_bev_dashes = lambda *a, **kw: []
+
+        res = ctrl.process_frame(pink, dt=0.04, draw_overlay=False)
+        self.assertEqual(ctrl._wall_fallback_hold_frames, 0)
+        self.assertGreater(ctrl._smooth_target_x, 210.0)
+        pp = ctrl._compute_pure_pursuit_wheel(ctrl._smooth_target_x, cfg.bev_height * (1.0 - ctrl._smooth_la_ratio))
+        self.assertGreater(pp, 55.0)
+        self.assertGreater(res.wheel, 55.0)
+
 
 if __name__ == "__main__":
     unittest.main()

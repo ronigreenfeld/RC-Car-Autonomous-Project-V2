@@ -599,6 +599,9 @@ class LaneController:
         )
         prev_hold = self._wall_fallback_hold_frames
         if dash_count >= 2:
+            if prev_hold >= 4:
+                self._smooth_poly = None
+                self._smooth_target_x = None
             self._wall_fallback_hold_frames = 0
             track_lost = False
             confidence = max(min(1.0, dash_count / 4.0), edge_conf * 0.85)
@@ -678,6 +681,9 @@ class LaneController:
             if hold_expired_stop:
                 poly_coeffs = self._smooth_poly
             else:
+                if prev_hold >= 4 and not use_wall_turn_hold:
+                    self._smooth_poly = None
+                    self._smooth_target_x = None
                 ex = np.array([p[0] for p in edge_center_pts], dtype=np.float64)
                 ey = np.array([p[1] for p in edge_center_pts], dtype=np.float64)
                 min_obs_y = float(np.min(ey))
@@ -707,6 +713,9 @@ class LaneController:
             if hold_expired_stop:
                 poly_coeffs = self._smooth_poly
             else:
+                if prev_hold >= 4 and not use_wall_turn_hold:
+                    self._smooth_poly = None
+                    self._smooth_target_x = None
                 ex = np.array([p[0] for p in edge_center_pts], dtype=np.float64)
                 ey = np.array([p[1] for p in edge_center_pts], dtype=np.float64)
                 min_obs_y = float(np.min(ey))

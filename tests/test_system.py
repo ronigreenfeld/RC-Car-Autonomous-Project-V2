@@ -1958,6 +1958,30 @@ class TestWebAPI(unittest.TestCase):
         self.assertIsNone(ctrl._smooth_right_poly)
         self.assertEqual(len(rc), 0)
 
+    def test_cached_border_econf66_enters_wall_hold_instead_of_fallback_mid_turn(self) -> None:
+        """One live + one cached border (edge_conf=0.66 < 0.72) during a sharp turn (|lastW-50|>=25%) enters Wall-Hold instead of ASPHALT FALLBACK."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+        ctrl._active_polarity = "black_on_pink"
+        ctrl._detected_polarity = "black_on_pink"
+        ctrl._last_valid_wheel = 0.0
+        ctrl._smooth_wheel = 0.0
+        ctrl._wall_fallback_hold_frames = 0
+
+        pink = np.full((360, 640, 3), (140, 100, 195), dtype=np.uint8)
+        ys = np.linspace(210.0, 120.0, 8)
+        l_pts = [(140.0, float(y)) for y in ys]
+        r_pts = [(260.0, float(y)) for y in ys]
+        ec_pts = [(200.0, float(y)) for y in ys]
+        # Simulate e_conf = 0.66 (one live + one coasting cached border -> L/R=1/1 but not has_dual_border_lock)
+        ctrl._extract_corridor_edges = lambda *a, **kw: (ec_pts, l_pts, r_pts, 0.66, 120.0)
+        ctrl._chain_bev_dashes = lambda *a, **kw: []
+
+        res = ctrl.process_frame(pink, dt=0.04, draw_overlay=False)
+        self.assertFalse(res.track_lost)
+        self.assertEqual(ctrl._wall_fallback_hold_frames, 1)
+        self.assertLess(res.wheel, 10.0)
+
 
 if __name__ == "__main__":
     unittest.main()

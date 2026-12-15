@@ -717,7 +717,7 @@ class LaneController:
                 )
                 use_wall_turn_hold = True
             elif (
-                (self._wall_fallback_hold_frames > 0 or single_border)
+                (self._wall_fallback_hold_frames > 0 or single_border or not has_dual_border_lock)
                 and self._wall_fallback_hold_frames < max_hold
                 and abs(hold_turn) >= 25.0
             ):
@@ -769,7 +769,7 @@ class LaneController:
                 )
                 use_wall_turn_hold = True
             elif (
-                (self._wall_fallback_hold_frames > 0 or single_border)
+                (self._wall_fallback_hold_frames > 0 or single_border or not has_dual_border_lock)
                 and self._wall_fallback_hold_frames < max_hold
                 and abs(hold_turn) >= 25.0
             ):

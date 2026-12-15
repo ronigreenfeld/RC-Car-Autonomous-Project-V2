@@ -330,6 +330,8 @@ class LaneController:
         self._fallback_lock_frames: int = 0
         self._wall_fallback_hold_frames: int = 0
         self._low_walls_streak: int = 0
+        self._sharpness_ema: Optional[float] = None
+        self._last_blur_d_scale: float = 1.0
         self._last_overlay_ctx: Optional[dict] = None
 
     @staticmethod
@@ -356,6 +358,8 @@ class LaneController:
         self._fallback_lock_frames = 0
         self._wall_fallback_hold_frames = 0
         self._low_walls_streak = 0
+        self._sharpness_ema = None
+        self._last_blur_d_scale = 1.0
         self._last_valid_wheel_age = 999
 
     def _resolve_polarity(self, bev_lab: np.ndarray) -> str:
@@ -518,6 +522,19 @@ class LaneController:
 
         # 2. LAB Filtering & Primary Road Corridor (+ walls mask for black_on_white raycast)
         bev_lab = cv2.cvtColor(bev, cv2.COLOR_BGR2LAB)
+        bev_gray = cv2.cvtColor(bev, cv2.COLOR_BGR2GRAY)
+        lap_var = float(cv2.Laplacian(bev_gray, cv2.CV_64F).var())
+        if self._sharpness_ema is None:
+            if lap_var >= 20.0:
+                self._sharpness_ema = lap_var
+            blur_ratio = 1.0
+        else:
+            blur_ratio = lap_var / max(self._sharpness_ema, 1.0)
+            if lap_var >= 0.65 * self._sharpness_ema:
+                self._sharpness_ema = 0.04 * lap_var + 0.96 * self._sharpness_ema
+        d_scale = float(np.clip((blur_ratio - 0.55) / 0.20, 0.0, 1.0))
+        is_blurry = blur_ratio < 0.72
+        self._last_blur_d_scale = d_scale
         bev_mask, asphalt_corridor, raw_corridor, walls_mask = self._lab_masks(bev_lab)
 
         # 3. Continuous Spatial/Temporal Edge Tracking + Bidirectional Dash Fusion
@@ -688,7 +705,7 @@ class LaneController:
                 and abs(ec_angle_deg) >= 38.0
                 and (ec_angle_deg * hold_turn) > 0.0
             )
-            if has_dual_border_lock and not still_angled_into_hold_turn:
+            if has_dual_border_lock and not still_angled_into_hold_turn and not is_blurry:
                 self._wall_fallback_hold_frames = 0
             elif still_angled_into_hold_turn:
                 # Mirror d==0 slope guard: while centerline still angles >=38 deg into
@@ -740,7 +757,7 @@ class LaneController:
                 and abs(ec_angle_deg) >= 38.0
                 and (ec_angle_deg * hold_turn) > 0.0
             )
-            if has_dual_border_lock and not still_angled_into_hold_turn:
+            if has_dual_border_lock and not still_angled_into_hold_turn and not is_blurry:
                 self._wall_fallback_hold_frames = 0
             elif still_angled_into_hold_turn:
                 # Dual/edge-center Hold while centerline still angles >=38 deg into the turn:
@@ -940,7 +957,7 @@ class LaneController:
                 raw_wheel = float(np.clip(self._last_valid_wheel, 0.0, 100.0))
             else:
                 pp_wheel = self._compute_pure_pursuit_wheel(target_x, la_y)
-                d_term = float(np.clip(self.cfg.kd_cte * d_cte, -14.0, 14.0))
+                d_term = float(np.clip(self.cfg.kd_cte * d_cte, -14.0, 14.0)) * d_scale
                 bumper_offset = self._compute_virtual_bumper_offset(bw, bh, edge_conf)
                 self._last_bumper_offset = bumper_offset
 

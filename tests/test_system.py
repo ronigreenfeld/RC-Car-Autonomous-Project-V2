@@ -1870,6 +1870,70 @@ class TestWebAPI(unittest.TestCase):
             pol_wd = ctrl_wd._resolve_polarity(warm_wood)
         self.assertNotEqual(pol_wd, "black_on_pink")
 
+    def test_adaptive_blur_gate_keeps_sharp_frames_and_damps_dterm_on_blur(self) -> None:
+        """Sharp frames keep d_scale == 1.0 while a Gaussian-blurred frame drops d_scale and damps D-term."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+        ctrl._active_polarity = "black_on_pink"
+        ctrl._detected_polarity = "black_on_pink"
+
+        # Build a sharp pink frame with crisp dark dashes/borders so LapVar is high
+        sharp = np.full((360, 640, 3), (145, 92, 185), dtype=np.uint8)
+        for y in range(225, 345, 18):
+            cv2.rectangle(sharp, (310, y), (330, y + 8), (20, 18, 22), -1)
+        cv2.line(sharp, (180, 355), (250, 220), (20, 18, 22), 5)
+        cv2.line(sharp, (460, 355), (390, 220), (20, 18, 22), 5)
+
+        # Warm up sharpness baseline on sharp frames -> d_scale stays 1.0
+        for _ in range(5):
+            ctrl.process_frame(sharp, dt=0.04, draw_overlay=False)
+        self.assertAlmostEqual(ctrl._last_blur_d_scale, 1.0, places=4)
+        baseline_ema = float(ctrl._sharpness_ema)
+
+        # Strong Gaussian blur -> d_scale drops near 0 and baseline does NOT collapse
+        blurred = cv2.GaussianBlur(sharp, (11, 11), 3.0)
+        ctrl.process_frame(blurred, dt=0.04, draw_overlay=False)
+        self.assertLess(ctrl._last_blur_d_scale, 0.25)
+        self.assertAlmostEqual(float(ctrl._sharpness_ema), baseline_ema, places=4)
+
+    def test_blurry_frame_d0_blocks_premature_wall_hold_release(self) -> None:
+        """A blurred frame with d == 0 and L/R = 1/1 does NOT prematurely release an active Wall-Hold."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+        ctrl._active_polarity = "black_on_pink"
+        ctrl._detected_polarity = "black_on_pink"
+
+        sharp = np.full((360, 640, 3), (145, 92, 185), dtype=np.uint8)
+        for y in range(225, 345, 18):
+            cv2.rectangle(sharp, (310, y), (330, y + 8), (20, 18, 22), -1)
+        cv2.line(sharp, (180, 355), (250, 220), (20, 18, 22), 5)
+        cv2.line(sharp, (460, 355), (390, 220), (20, 18, 22), 5)
+        for _ in range(3):
+            ctrl.process_frame(sharp, dt=0.04, draw_overlay=False)
+        self.assertIsNotNone(ctrl._sharpness_ema)
+
+        # Enter active right Wall-Hold and feed a blurred frame with d=0 and straightened L/R=1/1
+        ctrl._last_valid_wheel = 96.0
+        ctrl._smooth_wheel = 96.0
+        ctrl._wall_fallback_hold_frames = 8
+        ys = np.linspace(210.0, 120.0, 8)
+        l_str = [(140.0, float(y)) for y in ys]
+        r_str = [(260.0, float(y)) for y in ys]
+        ec_str = [(200.0, float(y)) for y in ys]
+        ctrl._extract_corridor_edges = lambda *a, **kw: (ec_str, l_str, r_str, 0.85, 120.0)
+        ctrl._chain_bev_dashes = lambda *a, **kw: []
+
+        blurred = cv2.GaussianBlur(sharp, (11, 11), 3.0)
+        res_blur = ctrl.process_frame(blurred, dt=0.04, draw_overlay=False)
+        self.assertFalse(res_blur.track_lost)
+        self.assertEqual(ctrl._wall_fallback_hold_frames, 9)
+        self.assertAlmostEqual(res_blur.wheel, 96.0, places=1)
+
+        # Once sharp returns, straightened L/R=1/1 releases Hold cleanly
+        res_sharp = ctrl.process_frame(sharp, dt=0.04, draw_overlay=False)
+        self.assertFalse(res_sharp.track_lost)
+        self.assertEqual(ctrl._wall_fallback_hold_frames, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

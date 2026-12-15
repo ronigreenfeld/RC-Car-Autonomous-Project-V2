@@ -175,14 +175,43 @@ class RealisticTrackEnvironment:
         glare: bool = False,
         px_per_meter: float = 500.0,
         live_vision_cfg: Optional[VisionConfig] = None,
+        lighting: str = "normal",
+        fault_profile: str = "none",
+        seed: int = 42,
     ) -> None:
         self.theme = theme
         self.direction = direction.lower()
         self.glare = glare
+        self.lighting = str(lighting).lower()
+        self.fault_profile = str(fault_profile).lower()
+        self.seed = int(seed)
+        if self.lighting not in ("normal", "dim", "uneven"):
+            raise ValueError(f"Unsupported lighting profile: {lighting}")
+        if self.fault_profile not in ("none", "standard"):
+            raise ValueError(f"Unsupported fault profile: {fault_profile}")
         self.px_per_meter = float(px_per_meter)
         self.fpv_width = 640
         self.fpv_height = 360
         self.horizon_y = int(round(0.56 * self.fpv_height))  # 202 px
+
+        # Deterministic optical & fault-injection state (isolated RNG, never touches global state)
+        self._rng = np.random.default_rng(self.seed)
+        self._frame_idx: int = 0
+        self._ae_gain: float = 1.0
+        self._pitch_deg: float = 0.0
+        self._blur_remaining: int = 0
+        self._next_blur_frame: int = int(self._rng.integers(70, 125))
+        self._next_flicker_frame: int = int(self._rng.integers(60, 110))
+        self._noise_remaining: int = 0
+        self._noise_side: int = -1
+        self._next_noise_frame: int = int(self._rng.integers(55, 100))
+        self.last_fault_flags: dict[str, bool | float] = {
+            "blur": False,
+            "flicker": False,
+            "edge_noise": False,
+            "pitch_deg": 0.0,
+            "ae_gain": 1.0,
+        }
 
         # Physical lane width: 17.2 cm -> half_w = 8.6 cm -> 75.7 px in BEV (matches 76.0 px live)
         self.lane_width_m = 0.172
@@ -329,7 +358,122 @@ class RealisticTrackEnvironment:
                 p1 = tuple(np.round(pts[(i + 1) % n]).astype(int))
                 cv2.line(img, p0, p1, border_col, 3, cv2.LINE_AA)
 
+        if self.lighting == "uneven":
+            img = self._apply_uneven_world_lighting(img)
+
         return img
+
+    def _apply_uneven_world_lighting(self, img: np.ndarray) -> np.ndarray:
+        """Bake deterministic room spatial gradient, dim U-turn shadow, and soft glare patch onto map."""
+        h, w = img.shape[:2]
+        xs = np.linspace(0.0, w / self.px_per_meter, w, dtype=np.float32)[None, :]
+        ys = np.linspace(0.0, h / self.px_per_meter, h, dtype=np.float32)[:, None]
+
+        # 1. Gentle left-to-right room illumination gradient (1.03 on left straight -> 0.80 on right U-turns)
+        grad = 1.03 - 0.23 * np.clip((xs - 0.56) / 1.48, 0.0, 1.0)
+
+        # 2. Fixed world-space dim corner shadow around top-right U-turn (1.72m, 0.75m)
+        d2_shadow = (xs - 1.72) ** 2 + (ys - 0.75) ** 2
+        shadow = 1.0 - 0.26 * np.exp(-d2_shadow / (2.0 * 0.34 ** 2))
+
+        # 3. Soft overhead specular highlight patch near inner straight (1.16m, 1.40m)
+        d2_glare = (xs - 1.16) ** 2 + (ys - 1.40) ** 2
+        glare_bump = 28.0 * np.exp(-d2_glare / (2.0 * 0.22 ** 2))
+
+        lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB).astype(np.float32)
+        lab[:, :, 0] = np.clip(lab[:, :, 0] * grad * shadow + glare_bump, 0.0, 255.0)
+        # Mild chroma desaturation under the specular highlight patch
+        glare_desat = 1.0 - 0.25 * np.exp(-d2_glare / (2.0 * 0.22 ** 2))
+        lab[:, :, 1] = np.clip(128.0 + (lab[:, :, 1] - 128.0) * glare_desat, 0.0, 255.0)
+        lab[:, :, 2] = np.clip(128.0 + (lab[:, :, 2] - 128.0) * glare_desat, 0.0, 255.0)
+        return cv2.cvtColor(lab.astype(np.uint8), cv2.COLOR_LAB2BGR)
+
+    def _apply_lighting_profile(self, fpv: np.ndarray, dt: float = 0.04) -> np.ndarray:
+        """Apply calibrated CIELAB dim or uneven (far-BEV chroma fade + AE lag) lighting."""
+        if self.lighting == "normal":
+            self.last_fault_flags["ae_gain"] = 1.0
+            return fpv
+
+        ground = fpv[self.horizon_y:, :]
+        lab = cv2.cvtColor(ground, cv2.COLOR_BGR2LAB).astype(np.float32)
+
+        if self.lighting == "dim":
+            # Modeled on run_46/run_47: BEV L~85, pink A~141, A-B~17 (preserving proportional border contrast)
+            lab[:, :, 0] = np.clip(lab[:, :, 0] * 0.65, 0.0, 255.0)
+            lab[:, :, 1] = np.clip(128.0 + (lab[:, :, 1] - 128.0) * 0.28, 0.0, 255.0)
+            lab[:, :, 2] = np.clip(128.0 + (lab[:, :, 2] - 128.0) * 0.28, 0.0, 255.0)
+            self.last_fault_flags["ae_gain"] = 0.65
+        elif self.lighting == "uneven":
+            # Far-BEV chroma fade (grazing indoor light: top of ground desaturates toward run_48 A_top~138-140)
+            gh = lab.shape[0]
+            y_norm = np.linspace(0.0, 1.0, gh, dtype=np.float32)[:, None]  # 0=horizon (far), 1=bottom (near)
+            chroma_scale = 0.21 + 0.30 * (y_norm ** 1.3)
+            lab[:, :, 1] = np.clip(128.0 + (lab[:, :, 1] - 128.0) * chroma_scale, 0.0, 255.0)
+            lab[:, :, 2] = np.clip(128.0 + (lab[:, :, 2] - 128.0) * chroma_scale, 0.0, 255.0)
+
+            # Auto-Exposure (AE) Lag (~0.4s time constant at 25 FPS)
+            mean_l = float(np.mean(lab[:, :, 0]))
+            target_gain = float(np.clip(112.0 / max(40.0, mean_l), 0.78, 1.25))
+            alpha_ae = dt / (0.40 + dt)
+            self._ae_gain = (1.0 - alpha_ae) * self._ae_gain + alpha_ae * target_gain
+            lab[:, :, 0] = np.clip(lab[:, :, 0] * self._ae_gain, 0.0, 255.0)
+            self.last_fault_flags["ae_gain"] = float(self._ae_gain)
+
+        out = fpv.copy()
+        out[self.horizon_y:, :] = cv2.cvtColor(lab.astype(np.uint8), cv2.COLOR_LAB2BGR)
+        return out
+
+    def _apply_fault_injection(self, fpv: np.ndarray) -> np.ndarray:
+        """Apply deterministic vision faults modeled on run_45 blur, run_49 flicker, run_54 edge noise."""
+        blur_active = False
+        flicker_active = False
+        noise_active = False
+
+        if self.fault_profile == "standard":
+            out = fpv.copy()
+
+            # 1. Transient focus blur burst (5-8 frames, modeled on run_45)
+            if self._blur_remaining <= 0 and self._frame_idx >= self._next_blur_frame:
+                self._blur_remaining = int(self._rng.integers(5, 9))
+                self._next_blur_frame = self._frame_idx + int(self._rng.integers(110, 160))
+            if self._blur_remaining > 0:
+                out = cv2.GaussianBlur(out, (7, 7), 1.8)
+                self._blur_remaining -= 1
+                blur_active = True
+
+            # 2. Single-frame border contrast flicker (modeled on run_49 walls_px < 800 blips)
+            if self._frame_idx >= self._next_flicker_frame:
+                ground = out[self.horizon_y:, :].astype(np.float32)
+                mean_col = np.mean(ground, axis=(0, 1), keepdims=True)
+                out[self.horizon_y:, :] = np.clip(0.42 * ground + 0.58 * mean_col, 0.0, 255.0).astype(np.uint8)
+                self._next_flicker_frame = self._frame_idx + int(self._rng.integers(95, 140))
+                flicker_active = True
+
+            # 3. Top-edge spurious 2-blob dash noise (1-2 frames, modeled on run_54 f=949)
+            if self._noise_remaining <= 0 and self._frame_idx >= self._next_noise_frame:
+                self._noise_remaining = int(self._rng.integers(1, 3))
+                self._noise_side = -1 if int(self._rng.integers(0, 2)) == 0 else 1
+                self._next_noise_frame = self._frame_idx + int(self._rng.integers(85, 130))
+            if self._noise_remaining > 0:
+                # Inject 2 small high-contrast blobs near extreme top-left or top-right BEV margin
+                blob_col = (18, 16, 20)
+                bx = 28 if self._noise_side < 0 else (self.fpv_width - 28)
+                by1 = self.horizon_y + 18
+                by2 = self.horizon_y + 30
+                cv2.ellipse(out, (bx, by1), (4, 2), 0, 0, 360, blob_col, -1)
+                cv2.ellipse(out, (bx + self._noise_side * 4, by2), (4, 2), 0, 0, 360, blob_col, -1)
+                self._noise_remaining -= 1
+                noise_active = True
+
+            self.last_fault_flags["blur"] = blur_active
+            self.last_fault_flags["flicker"] = flicker_active
+            self.last_fault_flags["edge_noise"] = noise_active
+            return out
+
+        self.last_fault_flags["blur"] = False
+        self.last_fault_flags["flicker"] = False
+        self.last_fault_flags["edge_noise"] = False
+        return fpv
 
     def spawn_pose(self) -> tuple[float, float, float]:
         """Return initial (x_m, y_m, theta_rad) on the start straight."""
@@ -338,7 +482,9 @@ class RealisticTrackEnvironment:
         theta = math.atan2(float(ny - sy), float(nx - sx))
         return float(sx) / self.px_per_meter, float(sy) / self.px_per_meter, theta
 
-    def _ground_to_fpv_homography(self, x: float, y: float, theta: float) -> np.ndarray:
+    def _ground_to_fpv_homography(
+        self, x: float, y: float, theta: float, pitch_deg: float = 0.0
+    ) -> np.ndarray:
         """Compute exact ground-plane -> 640x360 FPV homography matching VisionConfig.for_live_camera()."""
         vcfg = self._vcfg
         pw, ph = float(self.fpv_width), float(self.fpv_height)
@@ -369,8 +515,9 @@ class RealisticTrackEnvironment:
             _world_pt(d_bot, -half_w_m),
         ])
 
-        top_y = vcfg.ipm_top_y_ratio * ph
-        bot_y = vcfg.ipm_bot_y_ratio * ph
+        dy_pitch = float(pitch_deg) * (ph / 45.0)
+        top_y = vcfg.ipm_top_y_ratio * ph + dy_pitch
+        bot_y = vcfg.ipm_bot_y_ratio * ph + dy_pitch
         top_cx = vcfg.ipm_top_cx_ratio * pw
         bot_cx = vcfg.ipm_bot_cx_ratio * pw
         dst_fpv = np.float32([
@@ -383,7 +530,16 @@ class RealisticTrackEnvironment:
 
     def render_fpv(self, x: float, y: float, theta: float) -> np.ndarray:
         """Render a 640x360 FPV frame with exact live IPM geometry & room clutter above horizon."""
-        H = self._ground_to_fpv_homography(x, y, theta)
+        pitch_deg = 0.0
+        if self.fault_profile == "standard":
+            # Mild camera pitch micro-jitter (+-1.0 deg AR(1) optical vibration; car physics untouched)
+            self._pitch_deg = float(
+                np.clip(0.75 * self._pitch_deg + self._rng.normal(0.0, 0.35), -1.0, 1.0)
+            )
+            pitch_deg = self._pitch_deg
+        self.last_fault_flags["pitch_deg"] = pitch_deg
+
+        H = self._ground_to_fpv_homography(x, y, theta, pitch_deg=pitch_deg)
         border_bgr = (76, 101, 124) if self.theme == "pink_realistic" else (92, 98, 95)
         fpv = cv2.warpPerspective(
             self.map_img,
@@ -406,11 +562,18 @@ class RealisticTrackEnvironment:
                 255,
             ).astype(np.uint8)
 
+        # Apply calibrated lighting profile (normal=no-op, dim, or uneven+AE lag)
+        fpv = self._apply_lighting_profile(fpv, dt=0.04)
+
         # Yaw-scrolling panoramic room/lab clutter above horizon (y < 0.56)
         pano_w = self._pano.shape[1]
         shift = int(((theta % (2.0 * math.pi)) / (2.0 * math.pi)) * pano_w)
         rolled = np.roll(self._pano, -shift, axis=1)
         fpv[:self.horizon_y, :] = rolled[:, :self.fpv_width]
+
+        # Apply deterministic optical fault injection (none=no-op, standard=blur/flicker/edge-noise)
+        fpv = self._apply_fault_injection(fpv)
+        self._frame_idx += 1
         return fpv
 
     def render_virtual_a4_frame(self) -> np.ndarray:

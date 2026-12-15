@@ -58,6 +58,9 @@ def _create_sim_session(
     steer_noise: float = 0.0,
     speed_cap: float = 16.0,
     use_calibration: Optional[str] = None,
+    lighting: str = "normal",
+    fault_profile: str = "none",
+    seed: int = 42,
 ) -> dict:
     """Create a completely isolated simulator session (legacy 1-3 or realistic 4-5).
 
@@ -108,6 +111,9 @@ def _create_sim_session(
         direction=direction,
         glare=glare,
         live_vision_cfg=vcfg,
+        lighting=lighting,
+        fault_profile=fault_profile,
+        seed=seed,
     )
     sx, sy, stheta = env_r.spawn_pose()
     name_tag = "4: Pink" if track == "pink_realistic" else "5: White"
@@ -479,6 +485,9 @@ def run_realistic_simulation(
     target_laps: Optional[int] = None,
     playback_speed: float = 1.0,
     write_video: bool = True,
+    lighting: str = "normal",
+    fault_profile: str = "none",
+    seed: int = 42,
 ) -> dict[str, float | int]:
     """Run realistic 25 FPS Sim-to-Real benchmark directly against VisionConfig.for_live_camera()."""
     dt = 0.04  # fixed 25 FPS matching live RTSP stream
@@ -510,6 +519,9 @@ def run_realistic_simulation(
         direction=direction,
         glare=glare,
         live_vision_cfg=vcfg,
+        lighting=lighting,
+        fault_profile=fault_profile,
+        seed=seed,
     )
     sx, sy, stheta = env.spawn_pose()
     car = RealisticVehicle(x=sx, y=sy, theta=stheta, v=0.0, config=veh_cfg)
@@ -750,8 +762,27 @@ def main() -> None:
     parser.add_argument("--laps", type=int, default=None, help="Optional target lap count (realistic mode, e.g. --laps 20).")
     parser.add_argument("--speed-mult", type=float, default=1.0, help="GUI playback speed multiplier (default: 1.0 = real-time; press X for 2x).")
     parser.add_argument("--no-video", action="store_true", help="Skip MP4 writing in headless realistic benchmarks for faster multi-lap runs.")
+    parser.add_argument(
+        "--lighting",
+        choices=["normal", "dim", "uneven"],
+        default="normal",
+        help="Optical lighting profile in realistic mode (default: normal).",
+    )
+    parser.add_argument(
+        "--faults",
+        action="store_true",
+        help="Shorthand for --fault-profile standard (blur bursts, border flicker, edge noise, pitch jitter).",
+    )
+    parser.add_argument(
+        "--fault-profile",
+        choices=["none", "standard"],
+        default="none",
+        help="Deterministic vision fault injection profile in realistic mode (default: none).",
+    )
+    parser.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed for lighting/faults (default: 42).")
     args = parser.parse_args()
 
+    eff_faults = "standard" if args.faults else args.fault_profile
     is_realistic = args.realistic or args.track in ("pink_realistic", "white_realistic")
     if is_realistic:
         r_track = args.track if args.track in ("pink_realistic", "white_realistic") else "pink_realistic"
@@ -770,6 +801,9 @@ def main() -> None:
             target_laps=args.laps,
             playback_speed=args.speed_mult,
             write_video=not args.no_video,
+            lighting=args.lighting,
+            fault_profile=eff_faults,
+            seed=args.seed,
         )
     else:
         run_simulation(

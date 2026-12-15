@@ -1765,6 +1765,65 @@ class TestWebAPI(unittest.TestCase):
         self.assertEqual(r3.speed, 0.0)
         self.assertEqual(ctrl._low_walls_streak, 3)
 
+    def test_realistic_sim_lighting_profiles_deterministic_and_calibrated(self) -> None:
+        """Realistic simulator dim/uneven lighting profiles are deterministic and compress BEV L/A/B toward real room shifts."""
+        from src.realistic_sim import RealisticTrackEnvironment
+
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+
+        env_norm = RealisticTrackEnvironment(theme="pink_realistic", lighting="normal", seed=42, live_vision_cfg=cfg)
+        env_dim_a = RealisticTrackEnvironment(theme="pink_realistic", lighting="dim", seed=42, live_vision_cfg=cfg)
+        env_dim_b = RealisticTrackEnvironment(theme="pink_realistic", lighting="dim", seed=42, live_vision_cfg=cfg)
+        env_uneven = RealisticTrackEnvironment(theme="pink_realistic", lighting="uneven", seed=42, live_vision_cfg=cfg)
+
+        sx, sy, st = env_norm.spawn_pose()
+        f_norm = env_norm.render_fpv(sx, sy, st)
+        f_dim_a = env_dim_a.render_fpv(sx, sy, st)
+        f_dim_b = env_dim_b.render_fpv(sx, sy, st)
+        f_uneven = env_uneven.render_fpv(sx, sy, st)
+
+        # Deterministic with identical seed
+        self.assertTrue(np.array_equal(f_dim_a, f_dim_b))
+
+        # Calibrated BEV LAB shifts
+        v = ctrl._bev_valid_bool
+        lab_norm = cv2.cvtColor(cv2.warpPerspective(f_norm, ctrl._M, (cfg.bev_width, cfg.bev_height)), cv2.COLOR_BGR2LAB)
+        lab_dim = cv2.cvtColor(cv2.warpPerspective(f_dim_a, ctrl._M, (cfg.bev_width, cfg.bev_height)), cv2.COLOR_BGR2LAB)
+        lab_un = cv2.cvtColor(cv2.warpPerspective(f_uneven, ctrl._M, (cfg.bev_width, cfg.bev_height)), cv2.COLOR_BGR2LAB)
+
+        self.assertGreater(float(np.median(lab_norm[:, :, 0][v])), float(np.median(lab_dim[:, :, 0][v])) + 30.0)
+        self.assertLessEqual(float(np.median(lab_dim[:, :, 0][v])), 95.0)
+        self.assertGreaterEqual(float(np.median(lab_dim[:, :, 0][v])), 75.0)
+        self.assertLess(float(np.median(lab_un[:, :, 1][v])), float(np.median(lab_norm[:, :, 1][v])) - 20.0)
+
+    def test_realistic_sim_fault_injection_deterministic_and_bounded(self) -> None:
+        """Realistic simulator standard fault injection is deterministic per seed, triggers blur/flicker/noise, and keeps pitch within +-1 deg."""
+        from src.realistic_sim import RealisticTrackEnvironment
+
+        env1 = RealisticTrackEnvironment(theme="pink_realistic", fault_profile="standard", seed=42)
+        env2 = RealisticTrackEnvironment(theme="pink_realistic", fault_profile="standard", seed=42)
+        sx, sy, st = env1.spawn_pose()
+
+        seen = {"blur": False, "flicker": False, "edge_noise": False}
+        max_abs_pitch = 0.0
+        for i in range(140):
+            f1 = env1.render_fpv(sx, sy, st)
+            f2 = env2.render_fpv(sx, sy, st)
+            if i < 5:
+                self.assertTrue(np.array_equal(f1, f2))
+            flags = env1.last_fault_flags
+            seen["blur"] = seen["blur"] or bool(flags["blur"])
+            seen["flicker"] = seen["flicker"] or bool(flags["flicker"])
+            seen["edge_noise"] = seen["edge_noise"] or bool(flags["edge_noise"])
+            max_abs_pitch = max(max_abs_pitch, abs(float(flags["pitch_deg"])))
+
+        self.assertTrue(seen["blur"])
+        self.assertTrue(seen["flicker"])
+        self.assertTrue(seen["edge_noise"])
+        self.assertGreater(max_abs_pitch, 0.05)
+        self.assertLessEqual(max_abs_pitch, 1.0 + 1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()

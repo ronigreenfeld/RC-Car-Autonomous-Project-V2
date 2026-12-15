@@ -1934,6 +1934,30 @@ class TestWebAPI(unittest.TestCase):
         self.assertFalse(res_sharp.track_lost)
         self.assertEqual(ctrl._wall_fallback_hold_frames, 0)
 
+    def test_per_frame_border_swap_guard_rejects_right_landing_on_prev_left(self) -> None:
+        """Per-frame L<->R swap guard rejects a Right border candidate landing on previous frame's Left border (without 3 lost frames)."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+        bh, bw = cfg.bev_height, cfg.bev_width
+        # Establish valid previous left border at x=140, right border at x=260
+        ctrl._smooth_left_poly = (0.0, 0.0, 140.0)
+        ctrl._smooth_right_poly = (0.0, 0.0, 260.0)
+        ctrl._last_left_y_span = (220.0, 100.0)
+        ctrl._last_right_y_span = (220.0, 100.0)
+        ctrl._left_missed = 0
+        ctrl._right_missed = 0
+
+        # Simulate a frame where raycast returns right_pts landed at x=142 (on prev_left!)
+        ys = np.linspace(220.0, 100.0, 8)
+        swapped_r = [(142.0, float(y)) for y in ys]
+        ctrl._scan_continuous_edges = lambda *a, **kw: ([], swapped_r)
+
+        dummy_corr = np.full((bh, bw), 255, dtype=np.uint8)
+        ec, lc, rc, ecf, _ = ctrl._extract_corridor_edges(dummy_corr)
+        # Swapped right border must be dropped (not accepted as valid right poly)
+        self.assertIsNone(ctrl._smooth_right_poly)
+        self.assertEqual(len(rc), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

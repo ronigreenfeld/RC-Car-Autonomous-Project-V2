@@ -1619,11 +1619,17 @@ class LaneController:
             raw_corridor, rows, use_prior=True, walls_mask=walls_mask
         )
 
-        # --- Left border update with patience hysteresis & anti-swap guard ---
+        # --- Left border update with per-frame anti-swap lock & patience hysteresis ---
         if len(left_pts) >= 4:
-            self._left_missed = 0
-            self._smooth_left_poly = self._fit_edge_poly(left_pts, prev_left)
-            self._last_left_y_span = (left_pts[0][1], left_pts[-1][1])
+            if self._is_border_swap(left_pts, prev_right, is_left=True):
+                left_pts = []
+                self._smooth_left_poly = None
+                self._last_left_y_span = None
+                self._left_missed = self.cfg.edge_reacquire_patience + 1
+            else:
+                self._left_missed = 0
+                self._smooth_left_poly = self._fit_edge_poly(left_pts, prev_left)
+                self._last_left_y_span = (left_pts[0][1], left_pts[-1][1])
         else:
             self._left_missed += 1
             if prev_left is not None and self._left_missed <= self.cfg.edge_reacquire_patience:
@@ -1643,11 +1649,17 @@ class LaneController:
                     self._smooth_left_poly = None
                     self._last_left_y_span = None
 
-        # --- Right border update with patience hysteresis & anti-swap guard ---
+        # --- Right border update with per-frame anti-swap lock & patience hysteresis ---
         if len(right_pts) >= 4:
-            self._right_missed = 0
-            self._smooth_right_poly = self._fit_edge_poly(right_pts, prev_right)
-            self._last_right_y_span = (right_pts[0][1], right_pts[-1][1])
+            if self._is_border_swap(right_pts, prev_left, is_left=False):
+                right_pts = []
+                self._smooth_right_poly = None
+                self._last_right_y_span = None
+                self._right_missed = self.cfg.edge_reacquire_patience + 1
+            else:
+                self._right_missed = 0
+                self._smooth_right_poly = self._fit_edge_poly(right_pts, prev_right)
+                self._last_right_y_span = (right_pts[0][1], right_pts[-1][1])
         else:
             self._right_missed += 1
             if prev_right is not None and self._right_missed <= self.cfg.edge_reacquire_patience:

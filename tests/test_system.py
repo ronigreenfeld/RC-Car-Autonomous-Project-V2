@@ -1824,6 +1824,52 @@ class TestWebAPI(unittest.TestCase):
         self.assertGreater(max_abs_pitch, 0.05)
         self.assertLessEqual(max_abs_pitch, 1.0 + 1e-6)
 
+    def test_resolve_polarity_cold_start_dim_pink_locks_black_on_pink(self) -> None:
+        """Cold-start in auto polarity on a dim/grazing pink mat (L=85, A=139, A-B=14) locks black_on_pink."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+        bh, bw = cfg.bev_height, cfg.bev_width
+        dim_pink_lab = np.zeros((bh, bw, 3), dtype=np.uint8)
+        dim_pink_lab[:, :, 0] = 85
+        dim_pink_lab[:, :, 1] = 139
+        dim_pink_lab[:, :, 2] = 125  # A - B = 14
+        dim_pink_lab[:, 196:204, 0] = 35  # non-blank dark stroke so std(L) >= 4
+
+        pol = ""
+        for _ in range(4):
+            pol = ctrl._resolve_polarity(dim_pink_lab)
+        self.assertEqual(pol, "black_on_pink")
+        self.assertEqual(ctrl._detected_polarity, "black_on_pink")
+
+    def test_resolve_polarity_cold_start_dim_white_and_warm_wood_never_lock_pink(self) -> None:
+        """Cold-start in auto polarity on dim white (L=95, A=128, B=128) and warm wood (L=90, A=135, B=140) never locks black_on_pink."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        bh, bw = cfg.bev_height, cfg.bev_width
+
+        # 1. Dim neutral white mat (A=128, B=128 -> A-B=0)
+        ctrl_w = LaneController(cfg)
+        dim_white = np.zeros((bh, bw, 3), dtype=np.uint8)
+        dim_white[:, :, 0] = 95
+        dim_white[:, :, 1] = 128
+        dim_white[:, :, 2] = 128
+        dim_white[:, 196:204, 0] = 30
+        pol_w = ""
+        for _ in range(4):
+            pol_w = ctrl_w._resolve_polarity(dim_white)
+        self.assertNotEqual(pol_w, "black_on_pink")
+
+        # 2. Warm wood floor (L=90, A=135, B=140 -> A-B=-5)
+        ctrl_wd = LaneController(cfg)
+        warm_wood = np.zeros((bh, bw, 3), dtype=np.uint8)
+        warm_wood[:, :, 0] = 90
+        warm_wood[:, :, 1] = 135
+        warm_wood[:, :, 2] = 140
+        warm_wood[:, 196:204, 0] = 30
+        pol_wd = ""
+        for _ in range(4):
+            pol_wd = ctrl_wd._resolve_polarity(warm_wood)
+        self.assertNotEqual(pol_wd, "black_on_pink")
+
 
 if __name__ == "__main__":
     unittest.main()

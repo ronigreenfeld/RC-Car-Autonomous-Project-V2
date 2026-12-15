@@ -388,8 +388,17 @@ class LaneController:
         roi_b = bev_lab[:, :, 2][roi_slice][roi_valid].astype(np.int16)
         med_l = float(np.median(roi_l))
 
-        # Pink/magenta mat has strong positive Lab A (>=145) and A - B >= 20
-        pink_frac = float(np.mean((roi_a >= 145) & ((roi_a - roi_b) >= 20) & (roi_l >= 55)))
+        # Illumination-adaptive pink/magenta vote aligned with _lab_masks() so dim/grazing
+        # pink mats (L~85, A~138-141, A-B~14-17) cold-start cleanly into black_on_pink while
+        # neutral white (A~128, A-B~0) and warm wood/floor (A<=135, A-B<=2) never vote pink.
+        l_ref = float(np.percentile(roi_l, 75))
+        scale = float(np.clip((l_ref - 55.0) / (130.0 - 55.0), 0.0, 1.0))
+        pink_a_min = int(round(133.0 + 3.0 * scale))
+        pink_ab_min = int(round(10.0 + 3.0 * scale))
+        pink_l_min = int(round(38.0 + 17.0 * scale))
+        pink_frac = float(
+            np.mean((roi_a >= pink_a_min) & ((roi_a - roi_b) >= pink_ab_min) & (roi_l >= pink_l_min))
+        )
         if pink_frac >= 0.18:
             vote = "black_on_pink"
         elif self._detected_polarity == "black_on_pink":

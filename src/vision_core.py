@@ -99,6 +99,7 @@ class VisionConfig:
     edge_lane_conf_thresh: float = 0.70
     steer_gain: float = 1.28
     progressive_steer_alpha: float = 0.0  # >0 enables C1 quadratic boost above |steer_norm|=0.50
+    pp_center_soft_gain: float = 1.0  # (0, 1]; smooth C1 center-softening on pp_wheel (1.0 = disabled; 0.70 in live profile)
     kd_cte: float = 6.5
     near_centering_gain: float = 0.08
     near_centering_max_pct: float = 8.0
@@ -220,6 +221,7 @@ class VisionConfig:
             sharp_turn_lookahead_ratio=0.25,
             steer_gain=1.25,
             progressive_steer_alpha=3.0,
+            pp_center_soft_gain=0.70,
             recovery_speed=0.0,
             lock_white_polarity=True,
             bumper_margin_pct=0.62,
@@ -956,7 +958,9 @@ class LaneController:
                 self._last_bumper_offset = 0.0
                 raw_wheel = float(np.clip(self._last_valid_wheel, 0.0, 100.0))
             else:
-                pp_wheel = self._compute_pure_pursuit_wheel(target_x, la_y)
+                pp_wheel = self._apply_pp_center_softening(
+                    self._compute_pure_pursuit_wheel(target_x, la_y)
+                )
                 d_term = float(np.clip(self.cfg.kd_cte * d_cte, -14.0, 14.0)) * d_scale
                 bumper_offset = self._compute_virtual_bumper_offset(bw, bh, edge_conf)
                 self._last_bumper_offset = bumper_offset
@@ -2122,6 +2126,20 @@ class LaneController:
         if abs(wheel - 50.0) < self.cfg.steering_deadband_pct:
             return 50.0
         return wheel
+
+    def _apply_pp_center_softening(self, pp_wheel: float) -> float:
+        """Localized C1 smoothstep center-softening (|u| < 0.35) preserving exact 1.0x turn-in."""
+        c = float(np.clip(self.cfg.pp_center_soft_gain, 1e-3, 1.0))
+        if c >= 1.0:
+            return pp_wheel
+        u = (pp_wheel - 50.0) / 50.0
+        au = abs(u)
+        if au >= 0.35:
+            return pp_wheel
+        t = au / 0.35
+        s = t * t * (3.0 - 2.0 * t)
+        gain = c + (1.0 - c) * s
+        return float(np.clip(50.0 + 50.0 * (u * gain), 0.0, 100.0))
 
     def _compute_virtual_bumper_offset(
         self, bw: int, bh: int, edge_conf: float

@@ -622,7 +622,7 @@ class TestLaneController(unittest.TestCase):
         self.assertGreater(ctrl_flip._smooth_target_x, cfg.bev_width * 0.5)
         # Slews maximally toward right (+22% step limit from 15.0 -> 37.0) on the very first frame
         self.assertGreater(r_flip.wheel, 30.0)
-        self.assertGreater(ctrl_flip._last_valid_wheel, 55.0)
+        self.assertGreater(ctrl_flip._last_valid_wheel, 54.0)
 
     def test_live_white_polarity_lock_and_hold_expiry_recovery(self) -> None:
         cfg = VisionConfig.for_live_camera()
@@ -1981,6 +1981,35 @@ class TestWebAPI(unittest.TestCase):
         self.assertFalse(res.track_lost)
         self.assertEqual(ctrl._wall_fallback_hold_frames, 1)
         self.assertLess(res.wheel, 10.0)
+
+    def test_pp_center_softening_smoothly_damps_small_angles_and_preserves_endpoints(self) -> None:
+        """Localized C1 smoothstep center-softening damps |u|<0.35 and is exact 1.0x for |u|>=0.35."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        cfg.pp_center_soft_gain = 0.70
+        ctrl = LaneController(cfg)
+
+        # Endpoints, center, and turn-in zone (|u| >= 0.35 -> W <= 32.5 or W >= 67.5) map identically
+        for exact_w in (0.0, 20.0, 30.0, 32.5, 50.0, 67.5, 70.0, 80.0, 100.0):
+            self.assertAlmostEqual(ctrl._apply_pp_center_softening(exact_w), exact_w, places=6)
+
+        # Small deviations inside |u| < 0.35 are damped symmetrically and preserve sign
+        w_right = ctrl._apply_pp_center_softening(60.0)
+        w_left = ctrl._apply_pp_center_softening(40.0)
+        self.assertGreater(w_right, 50.0)
+        self.assertLess(w_right, 60.0)
+        self.assertAlmostEqual(w_right - 50.0, 50.0 - w_left, places=6)
+
+        # Monotonicity across [0, 100]
+        vals = [ctrl._apply_pp_center_softening(float(x)) for x in range(0, 101, 5)]
+        self.assertTrue(all(vals[i] < vals[i + 1] for i in range(len(vals) - 1)))
+
+    def test_pp_center_softening_gain_one_is_exact_noop(self) -> None:
+        """Setting pp_center_soft_gain=1.0 is an exact no-op."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        cfg.pp_center_soft_gain = 1.0
+        ctrl = LaneController(cfg)
+        for w in (0.0, 12.5, 37.3, 50.0, 62.7, 87.5, 100.0):
+            self.assertEqual(ctrl._apply_pp_center_softening(w), w)
 
 
 if __name__ == "__main__":

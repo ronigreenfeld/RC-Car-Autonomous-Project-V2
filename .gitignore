@@ -5,9 +5,11 @@ __pycache__/
 .venv/
 venv/
 
-# Large video binaries & generated run artifacts
+# Large video binaries, local data, profiles & generated run artifacts
 *.mp4
 *.avi
+data/
+profiles/
 runs/
 
 # Local hardware calibration utility (keep repo clean)

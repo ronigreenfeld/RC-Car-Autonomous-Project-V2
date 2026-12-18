@@ -1,0 +1,146 @@
+# System Architecture — Real-Time Autonomous RC Car
+
+This document describes the end-to-end architecture of the autonomous micro-RC driving system, covering real-time video ingestion, the 6-stage computer vision & Pure Pursuit control pipeline, the Wall-Hold safety state machine, hardware calibration, and the Sim-to-Real validation suite.
+
+---
+
+## 1. High-Level System Overview
+
+```mermaid
+flowchart LR
+    subgraph Hardware ["Physical WiFi FPV RC Car"]
+        CAM["Onboard FPV Camera<br/>640×360 @ 25 FPS (RTSP/H.264)"]
+        UDP["WiFi RC Chassis<br/>16-Byte UDP Control (40 Hz Heartbeat)"]
+    end
+
+    subgraph PC ["Host PC — FastAPI + OpenCV"]
+        VS["VideoStream<br/>FFmpeg yuv420p (nobuffer)"]
+        VC["AutonomousVisionController<br/>6-Stage Vision & Control (~4–7 ms)"]
+        CAL["Calibration Loader<br/>car_calibration.json (clamped)"]
+        APP["FastAPI Server (src/app.py)<br/>MJPEG Stream + 3-Tab Dashboard"]
+        CC["CarController<br/>Thread-Safe UDP + Watchdog"]
+    end
+
+    subgraph Sim ["Offline & Sim-to-Real Validation"]
+        LSIM["Legacy Simulator<br/>[1] Lab [2] Original [3] White"]
+        RSIM["Realistic Sim-to-Real<br/>[4] Pink [5] White (200 ms FIFO)"]
+        VID["Offline Replay<br/>run_video.py / Web Upload"]
+    end
+
+    CAM -->|RTSP TCP| VS
+    VS --> VC
+    CAL -.->|live profile + trim| VC
+    CAL -.->|servo trim| CC
+    VC -->|wheel%, speed%, overlay| APP
+    APP -->|UDP drive cmd| CC
+    CC -->|16-byte UDP| UDP
+
+    LSIM --> VC
+    RSIM --> VC
+    VID --> VC
+```
+
+### Key Runtime Characteristics
+- **Processing budget:** `~4–7 ms/frame` on CPU (`> 140 FPS` capacity vs. `25 FPS` camera rate).
+- **End-to-end live latency:** `~200 ms` (`~5` frames at `25 FPS`) dominated by camera H.264 encoding, RTSP transport, and servo actuation.
+- **Deterministic test isolation:** `tests/test_system.py`, `run_sim.py`, and `run_video.py` never load local `car_calibration.json` files on disk.
+
+---
+
+## 2. Six-Stage Vision & Control Pipeline (`src/vision_core.py`)
+
+```mermaid
+flowchart TD
+    S1["1. Input & Expanded IPM BEV<br/>640×360 FPV → 400×251 BEV (k=1.25, y_bot=0.96)<br/>+ eroded valid_bev_mask (excludes out-of-FOV triangles)"]
+    S2["2. Surface Polarity & CIELAB Masking<br/>white_on_dark | locked black_on_white | black_on_pink<br/>(A≥142, A-B≥16, L≥55) + 7×7 elliptical glare-crack closing"]
+    S3["3. Border Raycast & Forward Dash Chaining<br/>Dual-border raycast (walls_mask) + bottom-seed dash chaining<br/>(step-1 forward-only cy≤curr_y+2, _segment_crosses_wall)"]
+    S4["4. Trajectory Fitting & U-Turn Tangent Guard<br/>5-dash steering polynomial (raw 6+ for far braking)<br/>+ geometric unit tangent projection (y_span<24 & |dx|≥12)"]
+    S5["5. Clean 3-Layer Steering Controller<br/>Layer 1: Asymmetric Pure Pursuit + C¹ boost (α=3.0)<br/>Layer 2: CTE D-term (kd=6.5, ±14%)<br/>Layer 3: Lowest-row Virtual Bumper (0.85–0.96 bh, ±18%)"]
+    S6["6. Speed Planner & Wall-Hold Safety Machine<br/>Curvature/far-dx/steer-angle braking<br/>+ Unified Wall-Hold (40f/20f caps) & Frame-1 TRACK LOST"]
+
+    S1 --> S2 --> S3 --> S4 --> S5 --> S6
+```
+
+### Stage-by-Stage Summary
+1. **Expanded Metric BEV (`_warp_to_bev`):**
+   - Projects `640×360` FPV frames onto a calibrated `400×251` Bird's-Eye View (`k = 1.25` horizontal FOV expansion, `y_bot = 0.96` bottom extension, isotropic `1/880 m/px`) preserving the A4-calibrated `3.91×` perspective ratio.
+   - Warps an eroded `valid_bev_mask` (`7×7` kernel) and fills out-of-FOV triangles with median surface luminance before `MORPH_BLACKHAT(15, 15)` so black warp borders never create false dashes or walls.
+2. **Surface Polarity & Glare-Immune Classification (`_resolve_polarity`, `_lab_masks`):**
+   - Supports three track surfaces: `white_on_dark` (asphalt), `black_on_white` (white Bristol paper, locked once acquired in live mode via `lock_white_polarity=True`), and `black_on_pink` (pink vinyl mat, CIELAB `A >= 142`, `A - B >= 16`, `L >= 55`).
+   - Uses a `7×7` elliptical morphological closing (`cv2.MORPH_ELLIPSE`) **strictly for connected-component border vs. dash classification**, bridging fluorescent glare cracks in borders without altering un-closed pixel geometry for dash centroids or border edges.
+3. **Border Raycast & Forward-Only Dash Chaining (`_scan_bev_borders`, `_chain_bev_dashes`):**
+   - Dual-border raycasting scans outward from the lane seed on `walls_mask` with an arch-closing guard (`xr - xl < 35 px`) to prevent fake center points through horizontal U-turn walls.
+   - Dash chaining prioritizes bottom-most/closest seeds (`y - 0.15 * |x - bw/2|`), enforces forward-only step-1 progression (`cy <= curr_y + 2.0`), and rejects any hop crossing a black border (`_segment_crosses_wall`).
+4. **Steering Fit & Horizontal Tangent Guard:**
+   - Fits `poly_coeffs` to at most the **5 nearest dashes** (`max_poly_fit_dashes = 5`) so an upcoming opposite S/U bend does not flatten current-turn steering, while retaining raw dashes `6+` for early far-lookahead braking.
+   - When dashes lie nearly horizontal in tight hairpins (`y_span < 14 px`, or `<= 3` dashes with `y_span < 24 px`, or `has_arch_fold`), replaces ill-conditioned `x(y)` fitting with **geometric unit tangent projection** (guarded by `|dx| >= 12 px`).
+5. **Strict 3-Layer Steering Controller:**
+   - **Layer 1 — Asymmetric Physical Pure Pursuit:** Computes curvature from the true rear axle (`y_v = wheelbase_m + camera_blind_spot_m + dy_bev_m = 0.040 + 0.0755 + dy_bev_m`), maps curvature asymmetrically (`R_right = 0.125 m` vs. `R_left = 0.180 m`, `steer_gain = 1.25`), applies a $C^1$-smooth quadratic boost (`alpha = 3.0`) above `|s| = 0.50`, and uses an asymmetric lookahead EMA (`alpha_down = 0.80` fast corner attack, `alpha_up = 0.22` slow straight release).
+   - **Layer 2 — Derivative Damping (`kd_cte = 6.5`):** Clamped to `±14%` to damp oscillations on straights and corner exits.
+   - **Layer 3 — Lowest-Observed-Row Virtual Bumper:** Evaluates border proximity strictly on observed BEV rows (`y in [0.85·bh, 0.96·bh]`, zero downward extrapolation), applying up to `±18%` corrective nudge when encroaching past `bumper_margin_pct = 0.62`. Suppressed while Wall-Hold is active.
+6. **Speed Planner (`_compute_speed`):**
+   - Modulates normalized speed (`0.0–1.0`) from curvature, far-lookahead lateral offset, and sharp steering angle (`|wheel - 50| >= 30%` -> `min_speed`).
+   - In live mode (`src/app.py`), maps normalized speed onto `[live_corner_floor, LIVE_SPEED_CAP]` (default `14.0%–16.0%`), except `TRACK LOST` which unconditionally outputs `0.0%`.
+
+---
+
+## 3. Unified Wall-Hold & `TRACK LOST` Safety State Machine
+
+```mermaid
+stateDiagram-v2
+    [*] --> TrackLock: Valid dashes (d≥2) or dual borders
+
+    TrackLock --> WallHold: Sharp turn (|lastW-50|≥25%) AND<br/>(fallback OR weak single-feature d≤1 & L^R)
+    TrackLock --> TrackLost: Off-surface (pink_core<400 or<br/>white l_p75<110)
+
+    WallHold --> TrackLock: Confirmed re-acquisition<br/>(d≥2 OR dual borders L&R conf≥0.72)
+    WallHold --> WallHold: Hold lastW (suppress Bumper)<br/>count ≤ 40f (wall≥800px / ≥2 edges)<br/>OR count ≤ 20f (no clear wall)
+    WallHold --> TrackLost: Off-surface (Frame 1)<br/>OR Hold cap expired
+
+    TrackLost --> TrackLock: Surface & valid lock restored
+    TrackLost --> TrackLost: Hard motor stop (speed = 0.0%)
+```
+
+---
+
+## 4. Live Configuration Parameters (`VisionConfig.for_live_camera()`)
+
+| Parameter | Live Default | Simulator Legacy | Purpose |
+| :--- | :---: | :---: | :--- |
+| `bev_width × bev_height` | `400 × 251` | `320 × 220` | Expanded metric BEV (`k = 1.25`, `y_bot = 0.96`) |
+| `ipm_top_y / bot_y` | `0.60 / 0.96` | `0.44 / 0.90` | Live camera horizon vs. simulator horizon |
+| `ipm_top_cx / bot_cx` | `0.5137 / 0.4755` | `0.50 / 0.50` | A4-calibrated camera yaw alignment |
+| `bev_px_to_meters` | `1 / 880` | `1 / 880` | Isotropic metric BEV scale |
+| `wheelbase_m` | `0.040 m` | `0.000 m` | Rear-to-front axle distance (measured) |
+| `camera_blind_spot_m` | `0.0755 m` | `0.060 m` | Front axle to BEV bottom (`y = 0.96`) |
+| `min_turn_radius_right / left` | `0.125 / 0.180 m` | `0.125 / 0.125 m` | Physical `25 cm` R vs. `36 cm` L turning diameters |
+| `steer_gain / progressive_alpha` | `1.25 / 3.0` | `1.00 / 0.0` | Live Pure Pursuit gain + $C^1$ hairpin authority |
+| `lookahead (str / def / sharp)` | `0.60 / 0.38 / 0.25` | `0.60 / 0.44 / 0.35` | Adaptive BEV lookahead ratios |
+| `la_ema_alpha_down / up` | `0.80 / 0.22` | `0.25 / 0.25` | Fast corner attack / slow straight release |
+| `bumper_margin / max_steer` | `0.62 / 18.0%` | `0.56 / 18.0%` | Lowest-observed-row Virtual Bumper |
+| `wall_hold_max / border_max` | `20 / 40 frames` | `20 / 40 frames` | Blind turn-hold caps (`0.80 s` / `1.60 s`) |
+| `live_corner_floor / cap` | `14.0% / 16.0%` | N/A | Live motor stall floor & straight ceiling |
+
+---
+
+## 5. Hardware Calibration & Profile Architecture
+
+Per-car physical calibration is managed by `calibrate.py` and loaded centrally by `src/hardware/calibration.py` (`load_calibration()`):
+
+- **4 interactive modules:**
+  1. **Module 1:** Straight-line servo trim (`steering_trim_raw`, clamped `[-20, 20]`).
+  2. **Module 2:** Slow kinematic turning radii (`min_turn_radius_right_m`, `min_turn_radius_left_m`, clamped `[0.08, 0.50] m`) + optional fast-speed lateral slip diagnostic (`slip_*_pct`, metadata only).
+  3. **Module 3:** Full-right and full-left stall-threshold sweep (`live_corner_floor`, clamped `[9.0, 15.0]%`).
+  4. **Module 4:** A4 sheet IPM measurement at `y = 0.60` / `0.90` with perspective ratio sanity check (`2.5×–5.0×`) and visual BEV confirmation.
+- **Safety & isolation:** `car_calibration.json` and `car_profiles/` are `.gitignore`d so physical per-car values stay local. Startup logs in `src/app.py` print the active profile summary (`trim`, `R_right/R_left`, `floor`, `custom IPM`).
+
+---
+
+## 6. Sim-to-Real Validation Architecture
+
+| Mode | Tracks | Vehicle Model | Latency | Vision Profile |
+| :--- | :--- | :--- | :---: | :--- |
+| **Legacy Simulator** (`src/simulator.py`) | `[1] lab`, `[2] original`, `[3] white` | Symmetric bicycle | `0 ms` | `VisionConfig()` |
+| **Realistic Sim-to-Real** (`src/realistic_sim.py`) | `[4] pink_realistic`, `[5] white_realistic` (`CW` / `CCW`) | Asymmetric `RealisticVehicle` (`25/36 cm`, servo slew `0.20 s`, inertia) | `200 ms` (`5`-frame FIFO @ 25 FPS) | `VisionConfig.for_live_camera()` |
+
+Both realistic tracks share an identical C-shaped physical track layout with tight U-turns and closely spaced parallel return lanes so `black_on_pink` vs. `black_on_white` vision behavior can be compared cleanly in controlled A/B tests, backed by a Virtual A4 perspective verification test (`< 5%` scale error, `< 3%` parallelism error).

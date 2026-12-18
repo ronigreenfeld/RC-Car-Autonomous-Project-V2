@@ -119,6 +119,574 @@ class TestLaneController(unittest.TestCase):
         self.assertFalse(res_w.track_lost)
         self.assertAlmostEqual(res_w.wheel, 50.0, delta=10.0)
 
+    def test_corner_exit_boost_blocked_when_blind(self) -> None:
+        ctrl = LaneController(VisionConfig())
+        # Blind apex (far_dy < 30 px): must NOT get Corner-Exit Boost even when far_dx == 0
+        blind_spd = ctrl._compute_speed(wheel=10.0, curvature_a=0.0, far_dx=0.0, far_dy=15.0, fallback=False)
+        # Clear straight exit (far_dy >= 30 px, low slope & curvature): MUST get boost
+        exit_spd = ctrl._compute_speed(wheel=10.0, curvature_a=0.0, far_dx=4.0, far_dy=60.0, fallback=False)
+        # Fallback mode: always clamped to min_speed
+        fb_spd = ctrl._compute_speed(wheel=10.0, curvature_a=0.0, far_dx=0.0, far_dy=60.0, fallback=True)
+        self.assertGreater(exit_spd, blind_spd + 10.0)
+        self.assertEqual(fb_spd, ctrl.cfg.min_speed)
+
+    def test_corridor_jump_deadlock_recovery(self) -> None:
+        ctrl = LaneController(VisionConfig())
+        bh, bw = ctrl.cfg.bev_height, ctrl.cfg.bev_width
+        # Seed previous corridor centered at x=75 (left=15, right=135), half_width=55 -> jump thresh=74.25px
+        ctrl._prev_corridor_center_x = 75.0
+        ctrl._lane_half_width_ema = 55.0
+        ctrl._smooth_left_poly = (0.0, 0.0, 15.0)
+        ctrl._smooth_right_poly = (0.0, 0.0, 135.0)
+        ctrl._last_left_y_span = (228.0, 20.0)
+        ctrl._last_right_y_span = (228.0, 20.0)
+        # Shifted corridor centered at x=155 (left=95, right=215): delta=+80px > 74.25px, no border swap (95 < 135-32)
+        corridor = np.zeros((bh, bw), dtype=np.uint8)
+        corridor[:, 95:215] = 255
+        # Patience coast (3 frames) + first 2 jump strikes must keep old corridor center
+        for _ in range(ctrl.cfg.edge_reacquire_patience + 2):
+            ctrl._extract_corridor_edges(corridor, walls_mask=None)
+            self.assertLess(ctrl._prev_corridor_center_x, 90.0)
+        # 3rd consecutive same-direction jump breaks deadlock and accepts new center (~155)
+        ctrl._extract_corridor_edges(corridor, walls_mask=None)
+        self.assertGreater(ctrl._prev_corridor_center_x, 145.0)
+        self.assertEqual(ctrl._corridor_jump_strikes, 0)
+
+    def test_single_edge_raycast_cx_uses_half_width(self) -> None:
+        ctrl = LaneController(VisionConfig())
+        bh, bw = ctrl.cfg.bev_height, ctrl.cfg.bev_width
+        ctrl._lane_half_width_ema = 68.0
+        rows = np.linspace(int(bh * 0.95), int(bh * 0.10), 20, dtype=np.int32)
+        walls = np.zeros((bh, bw), dtype=np.uint8)
+        # Left border curves smoothly from x=60 at bottom (y=228) to x=190 at top (y=24)
+        # Right border exists only near bottom (y >= 160) at x=200, then exits frame
+        for y in range(bh):
+            xl = int(round(60.0 + (228.0 - y) * 0.65))
+            if 10 <= xl < bw - 10:
+                walls[y, max(0, xl - 2):min(bw, xl + 3)] = 255
+            if y >= 160:
+                walls[y, 198:203] = 255
+        left_pts, right_pts = ctrl._scan_continuous_edges(
+            np.zeros((bh, bw), dtype=np.uint8), rows, use_prior=False, walls_mask=walls
+        )
+        # Left border must continue tracking well above y=160 even after right border stops
+        self.assertGreater(len(left_pts), 12)
+        self.assertLess(min(p[1] for p in left_pts), 90.0)
+
+    def test_drive_transient_vs_sustained_oserror(self) -> None:
+        from src.hardware.car_control import CarController
+        from src.hardware.car_config import CarConfig
+
+        class _FlakySocket:
+            def __init__(self) -> None:
+                self.fail = True
+                self.sent: list[bytes] = []
+
+            def sendto(self, data: bytes, addr: tuple[str, int]) -> int:
+                if self.fail:
+                    raise OSError("transient WiFi blip")
+                self.sent.append(data)
+                return len(data)
+
+            def close(self) -> None:
+                pass
+
+        sock = _FlakySocket()
+        cfg = CarConfig(emergency_stop_repeats=1, emergency_stop_interval_s=0.0)
+        car = CarController(config=cfg, sock=sock)
+        # 4 transient errors (< 5 threshold) must be swallowed without raising
+        for _ in range(4):
+            car.drive(20.0, 60.0)
+        self.assertEqual(car._consecutive_send_errors, 4)
+        # A single successful send resets the counter to 0
+        sock.fail = False
+        car.drive(20.0, 60.0)
+        self.assertEqual(car._consecutive_send_errors, 0)
+        # 5 consecutive errors must trigger safe stop and raise OSError
+        sock.fail = True
+        for _ in range(4):
+            car.drive(20.0, 60.0)
+        with self.assertRaises(OSError):
+            car.drive(20.0, 60.0)
+        st = car.get_state()
+        self.assertEqual(st.throttle_pct, 0.0)
+        self.assertEqual(st.steering_pct, 50.0)
+
+    def test_horizontal_dashes_and_arch_closing_guards(self) -> None:
+        from src.hardware.car_config import CarConfig
+        from src.hardware.car_control import steering_pct_to_raw
+
+        # 1. Hardware steering_trim_raw shifts neutral cleanly while clamping 0% and 100%
+        cfg_trim = CarConfig(steering_raw_center=0x74, steering_trim_raw=-2)
+        self.assertEqual(steering_pct_to_raw(50.0, cfg_trim), 0x72)
+        self.assertEqual(steering_pct_to_raw(0.0, cfg_trim), 0x00)
+        self.assertEqual(steering_pct_to_raw(100.0, cfg_trim), 0xFF)
+
+        # 2. Directional horizontal dash chaining (no >90 deg fold-back) + y_span < 25 U-arch guard:
+        # 3 near-horizontal dashes must chain monotonically without folding back, and process_frame
+        # in an active right turn must steer RIGHT (not flip LEFT to -539px).
+        live_cfg = VisionConfig.for_live_camera()
+        ctrl = LaneController(live_cfg)
+        ctrl._active_polarity = "black_on_white"
+        ctrl._smooth_wheel = 90.0
+        ctrl._last_valid_wheel = 90.0
+        bh, bw = live_cfg.bev_height, live_cfg.bev_width
+        half_bw = bw // 2
+        bev_mask = np.zeros((bh, bw), dtype=np.uint8)
+        corridor = np.full((bh, bw), 255, dtype=np.uint8)
+        for dx_c, dy_c in ((half_bw - 125, bh - 22), (half_bw - 20, bh - 18), (half_bw + 80, bh - 20)):
+            cv2.circle(bev_mask, (dx_c, dy_c), 5, 255, -1)
+        chained = ctrl._chain_bev_dashes(bev_mask, corridor)
+        self.assertEqual(len(chained), 2)  # starts at (half_bw-20), steps one direction, rejects fold-back!
+
+        # 3. Arch-closing guard (xr - xl < 35 px): must NOT synthesize fake corridor center_pts
+        ctrl_arch = LaneController(live_cfg)
+        rows = np.linspace(int(bh * 0.95), int(bh * 0.10), 20, dtype=np.int32)
+        left_pts = [(80.0 + (228.0 - float(y)) * 0.70, float(y)) for y in rows[:10]]
+        right_pts = [(240.0 - (228.0 - float(y)) * 0.70, float(y)) for y in rows[:10]]
+        ctrl_arch._smooth_left_poly = ctrl_arch._fit_edge_poly(left_pts, None)
+        ctrl_arch._smooth_right_poly = ctrl_arch._fit_edge_poly(right_pts, None)
+        ctrl_arch._last_left_y_span = (left_pts[0][1], left_pts[-1][1])
+        ctrl_arch._last_right_y_span = (right_pts[0][1], right_pts[-1][1])
+        centers, _, _, _ = ctrl_arch._build_edge_curves_and_centers(left_pts, right_pts, rows, bh)
+        self.assertEqual(centers, [])
+
+        # 4. Asymmetric turning radii: identical lateral offset commands milder % on tight right (0.125m) than wide left (0.180m)
+        w_right = ctrl._compute_pure_pursuit_wheel(bw * 0.5 + 35.0, bh * 0.65)
+        w_left = ctrl._compute_pure_pursuit_wheel(bw * 0.5 - 35.0, bh * 0.65)
+        self.assertLess(w_right - 50.0, 50.0 - w_left)
+
+    def test_black_on_pink_polarity_and_off_mat_track_lost(self) -> None:
+        cfg = VisionConfig.for_live_camera()
+        ctrl = LaneController(cfg)
+
+        # 1. Synthetic pink mat (BGR=(155, 85, 175) -> Lab L~115, A~163, B~115) with black borders + dashes
+        pink_frame = np.full((360, 640, 3), (155, 85, 175), dtype=np.uint8)
+        # Draw perspective-converging black lane borders and centerline dashes in lower ROI
+        cv2.line(pink_frame, (150, 359), (265, 200), (20, 20, 20), 6)
+        cv2.line(pink_frame, (490, 359), (375, 200), (20, 20, 20), 6)
+        for y0, y1 in ((345, 325), (305, 288), (272, 258), (244, 232)):
+            cv2.line(pink_frame, (320, y0), (320, y1), (20, 20, 20), 5)
+
+        res = None
+        for _ in range(5):
+            res = ctrl.process_frame(pink_frame, draw_overlay=False)
+        self.assertIsNotNone(res)
+        self.assertEqual(ctrl._active_polarity, "black_on_pink")
+        self.assertEqual(ctrl._detected_polarity, "black_on_pink")
+        self.assertFalse(res.track_lost)
+        self.assertGreater(res.confidence, 0.4)
+        self.assertGreater(res.wheel, 35.0)
+        self.assertLess(res.wheel, 65.0)
+
+        # 2. Driving off the pink mat onto a warm wood table (BGR=(65, 100, 138)) must NOT
+        #    flip polarity to white_on_dark and MUST trigger TRACK LOST safely.
+        wood_frame = np.full((360, 640, 3), (65, 100, 138), dtype=np.uint8)
+        # Add mild wood grain variation so std(L) >= 4.0
+        for x in range(0, 640, 16):
+            cv2.line(wood_frame, (x, 0), (x, 359), (52, 85, 120), 3)
+
+        for _ in range(20):
+            res_off = ctrl.process_frame(wood_frame, draw_overlay=False)
+        self.assertEqual(ctrl._detected_polarity, "black_on_pink")
+        self.assertEqual(ctrl._active_polarity, "black_on_pink")
+        self.assertTrue(res_off.track_lost)
+        self.assertEqual(res_off.speed, cfg.recovery_speed)
+
+    def test_calibration_loader_clamping_profiles_and_isolation(self) -> None:
+        from src.hardware.calibration import (
+            CalibrationProfile,
+            apply_profile,
+            list_profiles,
+            load_calibration,
+            save_calibration,
+        )
+
+        with tempfile.TemporaryDirectory(prefix="rc_cal_test_") as tmp:
+            tmp_dir = Path(tmp)
+            cal_path = tmp_dir / "car_calibration.json"
+            prof_dir = tmp_dir / "car_profiles"
+
+            # 1. Missing file -> clean defaults
+            dflt = load_calibration(cal_path, enabled=True)
+            self.assertEqual(dflt.source, "defaults")
+            self.assertEqual(dflt.steering_trim_raw, -2)
+            self.assertAlmostEqual(dflt.min_turn_radius_right_m, 0.125, places=4)
+            self.assertAlmostEqual(dflt.min_turn_radius_left_m, 0.180, places=4)
+            self.assertAlmostEqual(dflt.live_corner_floor, 14.5, places=2)
+
+            # 2. Malformed JSON -> clean fallback to defaults
+            cal_path.write_text("{not valid json", encoding="utf-8")
+            bad = load_calibration(cal_path, enabled=True)
+            self.assertEqual(bad.source, "defaults")
+
+            # 3. Out-of-range values -> clamped to safe physical bounds
+            cal_path.write_text(
+                '{"profile_name": "extreme_car", "steering_trim_raw": 99, '
+                '"min_turn_radius_right_m": 0.01, "min_turn_radius_left_m": 9.9, '
+                '"live_corner_floor": 2.0, "use_custom_ipm": true, "ipm_top_cx_ratio": 0.99}',
+                encoding="utf-8",
+            )
+            clamped = load_calibration(cal_path, enabled=True)
+            self.assertEqual(clamped.profile_name, "extreme_car")
+            self.assertEqual(clamped.steering_trim_raw, 20)
+            self.assertAlmostEqual(clamped.min_turn_radius_right_m, 0.08, places=4)
+            self.assertAlmostEqual(clamped.min_turn_radius_left_m, 0.50, places=4)
+            self.assertAlmostEqual(clamped.live_corner_floor, 9.0, places=2)
+            self.assertAlmostEqual(clamped.ipm_top_cx_ratio, 0.65, places=4)
+
+            # 4. Save named profiles + list + apply switching
+            p_a = CalibrationProfile(profile_name="car_a", steering_trim_raw=-4, live_corner_floor=12.0)
+            p_b = CalibrationProfile(profile_name="car_b", steering_trim_raw=3, live_corner_floor=11.0)
+            save_calibration(p_a, path=cal_path, save_named=True, profiles_dir=prof_dir)
+            save_calibration(p_b, path=cal_path, save_named=True, profiles_dir=prof_dir)
+            self.assertEqual(list_profiles(prof_dir), ["car_a", "car_b"])
+            switched = apply_profile("car_a", active_path=cal_path, profiles_dir=prof_dir)
+            self.assertEqual(switched.profile_name, "car_a")
+            self.assertEqual(switched.steering_trim_raw, -4)
+            self.assertEqual(switched.to_car_config().steering_trim_raw, -4)
+
+            # 5. Test isolation: VisionConfig.for_live_camera() stays deterministic by default
+            #    and only applies calibration when explicitly passed.
+            v_default = VisionConfig.for_live_camera()
+            self.assertAlmostEqual(v_default.min_turn_radius_right_m, 0.125, places=4)
+            v_cal = VisionConfig.for_live_camera(calibration=clamped)
+            self.assertAlmostEqual(v_cal.min_turn_radius_right_m, 0.08, places=4)
+            self.assertAlmostEqual(v_cal.ipm_top_cx_ratio, 0.65, places=4)
+
+    def test_two_speed_lateral_slip_preserves_kinematic_radii(self) -> None:
+        from unittest.mock import patch
+        import calibrate
+        from src.hardware.calibration import CalibrationProfile, load_calibration, save_calibration
+
+        # 1. Verify slip math & verdict bands (<10%, 10-15%, >15%)
+        self.assertAlmostEqual(calibrate.compute_slip_pct(25.0, 27.0), 8.0, places=3)
+        self.assertAlmostEqual(calibrate.compute_slip_pct(36.0, 40.5), 12.5, places=3)
+        self.assertAlmostEqual(calibrate.compute_slip_pct(25.0, 30.0), 20.0, places=3)
+        self.assertIn("Good grip", calibrate.format_slip_verdict("RIGHT", 8.0))
+        self.assertIn("Mild understeer", calibrate.format_slip_verdict("LEFT", 12.5))
+        self.assertIn("Significant slip", calibrate.format_slip_verdict("RIGHT", 20.0))
+
+        # 2. Run Module 2 with fast slipped diameters (30cm / 40.5cm) -> must NOT overwrite slow radii (25cm / 36cm)
+        answers = iter(["12.5", "", "25.0", "", "36.0", "y", "17.0", "", "30.0", "", "40.5"])
+        with patch("builtins.input", side_effect=lambda _prompt="": next(answers)):
+            updated = calibrate.run_module_2_radii(CalibrationProfile(profile_name="slip_car"), dry_run=True)
+
+        self.assertAlmostEqual(updated.min_turn_radius_right_m, 0.125, places=4)
+        self.assertAlmostEqual(updated.min_turn_radius_left_m, 0.180, places=4)
+        self.assertAlmostEqual(updated.slip_right_pct, 20.0, places=2)
+        self.assertAlmostEqual(updated.slip_left_pct, 12.5, places=2)
+        self.assertAlmostEqual(updated.slip_test_throttle_pct, 17.0, places=2)
+
+        # 3. JSON round-trip keeps metadata informational and Pure Pursuit radii strictly kinematic
+        with tempfile.TemporaryDirectory(prefix="rc_slip_test_") as tmp:
+            p = Path(tmp) / "car_calibration.json"
+            save_calibration(updated, path=p, save_named=False)
+            loaded = load_calibration(p, enabled=True)
+            self.assertAlmostEqual(loaded.min_turn_radius_right_m, 0.125, places=4)
+            self.assertAlmostEqual(loaded.min_turn_radius_left_m, 0.180, places=4)
+            self.assertAlmostEqual(loaded.slip_right_pct, 20.0, places=2)
+            self.assertAlmostEqual(loaded.slip_left_pct, 12.5, places=2)
+            vcfg = VisionConfig.for_live_camera(calibration=loaded)
+            self.assertAlmostEqual(vcfg.min_turn_radius_right_m, 0.125, places=4)
+            self.assertAlmostEqual(vcfg.min_turn_radius_left_m, 0.180, places=4)
+
+    def test_lowest_row_bumper_and_wall_fallback_hold_cap(self) -> None:
+        cfg = VisionConfig.for_live_camera()
+        ctrl = LaneController(cfg)
+        bw, bh = cfg.bev_width, cfg.bev_height
+
+        # 1. Virtual Bumper evaluates at lowest observed row in [0.85*bh, 0.96*bh] (no extrapolation)
+        # Right border exits bottom at y=0.875*bh at x=bw/2+30 (30px from center -> inside 47px margin)
+        ctrl._smooth_right_poly = (0.0, 0.0, bw * 0.5 + 30.0)
+        ctrl._last_right_y_span = (0.875 * bh, 100.0)
+        bmp_active = ctrl._compute_virtual_bumper_offset(bw, bh, edge_conf=0.8)
+        self.assertLess(bmp_active, -1.0)  # pushes left away from right border
+
+        # Border only seen high up (obs_bot = 150 < 0.85*bh = 204) -> must NOT extrapolate downward
+        ctrl._last_right_y_span = (150.0, 80.0)
+        bmp_high = ctrl._compute_virtual_bumper_offset(bw, bh, edge_conf=0.8)
+        self.assertEqual(bmp_high, 0.0)
+
+        # 2. Wall-fallback turn hold: sharp turn (88%) holds for at most 9 frames, then releases;
+        #    off-mat wood table still triggers TRACK LOST immediately.
+        ctrl2 = LaneController(cfg)
+        ctrl2._detected_polarity = "black_on_pink"
+        ctrl2._active_polarity = "black_on_pink"
+        ctrl2._last_valid_wheel = 88.0
+        ctrl2._smooth_wheel = 88.0
+
+        # Narrow pink horizontal strip at bottom with NO dashes and NO borders -> conf=0.25 fallback
+        strip_frame = np.full((360, 640, 3), (65, 100, 138), dtype=np.uint8)
+        strip_frame[275:355, 80:560] = (155, 85, 175)
+
+        wheels_hold = []
+        max_h = cfg.wall_hold_max_frames
+        for idx in range(max_h + 3):
+            r = ctrl2.process_frame(strip_frame, draw_overlay=False)
+            if idx < max_h:
+                self.assertFalse(r.track_lost)
+            else:
+                # After max_hold (20f = 0.80s) expires without track re-acquisition -> explicit TRACK LOST (speed=0.0)
+                self.assertTrue(r.track_lost)
+                self.assertEqual(r.speed, 0.0)
+            wheels_hold.append(r.wheel)
+        # During the 9-frame hold window, wheel stays right (>= 75%)
+        self.assertGreater(wheels_hold[5], 75.0)
+
+        # Driving off the pink mat onto wood table -> immediate TRACK LOST
+        wood_frame = np.full((360, 640, 3), (65, 100, 138), dtype=np.uint8)
+        for x in range(0, 640, 16):
+            cv2.line(wood_frame, (x, 0), (x, 359), (52, 85, 120), 3)
+        r_off = ctrl2.process_frame(wood_frame, draw_overlay=False)
+        self.assertTrue(r_off.track_lost)
+
+        # 3. Wall-fallback hold also triggers when 1 stray dash remains (d<=1, conf=0.25),
+        #    and single-border lock (conf=0.45) updates _last_valid_wheel while conf=0.25 does not.
+        ctrl3 = LaneController(cfg)
+        ctrl3._detected_polarity = "black_on_pink"
+        ctrl3._active_polarity = "black_on_pink"
+        ctrl3._last_valid_wheel = 88.0
+        ctrl3._smooth_wheel = 88.0
+
+        # Add 1 stray black dash on the pink strip (d=1, no borders -> still conf=0.25 fallback)
+        strip_with_1dash = strip_frame.copy()
+        cv2.line(strip_with_1dash, (460, 322), (492, 316), (20, 20, 20), 5)
+        r_d1 = ctrl3.process_frame(strip_with_1dash, draw_overlay=False)
+        self.assertFalse(r_d1.track_lost)
+        self.assertAlmostEqual(r_d1.confidence, 0.25, places=2)
+        self.assertEqual(ctrl3._wall_fallback_hold_frames, 1)
+        self.assertGreater(r_d1.wheel, 75.0)
+        # Fallback frame (conf=0.25) must NOT overwrite _last_valid_wheel
+        self.assertAlmostEqual(ctrl3._last_valid_wheel, 88.0, places=2)
+
+        # 4. Near-horizontal <=3-dash guard (14 < y_span < 24 px): verify 2 nearly-horizontal
+        #    dashes in a right turn hold decisive right target instead of fitting an unstable slope.
+        ctrl4 = LaneController(cfg)
+        ctrl4._detected_polarity = "black_on_pink"
+        ctrl4._active_polarity = "black_on_pink"
+        ctrl4._smooth_wheel = 82.0
+        ctrl4._last_valid_wheel = 82.0
+        # Two right-side dashes with ~18 px BEV y_span (between 14 and 24 px)
+        horiz_frame = np.full((360, 640, 3), (155, 85, 175), dtype=np.uint8)
+        cv2.line(horiz_frame, (410, 316), (435, 312), (20, 20, 20), 5)
+        cv2.line(horiz_frame, (495, 304), (520, 300), (20, 20, 20), 5)
+        r_h = ctrl4.process_frame(horiz_frame, draw_overlay=False)
+        self.assertFalse(r_h.track_lost)
+        self.assertGreater(r_h.wheel, 60.0)
+        # Valid lock (conf >= 0.45) updates _last_valid_wheel
+        self.assertGreaterEqual(r_h.confidence, 0.45)
+        self.assertNotAlmostEqual(ctrl4._last_valid_wheel, 82.0, places=2)
+
+    def test_pure_pursuit_includes_wheelbase_and_blind_spot_in_ld(self) -> None:
+        from dataclasses import replace
+
+        cfg_live = VisionConfig.for_live_camera()
+        self.assertAlmostEqual(cfg_live.wheelbase_m, 0.040, places=4)
+        self.assertAlmostEqual(cfg_live.ipm_bot_y_ratio, 0.96, places=4)
+        self.assertAlmostEqual(cfg_live.camera_blind_spot_m, 0.0755, places=4)
+        self.assertEqual(cfg_live.bev_width, 400)
+        self.assertEqual(cfg_live.bev_height, 251)
+        # Reference y_bot=0.90 still maps to exact tape-measured 0.088 m blind spot
+        cfg_ref = VisionConfig.for_live_camera(ipm_bot_y_ratio=0.90, bev_fov_scale=1.0)
+        self.assertAlmostEqual(cfg_ref.camera_blind_spot_m, 0.088, places=4)
+
+        ctrl_true = LaneController(cfg_live)
+        # Old underestimated 0.06m offset (wheelbase=0, blind_spot=0.06) inflates 1/L_d^2
+        ctrl_short = LaneController(replace(cfg_live, wheelbase_m=0.0, camera_blind_spot_m=0.060))
+        bw, bh = cfg_live.bev_width, cfg_live.bev_height
+        tx = bw * 0.5 + 45.0
+        ty = bh * 0.65
+        w_true = ctrl_true._compute_pure_pursuit_wheel(tx, ty)
+        w_short = ctrl_short._compute_pure_pursuit_wheel(tx, ty)
+        # True 0.128m rear-axle offset yields a milder, physically accurate steering angle than 0.060m
+        self.assertGreater(w_true, 50.0)
+        self.assertLess(w_true, w_short - 5.0)
+
+    def test_c1_progressive_steering_curve_and_hold_hysteresis(self) -> None:
+        from dataclasses import replace
+
+        cfg_lin = replace(VisionConfig.for_live_camera(), progressive_steer_alpha=0.0)
+        cfg_prog = replace(VisionConfig.for_live_camera(), progressive_steer_alpha=3.0)
+        ctrl_lin = LaneController(cfg_lin)
+        ctrl_prog = LaneController(cfg_prog)
+        bw, bh = cfg_prog.bev_width, cfg_prog.bev_height
+
+        # 1. Below |steer_norm| <= 0.50 (25%..75%): 100% identical to linear Pure Pursuit
+        for dx_px in (-30.0, -15.0, 0.0, 15.0, 30.0):
+            w_l = ctrl_lin._compute_pure_pursuit_wheel(bw * 0.5 + dx_px, bh * 0.65)
+            w_p = ctrl_prog._compute_pure_pursuit_wheel(bw * 0.5 + dx_px, bh * 0.65)
+            self.assertAlmostEqual(w_l, w_p, places=5)
+
+        # 2. C1 continuity at the |steer_norm| = 0.50 knee (no kink / slope jump) & reaches full lock
+        #    Check finite-difference slopes just below and just above the knee
+        y_chk = bh * 0.78
+        # Find dx where linear steer is right near 75% (steer_norm ~ 0.50)
+        dx_grid = np.linspace(0.0, 180.0, 361)
+        w_lin_vals = [ctrl_lin._compute_pure_pursuit_wheel(bw * 0.5 + d, y_chk) for d in dx_grid]
+        w_prog_vals = [ctrl_prog._compute_pure_pursuit_wheel(bw * 0.5 + d, y_chk) for d in dx_grid]
+        knee_idx = min(range(len(w_lin_vals)), key=lambda idx: abs(w_lin_vals[idx] - 75.0))
+        slope_below = w_prog_vals[knee_idx] - w_prog_vals[knee_idx - 1]
+        slope_above = w_prog_vals[knee_idx + 1] - w_prog_vals[knee_idx]
+        self.assertLess(abs(slope_above - slope_below), 0.15)
+        # Sharp curve reaches 100% full right lock (and strictly exceeds linear above knee)
+        self.assertGreater(w_prog_vals[-1], w_lin_vals[-1])
+        self.assertAlmostEqual(w_prog_vals[-1], 100.0, places=2)
+        # Symmetric left side reaches 0% full left lock
+        self.assertAlmostEqual(
+            ctrl_prog._compute_pure_pursuit_wheel(bw * 0.5 - 180.0, y_chk), 0.0, places=2
+        )
+
+        # 3. Hold hysteresis: once in wall-fallback hold (conf=0.25), weak single-border/1-dash
+        #    frames must NOT break hold, reset the 9-frame cap, overwrite _last_valid_wheel,
+        #    or fire Virtual Bumper against the turn; off-mat wood still triggers TRACK LOST.
+        ctrl_h = LaneController(cfg_prog)
+        ctrl_h._detected_polarity = "black_on_pink"
+        ctrl_h._active_polarity = "black_on_pink"
+        ctrl_h._last_valid_wheel = 92.0
+        ctrl_h._smooth_wheel = 92.0
+
+        # Frame 1: pure pink strip (conf=0.25) enters wall-fallback hold (h=1)
+        strip = np.full((360, 640, 3), (65, 100, 138), dtype=np.uint8)
+        strip[275:355, 80:560] = (155, 85, 175)
+        r1 = ctrl_h.process_frame(strip, draw_overlay=False)
+        self.assertFalse(r1.track_lost)
+        self.assertEqual(ctrl_h._wall_fallback_hold_frames, 1)
+        self.assertEqual(ctrl_h._last_bumper_offset, 0.0)
+
+        # Frames 2..60: weak single right border (L=0, R=16) holds cleanly without breaking cap
+        weak_right = strip.copy()
+        cv2.line(weak_right, (450, 355), (410, 275), (20, 20, 20), 6)
+        max_h = cfg_prog.wall_hold_border_max_frames
+        for step in range(2, max_h + 1):
+            rk = ctrl_h.process_frame(weak_right, draw_overlay=False)
+            self.assertFalse(rk.track_lost)
+            self.assertEqual(ctrl_h._wall_fallback_hold_frames, step)
+            self.assertEqual(ctrl_h._last_bumper_offset, 0.0)
+            self.assertAlmostEqual(ctrl_h._last_valid_wheel, 92.0, places=2)
+            self.assertGreater(rk.wheel, 80.0)
+
+        # Frame 61: clear-border cap exhausted without real track lock -> explicit TRACK LOST (speed=0.0)
+        r_exp = ctrl_h.process_frame(weak_right, draw_overlay=False)
+        self.assertTrue(r_exp.track_lost)
+        self.assertEqual(r_exp.speed, 0.0)
+
+        # Re-enter hold and verify off-mat wood triggers TRACK LOST immediately (overrides hold)
+        ctrl_h._wall_fallback_hold_frames = 3
+        wood = np.full((360, 640, 3), (65, 100, 138), dtype=np.uint8)
+        for x in range(0, 640, 16):
+            cv2.line(wood, (x, 0), (x, 359), (52, 85, 120), 3)
+        r_lost = ctrl_h.process_frame(wood, draw_overlay=False)
+        self.assertTrue(r_lost.track_lost)
+        self.assertEqual(ctrl_h._wall_fallback_hold_frames, 4)
+
+    def test_horizontal_tangent_projection_and_multi_dash_jump_bypass(self) -> None:
+        cfg = VisionConfig.for_live_camera()
+        ctrl = LaneController(cfg)
+        ctrl._detected_polarity = "black_on_pink"
+        ctrl._active_polarity = "black_on_pink"
+        ctrl._smooth_wheel = 75.0
+        ctrl._last_valid_wheel = 75.0
+
+        # 1. Real horizontal progression (|dx| >= 12 px, y_span < 24 px) projects along tangent -> strong right steer
+        horiz_real = np.full((360, 640, 3), (155, 85, 175), dtype=np.uint8)
+        cv2.line(horiz_real, (380, 318), (408, 314), (20, 20, 20), 5)
+        cv2.line(horiz_real, (470, 310), (500, 306), (20, 20, 20), 5)
+        r_real = ctrl.process_frame(horiz_real, draw_overlay=False)
+        self.assertGreater(r_real.wheel, 72.0)
+
+        # 2. Noise guard: y_span < 24 px AND |dx| < 12 px (two nearly-vertical jitter dots near center)
+        #    must NOT spike steering via tangent projection.
+        ctrl_ng = LaneController(cfg)
+        ctrl_ng._detected_polarity = "black_on_pink"
+        ctrl_ng._active_polarity = "black_on_pink"
+        horiz_jitter = np.full((360, 640, 3), (155, 85, 175), dtype=np.uint8)
+        cv2.line(horiz_jitter, (318, 316), (322, 310), (20, 20, 20), 5)
+        cv2.line(horiz_jitter, (321, 302), (325, 296), (20, 20, 20), 5)
+        r_ng = ctrl_ng.process_frame(horiz_jitter, draw_overlay=False)
+        self.assertGreater(r_ng.wheel, 40.0)
+        self.assertLess(r_ng.wheel, 60.0)
+
+        # 3. _target_jump_strikes immediate release when dash_count >= 3 & conf >= 0.75:
+        #    prime _smooth_target_x on far left (25 px), then feed 3+ dashes curving right -> must flip immediately.
+        ctrl_flip = LaneController(cfg)
+        ctrl_flip._detected_polarity = "black_on_pink"
+        ctrl_flip._active_polarity = "black_on_pink"
+        ctrl_flip._smooth_target_x = 25.0
+        ctrl_flip._smooth_wheel = 15.0
+        right_3dash = np.full((360, 640, 3), (155, 85, 175), dtype=np.uint8)
+        cv2.line(right_3dash, (340, 322), (365, 305), (20, 20, 20), 5)
+        cv2.line(right_3dash, (410, 286), (440, 272), (20, 20, 20), 5)
+        cv2.line(right_3dash, (490, 256), (520, 246), (20, 20, 20), 5)
+        r_flip = ctrl_flip.process_frame(right_3dash, draw_overlay=False)
+        self.assertGreater(ctrl_flip._smooth_target_x, cfg.bev_width * 0.5)
+        # Slews maximally toward right (+22% step limit from 15.0 -> 37.0) on the very first frame
+        self.assertGreater(r_flip.wheel, 30.0)
+        self.assertGreater(ctrl_flip._last_valid_wheel, 54.0)
+
+    def test_live_white_polarity_lock_and_hold_expiry_recovery(self) -> None:
+        cfg = VisionConfig.for_live_camera()
+        self.assertTrue(cfg.lock_white_polarity)
+        ctrl = LaneController(cfg)
+
+        # 1. Lock onto white paper (black_on_white) with black borders & dashes
+        white_frame = np.full((360, 640, 3), (235, 235, 235), dtype=np.uint8)
+        cv2.line(white_frame, (150, 359), (265, 200), (20, 20, 20), 6)
+        cv2.line(white_frame, (490, 359), (375, 200), (20, 20, 20), 6)
+        for y0, y1 in ((345, 325), (305, 288), (272, 258), (244, 232)):
+            cv2.line(white_frame, (320, y0), (320, y1), (20, 20, 20), 5)
+
+        for _ in range(5):
+            r_w = ctrl.process_frame(white_frame, draw_overlay=False)
+        self.assertEqual(ctrl._detected_polarity, "black_on_white")
+        self.assertEqual(ctrl._active_polarity, "black_on_white")
+        self.assertFalse(r_w.track_lost)
+
+        # 2. Drive off white paper onto darker gray lab floor -> must NEVER flip to white_on_dark
+        gray_floor = np.full((360, 640, 3), (85, 88, 90), dtype=np.uint8)
+        for x in range(0, 640, 20):
+            cv2.line(gray_floor, (x, 0), (x, 359), (70, 72, 74), 2)
+        for _ in range(20):
+            ctrl.process_frame(gray_floor, draw_overlay=False)
+        self.assertEqual(ctrl._detected_polarity, "black_on_white")
+        self.assertEqual(ctrl._active_polarity, "black_on_white")
+
+        # 3. Hold expiry into TRACK LOST (speed=0.0) recovers cleanly when real track returns
+        ctrl._last_valid_wheel = 90.0
+        ctrl._smooth_wheel = 90.0
+        ctrl._wall_fallback_hold_frames = cfg.wall_hold_max_frames
+        r_exp = ctrl.process_frame(gray_floor, draw_overlay=False)
+        self.assertTrue(r_exp.track_lost)
+        self.assertEqual(r_exp.speed, 0.0)
+        r_rec = ctrl.process_frame(white_frame, draw_overlay=False)
+        self.assertFalse(r_rec.track_lost)
+        self.assertEqual(ctrl._wall_fallback_hold_frames, 0)
+        self.assertGreater(r_rec.speed, 0.0)
+
+    def test_asymmetric_lookahead_smoothing_and_live_track_lost_zero_speed(self) -> None:
+        cfg = VisionConfig.for_live_camera()
+        self.assertEqual(cfg.recovery_speed, 0.0)
+        ctrl = LaneController(cfg)
+
+        # 1. Fast attack when shrinking lookahead into a sharp turn (from straight 0.60 -> 0.25)
+        ctrl._smooth_la_ratio = cfg.straight_lookahead_ratio  # 0.60
+        la_after_1 = ctrl._compute_lookahead_ratio(curvature_a=0.01, using_fallback=True, far_dx=60.0)
+        # With alpha_down=0.80: 0.80*0.25 + 0.20*0.60 = 0.32 -> drops > 75% of the gap in 1 frame
+        self.assertLess(la_after_1, 0.35)
+
+        # 2. Slow release when expanding lookahead back onto a straight (from 0.25 -> 0.60)
+        ctrl._smooth_la_ratio = cfg.sharp_turn_lookahead_ratio  # 0.25
+        la_expand_1 = ctrl._compute_lookahead_ratio(curvature_a=0.0, using_fallback=False, far_dx=0.0)
+        # With alpha_up=0.22: 0.22*0.60 + 0.78*0.25 = 0.327 -> expands slowly (< 30% of gap in 1 frame)
+        self.assertLess(la_expand_1, 0.36)
+        self.assertGreater(la_expand_1, 0.28)
+
+        # 3. Every TRACK LOST path in live mode outputs speed == 0.0 (blank frame, off-mat, Hold expiry)
+        blank = np.zeros((360, 640, 3), dtype=np.uint8)
+        r_blank = ctrl.process_frame(blank, draw_overlay=False)
+        self.assertTrue(r_blank.track_lost)
+        self.assertEqual(r_blank.speed, 0.0)
+
 
 class TestTrackEnvironment(unittest.TestCase):
     """Unit tests for procedural geometric track and FPV renderer."""
@@ -180,6 +748,397 @@ class TestTrackEnvironment(unittest.TestCase):
         env.check_state(0.0, 0.0)
         self.assertEqual(env.off_track_events, 2)
         self.assertEqual(env.off_track_frames, 3)
+
+
+class TestRealisticSimulator(unittest.TestCase):
+    """Unit tests for Realistic Sim-to-Real mode (latency, asymmetric kinematics, Virtual A4, tracks)."""
+
+    def test_latency_fifo_exact_5_frames_at_25fps(self) -> None:
+        from src.realistic_sim import LatencyQueue
+
+        q: LatencyQueue[int] = LatencyQueue(delay_frames=5)  # 200ms @ 25 FPS
+        # First 5 pushes must buffer and return None
+        for i in range(5):
+            self.assertIsNone(q.push_pop(i))
+        # 6th push returns item 0, 7th returns item 1, etc.
+        self.assertEqual(q.push_pop(5), 0)
+        self.assertEqual(q.push_pop(6), 1)
+        self.assertEqual(q.push_pop(7), 2)
+
+        # 0-frame queue is immediate pass-through
+        q0: LatencyQueue[int] = LatencyQueue(delay_frames=0)
+        self.assertEqual(q0.push_pop(99), 99)
+
+    def test_asymmetric_kinematics_and_servo_slew_rate(self) -> None:
+        import math
+        from src.realistic_sim import RealisticVehicle, RealisticVehicleConfig
+
+        cfg = RealisticVehicleConfig(
+            wheelbase_m=0.040,
+            min_turn_radius_right_m=0.125,
+            min_turn_radius_left_m=0.180,
+            lock_to_lock_s=0.20,
+        )
+        # 1. Servo slew rate: a single 40ms step from center cannot jump straight to full right lock
+        car_slew = RealisticVehicle(config=cfg)
+        car_slew.update(wheel_pct=100.0, throttle_pct=16.0, dt=0.04)
+        self.assertGreater(car_slew.delta_rad, 0.0)
+        self.assertLess(car_slew.delta_rad, car_slew._max_delta_right)
+
+        # 2. Steady-state asymmetric turning radii: full right (~0.125m) turns tighter than full left (~0.180m)
+        car_r = RealisticVehicle(config=cfg)
+        car_l = RealisticVehicle(config=cfg)
+        for _ in range(15):  # settle servo & speed
+            car_r.update(100.0, 16.0, 0.04)
+            car_l.update(0.0, 16.0, 0.04)
+        r_meas_right = car_r.cfg.wheelbase_m / abs(math.tan(car_r.delta_rad))
+        r_meas_left = car_l.cfg.wheelbase_m / abs(math.tan(car_l.delta_rad))
+        self.assertAlmostEqual(r_meas_right, 0.125, places=3)
+        self.assertAlmostEqual(r_meas_left, 0.180, places=3)
+
+    def test_virtual_a4_ipm_bev_scale_within_5_percent(self) -> None:
+        from src.realistic_sim import RealisticTrackEnvironment
+
+        vcfg = VisionConfig.for_live_camera(use_calibration=False)
+        env = RealisticTrackEnvironment(theme="pink_realistic", live_vision_cfg=vcfg)
+        a4_fpv = env.render_virtual_a4_frame()
+        ctrl = LaneController(vcfg)
+        bev = cv2.warpPerspective(a4_fpv, ctrl._M, (vcfg.bev_width, vcfg.bev_height))
+        gray = cv2.cvtColor(bev, cv2.COLOR_BGR2GRAY)
+
+        # Measure A4 width across multiple BEV rows -> must be parallel & match 0.210m / bev_px_to_meters (<5% err)
+        expected_w_px = 0.210 / vcfg.bev_px_to_meters
+        widths = []
+        for y in (40, 100, 160, 210):
+            xs = np.where(gray[y, :] > 180)[0]
+            self.assertGreater(len(xs), 50)
+            widths.append(float(xs[-1] - xs[0]))
+        for w_meas in widths:
+            rel_err = abs(w_meas - expected_w_px) / expected_w_px
+            self.assertLess(rel_err, 0.05)
+        # Parallelism: top vs bottom width difference < 3%
+        self.assertLess(abs(widths[0] - widths[-1]) / expected_w_px, 0.03)
+
+    def test_expanded_live_bev_virtual_a4_scale_invariance(self) -> None:
+        """Scaling top_hw, bot_hw, bev_width, and margin together preserves exact A4 scale."""
+        from src.realistic_sim import RealisticTrackEnvironment
+
+        env = RealisticTrackEnvironment(theme="pink_realistic", direction="cw", glare=False)
+        a4_fpv = env.render_virtual_a4_frame()
+        base_m = None
+        for k in (1.00, 1.25, 1.35, 1.45):
+            vcfg = VisionConfig.for_live_camera(use_calibration=False, bev_fov_scale=k)
+            ctrl = LaneController(vcfg)
+            bev = cv2.warpPerspective(a4_fpv, ctrl._M, (vcfg.bev_width, vcfg.bev_height))
+            gray = cv2.cvtColor(bev, cv2.COLOR_BGR2GRAY)
+            expected_w_px = 0.210 / vcfg.bev_px_to_meters
+            widths = []
+            for y in (40, 100, 160, 210):
+                xs = np.where(gray[y, :] > 180)[0]
+                self.assertGreater(len(xs), 50)
+                widths.append(float(xs[-1] - xs[0]))
+            med_m = float(np.median(widths)) * vcfg.bev_px_to_meters
+            self.assertLess(abs(med_m - 0.210) / 0.210, 0.05)
+            self.assertLess(abs(widths[0] - widths[-1]) / expected_w_px, 0.03)
+            if base_m is None:
+                base_m = med_m
+            else:
+                self.assertAlmostEqual(med_m, base_m, delta=0.002)
+
+    def test_expanded_live_bev_ignores_out_of_fov_black_triangles(self) -> None:
+        """Out-of-FOV black triangles at k=1.45 must produce zero fake dashes or borders."""
+        vcfg = VisionConfig.for_live_camera(use_calibration=False, bev_fov_scale=1.45)
+        ctrl = LaneController(vcfg)
+        invalid_mask = ctrl._bev_valid_mask == 0
+        # Confirm significant out-of-FOV triangles actually exist at k=1.45 (>15% of BEV)
+        self.assertGreater(float(np.mean(invalid_mask)), 0.15)
+
+        # 1. Uniform bright pink surface (BGR ~ (185, 155, 225) -> Lab A >= 150, A-B >= 20)
+        # 2. Uniform bright white surface (BGR ~ (225, 225, 225))
+        for polarity, bgr in (
+            ("black_on_pink", (185, 155, 225)),
+            ("black_on_white", (225, 225, 225)),
+        ):
+            ctrl.reset()
+            ctrl.cfg.track_polarity = polarity
+            frame = np.full((360, 640, 3), bgr, dtype=np.uint8)
+            # Gentle smooth illumination gradient so std(L) >= 4.0 runs full blackhat + walls
+            grad = np.linspace(-18, 18, 640, dtype=np.int16).reshape(1, 640, 1)
+            frame = np.clip(frame.astype(np.int16) + grad, 0, 255).astype(np.uint8)
+
+            bev = cv2.warpPerspective(
+                frame, ctrl._M, (vcfg.bev_width, vcfg.bev_height), flags=cv2.INTER_LINEAR
+            )
+            bev_lab = cv2.cvtColor(bev, cv2.COLOR_BGR2LAB)
+            dash_mask, corridor, corridor_raw, walls = ctrl._lab_masks(bev_lab)
+
+            # Zero leakage outside valid FOV in any mask
+            self.assertEqual(int(np.count_nonzero(dash_mask[invalid_mask])), 0)
+            self.assertEqual(int(np.count_nonzero(corridor[invalid_mask])), 0)
+            self.assertEqual(int(np.count_nonzero(corridor_raw[invalid_mask])), 0)
+            self.assertIsNotNone(walls)
+            self.assertEqual(int(np.count_nonzero(walls[invalid_mask])), 0)
+            # Zero phantom blackhat strokes along the diagonal FOV boundary
+            self.assertEqual(int(np.count_nonzero(dash_mask)), 0)
+            self.assertEqual(int(np.count_nonzero(walls)), 0)
+
+    def test_ybot96_and_k125_virtual_a4_invariance(self) -> None:
+        """Default live profile (y_bot=0.96, k=1.25, 400x251) preserves A4 scale & parallelism."""
+        from src.realistic_sim import RealisticTrackEnvironment
+
+        vcfg = VisionConfig.for_live_camera(use_calibration=False)
+        self.assertAlmostEqual(vcfg.ipm_bot_y_ratio, 0.96, places=4)
+        self.assertEqual((vcfg.bev_width, vcfg.bev_height), (400, 251))
+        self.assertAlmostEqual(vcfg.camera_blind_spot_m, 0.0755, places=4)
+
+        env = RealisticTrackEnvironment(theme="pink_realistic", direction="cw", glare=False, live_vision_cfg=vcfg)
+        a4_fpv = env.render_virtual_a4_frame()
+        ctrl = LaneController(vcfg)
+        bev = cv2.warpPerspective(a4_fpv, ctrl._M, (vcfg.bev_width, vcfg.bev_height))
+        gray = cv2.cvtColor(bev, cv2.COLOR_BGR2GRAY)
+        expected_w_px = 0.210 / vcfg.bev_px_to_meters
+        widths = []
+        for y in (40, 100, 160, 210):
+            xs = np.where(gray[y, :] > 180)[0]
+            self.assertGreater(len(xs), 50)
+            widths.append(float(xs[-1] - xs[0]))
+        for w_meas in widths:
+            self.assertLess(abs(w_meas - expected_w_px) / expected_w_px, 0.05)
+        self.assertLess(abs(widths[0] - widths[-1]) / expected_w_px, 0.03)
+
+    def test_sharp_turn_single_wall_hold_and_9_frame_expiry(self) -> None:
+        """Coming from a sharp turn (|lastW-50|>=25%), d<=1 + single border enters Hold & expires at 9."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+        ctrl._detected_polarity = "black_on_pink"
+        ctrl._active_polarity = "black_on_pink"
+        ctrl._last_valid_wheel = 88.0
+        ctrl._smooth_wheel = 88.0
+        ctrl._wall_fallback_hold_frames = 0
+
+        # Pink frame with ONLY a single left border line (no right border, d=0 dashes)
+        single_wall_frame = np.full((360, 640, 3), (155, 85, 175), dtype=np.uint8)
+        cv2.line(single_wall_frame, (120, 345), (210, 225), (15, 15, 15), 8)
+
+        # Frames 1..40: clear single border on mat enters Hold (hold=1..40), preserves right turn >75%,
+        # suppresses Virtual Bumper, and does NOT overwrite _last_valid_wheel.
+        max_h = cfg.wall_hold_border_max_frames
+        self.assertEqual(cfg.wall_hold_max_frames, 20)
+        self.assertEqual(max_h, 40)
+        self.assertEqual(cfg.wall_hold_min_walls_px, 800)
+        for step in range(1, max_h + 1):
+            r = ctrl.process_frame(single_wall_frame, draw_overlay=False)
+            self.assertFalse(r.track_lost, f"Unexpected track_lost at hold step {step}")
+            self.assertEqual(ctrl._wall_fallback_hold_frames, step)
+            self.assertGreater(r.wheel, 75.0)
+            self.assertAlmostEqual(ctrl._last_valid_wheel, 88.0, places=2)
+            self.assertAlmostEqual(ctrl._last_bumper_offset, 0.0, places=4)
+
+        # Frame 41 (after 40-frame clear-border cap): expires into explicit TRACK LOST with speed = 0.0
+        r_exp = ctrl.process_frame(single_wall_frame, draw_overlay=False)
+        self.assertTrue(r_exp.track_lost)
+        self.assertEqual(r_exp.speed, 0.0)
+
+    def test_horizontal_wall_hold_40f_vs_off_surface_frame1_stop(self) -> None:
+        """Horizontal U-wall (edge_center_pts<2, walls_px>=800) holds 40f on-surface, stops frame-1 off-surface."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+        ctrl._detected_polarity = "black_on_pink"
+        ctrl._active_polarity = "black_on_pink"
+        ctrl._last_valid_wheel = 94.0
+        ctrl._smooth_wheel = 94.0
+
+        # Pink U-turn lane (with wood floor beyond mat edge) + thick horizontal black blocking wall
+        # (edge_center_pts < 2 because horizontal arch, walls_px >= 800 on pink surface)
+        horiz_wall = np.full((360, 640, 3), (65, 100, 138), dtype=np.uint8)
+        horiz_wall[220:360, 140:560] = (155, 85, 175)
+        cv2.line(horiz_wall, (140, 275), (560, 275), (15, 15, 15), 6)
+
+        for step in range(1, 41):
+            r = ctrl.process_frame(horiz_wall, draw_overlay=False)
+            self.assertFalse(r.track_lost, f"False TRACK LOST at horizontal-wall hold step {step}")
+            self.assertEqual(ctrl._wall_fallback_hold_frames, step)
+            self.assertGreater(r.wheel, 80.0)
+        # Frame 41: 40-frame cap expires cleanly into TRACK LOST (speed = 0.0)
+        r_41 = ctrl.process_frame(horiz_wall, draw_overlay=False)
+        self.assertTrue(r_41.track_lost)
+        self.assertEqual(r_41.speed, 0.0)
+
+        # Off-surface wood table with thick black lines -> immediate frame-1 TRACK LOST (never waits for Hold)
+        ctrl._wall_fallback_hold_frames = 5
+        wood_with_wall = np.full((360, 640, 3), (65, 100, 138), dtype=np.uint8)
+        cv2.line(wood_with_wall, (0, 275), (639, 275), (15, 15, 15), 14)
+        r_off = ctrl.process_frame(wood_with_wall, draw_overlay=False)
+        self.assertTrue(r_off.track_lost)
+        self.assertEqual(r_off.speed, 0.0)
+
+    def test_glare_crack_closing_keeps_border_and_preserves_real_dashes(self) -> None:
+        """A 5px glare gap in a border stays in walls (0 fake dashes) while 25px-apart dashes stay in dash_mask."""
+        vcfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(vcfg)
+        ctrl._detected_polarity = "black_on_pink"
+        ctrl._active_polarity = "black_on_pink"
+
+        bh, bw = vcfg.bev_height, vcfg.bev_width
+        bev = np.full((bh, bw, 3), (155, 85, 175), dtype=np.uint8)
+        # Continuous left border at x=100 split by a 5px white glare gap (y=128..132)
+        # into two <=40px segments (each individually < bw_max_dash_dim=46)
+        cv2.line(bev, (100, 92), (100, 127), (15, 15, 15), 4)
+        cv2.line(bev, (100, 133), (100, 168), (15, 15, 15), 4)
+        # Two real centerline dashes 25px apart at x=200
+        cv2.line(bev, (200, 110), (200, 126), (15, 15, 15), 4)
+        cv2.line(bev, (200, 152), (200, 168), (15, 15, 15), 4)
+
+        bev_lab = cv2.cvtColor(bev, cv2.COLOR_BGR2LAB)
+        dash_mask, _, _, walls = ctrl._lab_masks(bev_lab)
+        self.assertIsNotNone(walls)
+        # Both halves of the glare-split border must be classified as walls with ZERO fake dashes near x=100
+        self.assertGreater(int(np.count_nonzero(walls[90:170, 92:108])), 150)
+        self.assertEqual(int(np.count_nonzero(dash_mask[90:170, 92:108])), 0)
+        # Both real centerline dashes at x=200 must remain intact in dash_mask
+        self.assertGreater(int(np.count_nonzero(dash_mask[105:130, 192:208])), 20)
+        self.assertGreater(int(np.count_nonzero(dash_mask[148:172, 192:208])), 20)
+
+    def test_horizontal_dash_pair_never_chains_backward(self) -> None:
+        """Exact run27 f=585 horizontal pair (138,238) & (156,232) chains forward-right, never backward-left."""
+        vcfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(vcfg)
+        ctrl._active_polarity = "black_on_pink"
+        bh, bw = vcfg.bev_height, vcfg.bev_width
+        dash_m = np.zeros((bh, bw), dtype=np.uint8)
+        corr_m = np.full((bh, bw), 255, dtype=np.uint8)
+        cv2.circle(dash_m, (138, 238), 5, 255, -1)
+        cv2.circle(dash_m, (156, 232), 5, 255, -1)
+        chained = ctrl._chain_bev_dashes(dash_m, corr_m)
+        self.assertEqual(len(chained), 2)
+        # Starts at closer dash (138, 238) and steps forward-right to (156, 232)
+        self.assertLess(chained[0][0], chained[1][0])
+        self.assertGreater(chained[0][1], chained[1][1])
+
+    def test_minor_audit_safety_guards(self) -> None:
+        """Verify non-behavioral guards added in overnight audit: None frame, NaN/Inf calibration, VideoStream dims."""
+        from src.hardware.calibration import CalibrationProfile, validate_profile
+        from src.hardware.video_stream import VideoStream
+
+        # 1. Empty / None frame returns safe track_lost=True without crashing
+        ctrl = LaneController(VisionConfig.for_live_camera(use_calibration=False))
+        r_empty = ctrl.process_frame(np.zeros((0, 0, 3), dtype=np.uint8), draw_overlay=False)
+        self.assertTrue(r_empty.track_lost)
+        self.assertEqual(r_empty.speed, 0.0)
+
+        # 2. _project_bev_to_orig ignores non-finite horizon projections safely
+        pts = ctrl._project_bev_to_orig([(float("nan"), 10.0), (200.0, 120.0)], 640, 360)
+        self.assertEqual(len(pts), 1)
+
+        # 3. Calibration loader rejects NaN/Inf cleanly instead of bypassing clamp or raising OverflowError
+        bad = CalibrationProfile(
+            steering_trim_raw=float("inf"),  # type: ignore[arg-type]
+            live_corner_floor=float("nan"),
+            slip_right_pct=float("nan"),
+        )
+        clean = validate_profile(bad)
+        self.assertEqual(clean.steering_trim_raw, CalibrationProfile().steering_trim_raw)
+        self.assertEqual(clean.live_corner_floor, CalibrationProfile().live_corner_floor)
+        self.assertIsNone(clean.slip_right_pct)
+
+        # 4. VideoStream rejects invalid <2x2 dimensions
+        with self.assertRaises(ValueError):
+            VideoStream(width=1, height=360, backend="opencv")
+
+    def test_pink_and_white_realistic_tracks_polarity_and_off_mat(self) -> None:
+        import math
+        from src.realistic_sim import RealisticTrackEnvironment
+
+        vcfg = VisionConfig.for_live_camera(use_calibration=False)
+
+        # 1. pink_realistic: locks black_on_pink on track, triggers TRACK LOST off-mat on wood table
+        env_p = RealisticTrackEnvironment(theme="pink_realistic", direction="cw", live_vision_cfg=vcfg)
+        sx, sy, st = env_p.spawn_pose()
+        ctrl_p = LaneController(vcfg)
+        res_p = None
+        for _ in range(5):
+            res_p = ctrl_p.process_frame(env_p.render_fpv(sx, sy, st), dt=0.04, draw_overlay=False)
+        self.assertIsNotNone(res_p)
+        self.assertEqual(ctrl_p._active_polarity, "black_on_pink")
+        self.assertFalse(res_p.track_lost)
+        self.assertGreater(res_p.confidence, 0.5)
+
+        # Move car completely off the pink mat onto the surrounding wood table -> TRACK LOST
+        for _ in range(15):
+            res_off = ctrl_p.process_frame(env_p.render_fpv(0.15, 0.15, math.pi), dt=0.04, draw_overlay=False)
+        self.assertEqual(ctrl_p._active_polarity, "black_on_pink")
+        self.assertTrue(res_off.track_lost)
+
+        # 2. white_realistic: locks black_on_white cleanly without mislocking
+        env_w = RealisticTrackEnvironment(theme="white_realistic", direction="cw", live_vision_cfg=vcfg)
+        wx, wy, wt = env_w.spawn_pose()
+        ctrl_w = LaneController(vcfg)
+        res_w = None
+        for _ in range(5):
+            res_w = ctrl_w.process_frame(env_w.render_fpv(wx, wy, wt), dt=0.04, draw_overlay=False)
+        self.assertIsNotNone(res_w)
+        self.assertEqual(ctrl_w._active_polarity, "black_on_white")
+        self.assertFalse(res_w.track_lost)
+        self.assertGreater(res_w.confidence, 0.5)
+
+    def test_unified_realistic_geometry_and_lap_gate_progress(self) -> None:
+        from src.realistic_sim import RealisticTrackEnvironment
+
+        # 1. pink_realistic and white_realistic share exact centerline & lane width
+        env_p = RealisticTrackEnvironment(theme="pink_realistic", direction="cw")
+        env_w = RealisticTrackEnvironment(theme="white_realistic", direction="cw")
+        self.assertEqual(env_p.road_width_px, env_w.road_width_px)
+        self.assertTrue(np.allclose(env_p.centerline_px, env_w.centerline_px))
+
+        # 2. Oscillating around spawn does NOT count a lap; completing a full loop DOES (in both CW & CCW)
+        for direction in ("cw", "ccw"):
+            env = RealisticTrackEnvironment(theme="pink_realistic", direction=direction)
+            ppm = env.px_per_meter
+            n = len(env.centerline_px)
+            # Jitter back and forth across index 0 -> laps must remain 0
+            for idx in (n - 5, 5, n - 5, 5):
+                px, py = env.centerline_px[idx]
+                _, laps = env.check_state(float(px) / ppm, float(py) / ppm)
+                self.assertEqual(laps, 0)
+
+            # Traverse >=75% sequential checkpoints and cross start forward -> laps == 1
+            for frac in (0.25, 0.52, 0.78, 0.99, 0.01):
+                px, py = env.centerline_px[int(frac * n) % n]
+                _, laps = env.check_state(float(px) / ppm, float(py) / ppm)
+            self.assertEqual(laps, 1)
+
+    def test_interactive_sim_mode_switching_and_state_isolation(self) -> None:
+        import run_sim
+
+        # Legacy [1] -> Realistic [4] CW -> Realistic [4] CCW (D toggle) -> Legacy [3]
+        s_leg = run_sim._create_sim_session("lab")
+        self.assertFalse(s_leg["is_realistic"])
+        self.assertIsNone(s_leg["cmd_queue"])
+        self.assertEqual(s_leg["controller"].cfg.min_turn_radius_right_m, 0.0)
+
+        s_p_cw = run_sim._create_sim_session("pink_realistic", direction="cw")
+        self.assertTrue(s_p_cw["is_realistic"])
+        self.assertIsNotNone(s_p_cw["cmd_queue"])
+        self.assertEqual(s_p_cw["cmd_queue"].delay_frames, 5)
+        self.assertAlmostEqual(s_p_cw["controller"].cfg.steer_gain, 1.25, places=3)
+        self.assertIn("REALISTIC | CW | 200ms", s_p_cw["track_label"])
+        # Push a dummy item into FIFO queue, then switch direction (D key) -> must get a fresh empty queue
+        s_p_cw["cmd_queue"].push_pop((80.0, 15.0))
+        s_p_ccw = run_sim._create_sim_session("pink_realistic", direction="ccw")
+        self.assertEqual(len(s_p_ccw["cmd_queue"]._buf), 0)
+        self.assertEqual(s_p_ccw["env"].laps, 0)
+        self.assertEqual(s_p_ccw["env"].off_track_events, 0)
+        self.assertIn("REALISTIC | CCW | 200ms", s_p_ccw["track_label"])
+        # CW and CCW spawn headings must be opposite (~pi radians apart)
+        _, _, th_cw = s_p_cw["env"].spawn_pose()
+        _, _, th_ccw = s_p_ccw["env"].spawn_pose()
+        self.assertGreater(abs(th_cw - th_ccw), 2.5)
+
+        # Switching back to legacy [3] restores default simulator VisionConfig cleanly
+        s_back = run_sim._create_sim_session("white")
+        self.assertFalse(s_back["is_realistic"])
+        self.assertIsNone(s_back["cmd_queue"])
+        self.assertEqual(s_back["controller"].cfg.min_turn_radius_right_m, 0.0)
 
 
 class TestWebAPI(unittest.TestCase):
@@ -281,13 +1240,776 @@ class TestWebAPI(unittest.TestCase):
                 "record_live": True,
                 "speed_cap": app_module.LIVE_SPEED_CAP,
                 "manual_speed": app_module.MANUAL_SPEED_DEFAULT,
+                "sim_direction": "cw",
+                "sim_speed_mult": 1.0,
             },
         )
+
+    def test_web_realistic_sim_options_and_video_upload(self) -> None:
+        client = TestClient(app)
+        # 1. Switch to realistic pink simulator, set CCW & 2x speed, start & verify frames advance
+        r_opt = client.post("/api/options", json={"sim_direction": "ccw", "sim_speed_mult": 2.0})
+        self.assertEqual(r_opt.status_code, 200)
+        self.assertEqual(r_opt.json()["sim_direction"], "ccw")
+        self.assertEqual(r_opt.json()["sim_speed_mult"], 2.0)
+
+        self.assertEqual(client.post("/api/mode", json={"mode": "simulator:pink_realistic"}).status_code, 200)
+        self.assertEqual(client.post("/api/start").status_code, 200)
+        time.sleep(0.5)
+        st = client.get("/api/status").json()
+        self.assertTrue(st["running"])
+        self.assertEqual(st["mode"], "simulator:pink_realistic")
+        self.assertGreater(st["frame"], 2)
+        self.assertEqual(client.post("/api/stop").status_code, 200)
+
+        # 2. Upload MP4 into isolated temp DATA_DIR & reject non-MP4
+        orig_data = app_module.DATA_DIR
+        with tempfile.TemporaryDirectory(prefix="rc_upload_test_") as tmp:
+            app_module.DATA_DIR = Path(tmp)
+            try:
+                bad = client.post("/api/upload_video", files={"file": ("notes.txt", b"hello world 12345678", "text/plain")})
+                self.assertEqual(bad.status_code, 400)
+                ok = client.post("/api/upload_video", files={"file": ("my_test.mp4", b"\x00\x00\x00\x20ftypmp42" + b"0" * 64, "video/mp4")})
+                self.assertEqual(ok.status_code, 200)
+                self.assertEqual(ok.json()["filename"], "my_test.mp4")
+                self.assertIn("my_test.mp4", ok.json()["available_videos"])
+            finally:
+                app_module.DATA_DIR = orig_data
+                app_module._cached_videos = app_module._list_videos()
+
+        # Restore defaults
+        client.post("/api/options", json={"sim_direction": "cw", "sim_speed_mult": 1.0})
 
         # Live modes accepted by /api/mode
         self.assertEqual(client.post("/api/mode", json={"mode": "live:manual"}).status_code, 200)
         self.assertEqual(client.post("/api/mode", json={"mode": "live:auto"}).status_code, 200)
         self.assertEqual(client.post("/api/mode", json={"mode": "simulator"}).status_code, 200)
+
+    def test_h1_nan_clamping_and_manual_command_safety(self) -> None:
+        """H1: NaN/Inf inputs in clamp, CarController._make_state, and _apply_manual_command fail safe to (0.0, 50.0)."""
+        from src.hardware.car_config import CarConfig
+        from src.hardware.car_control import CarController, clamp
+
+        self.assertEqual(clamp(float("nan"), -100.0, 100.0), 0.0)
+        self.assertEqual(clamp(float("inf"), 0.0, 100.0, default=50.0), 50.0)
+
+        car = CarController(CarConfig())
+        st = car._make_state(float("nan"), float("nan"))
+        self.assertEqual(st.throttle_pct, 0.0)
+        self.assertEqual(st.steering_pct, 50.0)
+
+        thr, steer = app_module._apply_manual_command(float("nan"), float("inf"))
+        self.assertEqual(thr, 0.0)
+        self.assertEqual(steer, 50.0)
+
+    def test_h2_heartbeat_consecutive_oserror_resets_to_neutral(self) -> None:
+        """H2: 10 consecutive OSErrors in _heartbeat_loop reset commanded state to safe neutral (0.0, 50.0)."""
+        from src.hardware.car_config import CarConfig
+        from src.hardware.car_control import CarController
+
+        class _FlakySocket:
+            def __init__(self) -> None:
+                self.fail = False
+                self.fail_count = 0
+
+            def sendto(self, data: bytes, addr: tuple[str, int]) -> int:
+                if self.fail:
+                    self.fail_count += 1
+                    raise OSError("simulated WiFi drop")
+                return len(data)
+
+            def close(self) -> None:
+                pass
+
+        sock = _FlakySocket()
+        cfg = CarConfig(heartbeat_hz=200.0)
+        car = CarController(cfg, sock=sock)  # type: ignore[arg-type]
+        car.start()
+        try:
+            car.drive(throttle_pct=40.0, steering_pct=90.0)
+            self.assertEqual(car._state.throttle_pct, 40.0)
+            self.assertEqual(car._state.steering_pct, 90.0)
+
+            sock.fail = True
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline and car._state.throttle_pct != 0.0:
+                time.sleep(0.01)
+
+            self.assertGreaterEqual(sock.fail_count, 10)
+            self.assertEqual(car._state.throttle_pct, 0.0)
+            self.assertEqual(car._state.steering_pct, 50.0)
+        finally:
+            car.stop()
+
+    def test_h4_api_stop_returns_503_when_worker_still_alive(self) -> None:
+        """H4: POST /api/stop returns 503 and preserves _worker_thread if thread.join times out."""
+        class _StubbornThread:
+            def is_alive(self) -> bool:
+                return True
+
+            def join(self, timeout: float | None = None) -> None:
+                return None
+
+        client = TestClient(app)
+        stubborn = _StubbornThread()
+        with app_module._state_lock:
+            orig_thread = app_module._worker_thread
+            orig_running = app_module._state["running"]
+            app_module._worker_thread = stubborn  # type: ignore[assignment]
+            app_module._state["running"] = True
+        try:
+            resp = client.post("/api/stop")
+            self.assertEqual(resp.status_code, 503)
+            self.assertIs(app_module._worker_thread, stubborn)
+            self.assertTrue(app_module._state["running"])
+        finally:
+            with app_module._state_lock:
+                app_module._worker_thread = orig_thread
+                app_module._state["running"] = orig_running
+            app_module._stop_event.clear()
+
+    def test_h6_wall_hold_loopholes_and_d2_reversal_guard(self) -> None:
+        """H6: (a) None frame does not reset Hold, (b) hold_expired_stop skips _smooth_poly, (c) d=2 cannot flip active 100% Hold."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+        ctrl._active_polarity = "black_on_pink"
+        ctrl._detected_polarity = "black_on_pink"
+
+        # (a) Off-mat wood frame (asphalt_center_x is None) during active Hold increments hold, never resets to 0
+        ctrl._wall_fallback_hold_frames = 7
+        ctrl._last_valid_wheel = 100.0
+        wood_frame = np.full((360, 640, 3), (95, 130, 165), dtype=np.uint8)
+        r_wood = ctrl.process_frame(wood_frame, draw_overlay=False)
+        self.assertTrue(r_wood.track_lost)
+        self.assertEqual(ctrl._wall_fallback_hold_frames, 8)
+
+        # (b) On hold_expired_stop (edge_center_pts >= 2 path), _smooth_poly must NOT be overwritten
+        ctrl.reset()
+        ctrl._active_polarity = "black_on_pink"
+        ctrl._detected_polarity = "black_on_pink"
+        sentinel_poly = (0.001, -0.2, 210.0)
+        ctrl._smooth_poly = sentinel_poly
+        ctrl._last_valid_wheel = 100.0
+        ctrl._wall_fallback_hold_frames = cfg.wall_hold_border_max_frames  # already at max_hold
+
+        # Build a pink frame with a single left border visible (edge_center_pts >= 2, d = 0)
+        pink_frame = np.full((360, 640, 3), (140, 100, 195), dtype=np.uint8)
+        cv2.line(pink_frame, (120, 220), (40, 355), (15, 15, 15), 14)
+        r_exp = ctrl.process_frame(pink_frame, draw_overlay=False)
+        self.assertTrue(r_exp.track_lost)
+        self.assertEqual(r_exp.speed, 0.0)
+        self.assertEqual(ctrl._smooth_poly, sentinel_poly)
+
+        # (c) Active 100% right Hold rejects opposite-side d=2 without dual borders, but releases on d>=3
+        ctrl.reset()
+        ctrl._active_polarity = "black_on_pink"
+        ctrl._detected_polarity = "black_on_pink"
+        ctrl._last_valid_wheel = 100.0
+        ctrl._smooth_wheel = 100.0
+        ctrl._wall_fallback_hold_frames = 5
+
+        orig_chain = ctrl._chain_bev_dashes
+        # Inject 2 left-side dashes (d=2, no borders) -> must stay in right Hold (hold=6, lastW=100)
+        ctrl._chain_bev_dashes = lambda *a, **kw: [(138.0, 241.0), (129.0, 231.0)]
+        pure_pink = np.full((360, 640, 3), (140, 100, 195), dtype=np.uint8)
+        r_d2 = ctrl.process_frame(pure_pink, draw_overlay=False)
+        self.assertEqual(ctrl._wall_fallback_hold_frames, 6)
+        self.assertEqual(ctrl._last_valid_wheel, 100.0)
+        self.assertGreater(r_d2.wheel, 90.0)
+
+        # Now inject 3 left-side dashes (d=3) -> must release Hold immediately and steer left
+        ctrl._chain_bev_dashes = lambda *a, **kw: [(135.0, 220.0), (120.0, 180.0), (100.0, 140.0)]
+        r_d3 = ctrl.process_frame(pure_pink, draw_overlay=False)
+        ctrl._chain_bev_dashes = orig_chain
+        self.assertEqual(ctrl._wall_fallback_hold_frames, 0)
+        self.assertLess(ctrl._last_valid_wheel, 50.0)
+
+    def test_sign_clutter_pink_halo_and_wall_crossing_guards(self) -> None:
+        """CV guards: (a) 2D sign cluster rejected while 45px dashes pass, (b) non-pink halo rejected, (c) wall-crossing blocked."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+        ctrl._active_polarity = "black_on_pink"
+        ctrl._detected_polarity = "black_on_pink"
+        bh, bw = cfg.bev_height, cfg.bev_width
+        corridor = np.full((bh, bw), 255, dtype=np.uint8)
+
+        # (a) 4 dense blobs within 35px (decorative sign) rejected; 3 real dashes 45px apart pass
+        sign_mask = np.zeros((bh, bw), dtype=np.uint8)
+        for cx, cy in ((140, 200), (154, 192), (132, 184), (146, 178)):
+            cv2.circle(sign_mask, (cx, cy), 4, 255, -1)
+        self.assertEqual(ctrl._chain_bev_dashes(sign_mask, corridor), [])
+
+        real_mask = np.zeros((bh, bw), dtype=np.uint8)
+        for cx, cy in ((200, 210), (200, 165), (200, 120)):
+            cv2.rectangle(real_mask, (cx - 3, cy - 8), (cx + 3, cy + 8), 255, -1)
+        chained_real = ctrl._chain_bev_dashes(real_mask, corridor)
+        self.assertEqual(len(chained_real), 3)
+
+        # (b) Pink-halo check in _lab_masks: dark blob inside white sign patch rejected, pink-surrounded dash passes
+        bev_bgr = np.full((bh, bw, 3), (140, 100, 195), dtype=np.uint8)
+        # White sign patch on left with dark dot inside
+        cv2.circle(bev_bgr, (140, 180), 22, (230, 230, 230), -1)
+        cv2.circle(bev_bgr, (140, 180), 5, (15, 15, 15), -1)
+        # Genuine black dash on saturated pink at center
+        cv2.rectangle(bev_bgr, (197, 172), (203, 188), (15, 15, 15), -1)
+        bev_lab = cv2.cvtColor(bev_bgr, cv2.COLOR_BGR2LAB)
+        dash_m, _, _, _ = ctrl._lab_masks(bev_lab)
+        self.assertEqual(int(np.count_nonzero(dash_m[170:190, 130:150])), 0)
+        self.assertGreater(int(np.count_nonzero(dash_m[170:190, 194:206])), 0)
+
+        # (c) Dash chain blocked from crossing a solid border wall in walls_mask
+        split_mask = np.zeros((bh, bw), dtype=np.uint8)
+        cv2.rectangle(split_mask, (197, 200), (203, 216), 255, -1)
+        cv2.rectangle(split_mask, (197, 140), (203, 156), 255, -1)
+        walls_m = np.zeros((bh, bw), dtype=np.uint8)
+        cv2.line(walls_m, (150, 178), (250, 178), 255, 5)
+        chained_blocked = ctrl._chain_bev_dashes(split_mask, corridor, walls_mask=walls_m)
+        self.assertEqual(len(chained_blocked), 1)
+
+    def test_single_border_bounds_exclude_opposite_border_stub_symmetrically(self) -> None:
+        """Single-border _get_road_x_bounds excludes clipped opposite-border stubs (~2.0*half_w) while keeping real dashes (~1.0*half_w)."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+        ctrl._active_polarity = "black_on_pink"
+        ctrl._detected_polarity = "black_on_pink"
+        ctrl._lane_half_width_ema = 60.0
+        bh, bw = cfg.bev_height, cfg.bev_width
+        corridor = np.full((bh, bw), 255, dtype=np.uint8)
+
+        # Case 1: Left outer border only at xl = 115 -> centerline ~175, right inner border stub ~255
+        left_poly = (0.0, 0.0, 115.0)
+        mask_l = np.zeros((bh, bw), dtype=np.uint8)
+        cv2.rectangle(mask_l, (172, 210), (178, 226), 255, -1)  # real dash near xl + 1.0*half_w
+        cv2.rectangle(mask_l, (182, 165), (188, 181), 255, -1)  # real dash near xl + 1.15*half_w
+        cv2.rectangle(mask_l, (250, 238), (262, 248), 255, -1)  # inner-right border stub near xl + 2.35*half_w
+        chained_l = ctrl._chain_bev_dashes(mask_l, corridor, left_poly=left_poly, right_poly=None)
+        self.assertEqual(len(chained_l), 2)
+        for cx, _ in chained_l:
+            self.assertLess(cx, 220.0)
+
+        # Case 2: Symmetric right outer border only at xr = 285 -> centerline ~225, left inner border stub ~145
+        right_poly = (0.0, 0.0, 285.0)
+        mask_r = np.zeros((bh, bw), dtype=np.uint8)
+        cv2.rectangle(mask_r, (222, 210), (228, 226), 255, -1)  # real dash near xr - 1.0*half_w
+        cv2.rectangle(mask_r, (212, 165), (218, 181), 255, -1)  # real dash near xr - 1.15*half_w
+        cv2.rectangle(mask_r, (138, 238), (150, 248), 255, -1)  # inner-left border stub near xr - 2.35*half_w
+        chained_r = ctrl._chain_bev_dashes(mask_r, corridor, left_poly=None, right_poly=right_poly)
+        self.assertEqual(len(chained_r), 2)
+        for cx, _ in chained_r:
+            self.assertGreater(cx, 180.0)
+
+    def test_q1_truncated_horizon_blocks_speed_surge_and_full_straight_accelerates(self) -> None:
+        """Q1: Truncated d<=3/short-far_dy horizon stays at corner speed & la<=0.38; full straight accelerates smoothly and brakes immediately."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+
+        # 1. Truncated horizon (has_straight_horizon=False, far_dy=12, curv=0) -> min_speed & no straight la jump
+        ctrl._smooth_la_ratio = cfg.sharp_turn_lookahead_ratio
+        la_trunc = ctrl._compute_lookahead_ratio(0.0, False, far_dx=1.5, has_straight_horizon=False)
+        self.assertLessEqual(la_trunc, cfg.lookahead_from_bottom_ratio + 1e-6)
+        spd_trunc = ctrl._compute_speed(wheel=50.0, curvature_a=0.0, far_dx=1.5, far_dy=12.0, fallback=False, has_straight_horizon=False)
+        self.assertEqual(spd_trunc, cfg.min_speed)
+
+        # 2. Full-horizon straight (has_straight_horizon=True, far_dy=60, curv=0) -> expands la & accelerates
+        for _ in range(15):
+            la_str = ctrl._compute_lookahead_ratio(0.0, False, far_dx=2.0, has_straight_horizon=True)
+        self.assertGreater(la_str, 0.50)
+        spd_str = ctrl._compute_speed(wheel=50.0, curvature_a=0.0, far_dx=2.0, far_dy=60.0, fallback=False, has_straight_horizon=True)
+        self.assertEqual(spd_str, cfg.max_speed)
+
+        # 3. End-to-end asymmetric speed slew on process_frame: full-horizon pink straight ramps smoothly, sharp turn brakes immediately
+        ctrl.reset()
+        ctrl._active_polarity = "black_on_pink"
+        ctrl._detected_polarity = "black_on_pink"
+        pink = np.full((360, 640, 3), (140, 100, 195), dtype=np.uint8)
+        orig_chain = ctrl._chain_bev_dashes
+        # Feed 15 frames of full-horizon straight (5 dashes, y_span=160 px)
+        ctrl._chain_bev_dashes = lambda *a, **kw: [(200.0, 240.0), (200.0, 200.0), (200.0, 160.0), (200.0, 120.0), (200.0, 80.0)]
+        r1 = ctrl.process_frame(pink, draw_overlay=False)
+        self.assertLess(r1.speed, 65.0)  # slow-release: 1 frame cannot spike to 95
+        for _ in range(14):
+            r_fast = ctrl.process_frame(pink, draw_overlay=False)
+        self.assertGreater(r_fast.speed, 88.0)  # full straight reaches top speed cleanly
+
+        # Single frame with sharp curve -> immediate fast-attack brake
+        ctrl._chain_bev_dashes = lambda *a, **kw: [(200.0, 240.0), (235.0, 210.0), (285.0, 190.0)]
+        r_brake = ctrl.process_frame(pink, draw_overlay=False)
+        ctrl._chain_bev_dashes = orig_chain
+        self.assertAlmostEqual(r_brake.speed, cfg.min_speed, places=1)
+
+    def test_hold_release_seeds_smooth_state_cleanly_from_new_geometry(self) -> None:
+        """Releasing a >=4-frame Wall-Hold onto a curved dual-border midpoint seeds _smooth_poly/_smooth_target_x cleanly (no center-fallback poisoning)."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+        ctrl._active_polarity = "black_on_pink"
+        ctrl._detected_polarity = "black_on_pink"
+        pink = np.full((360, 640, 3), (140, 100, 195), dtype=np.uint8)
+
+        # Simulate 5 frames of sharp-right Wall-Hold with asphalt_center_x near center (193 px)
+        ctrl._last_valid_wheel = 98.0
+        ctrl._smooth_wheel = 98.0
+        ctrl._wall_fallback_hold_frames = 5
+        ctrl._smooth_poly = (0.0, 0.0, 193.0)
+        ctrl._smooth_target_x = 193.0
+
+        # Release onto dual borders curving right (at la_y~188, center x ~ 225 px > 200)
+        ys = np.linspace(220.0, 120.0, 10)
+        l_pts = [(160.0 + 0.004 * (220.0 - y) ** 2, float(y)) for y in ys]
+        r_pts = [(260.0 + 0.004 * (220.0 - y) ** 2, float(y)) for y in ys]
+        ec_pts = [(0.5 * (lp[0] + rp[0]), lp[1]) for lp, rp in zip(l_pts, r_pts)]
+        ctrl._extract_corridor_edges = lambda *a, **kw: (ec_pts, l_pts, r_pts, 0.85, 120.0)
+        ctrl._chain_bev_dashes = lambda *a, **kw: []
+
+        res = ctrl.process_frame(pink, dt=0.04, draw_overlay=False)
+        self.assertEqual(ctrl._wall_fallback_hold_frames, 0)
+        self.assertGreater(ctrl._smooth_target_x, 210.0)
+        pp = ctrl._compute_pure_pursuit_wheel(ctrl._smooth_target_x, cfg.bev_height * (1.0 - ctrl._smooth_la_ratio))
+        self.assertGreater(pp, 55.0)
+        self.assertGreater(res.wheel, 55.0)
+
+    def test_dual_border_slope_guard_holds_sharp_turn_with_h19_cap_and_releases_straight(self) -> None:
+        """L/R=1/1, d=0 with >=38deg centerline in Hold direction keeps Hold active (capped at h<=19), while ~0deg releases Hold."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+        ctrl._active_polarity = "black_on_pink"
+        ctrl._detected_polarity = "black_on_pink"
+        pink = np.full((360, 640, 3), (140, 100, 195), dtype=np.uint8)
+        ctrl._chain_bev_dashes = lambda *a, **kw: []
+
+        # 1. Start in active sharp-right Wall-Hold at h=19, release candidate L/R=1/1 angled +55 deg right
+        ctrl._last_valid_wheel = 99.6
+        ctrl._smooth_wheel = 99.6
+        ctrl._wall_fallback_hold_frames = 19
+        ys = np.linspace(210.0, 120.0, 8)  # dy = 90, dx = +130 -> ~55.3 deg > 38 deg
+        l_ang = [(120.0 + 130.0 * ((210.0 - y) / 90.0), float(y)) for y in ys]
+        r_ang = [(200.0 + 130.0 * ((210.0 - y) / 90.0), float(y)) for y in ys]
+        ec_ang = [(0.5 * (lp[0] + rp[0]), lp[1]) for lp, rp in zip(l_ang, r_ang)]
+        ctrl._extract_corridor_edges = lambda *a, **kw: (ec_ang, l_ang, r_ang, 0.85, 120.0)
+
+        res_hold = ctrl.process_frame(pink, dt=0.04, draw_overlay=False)
+        self.assertFalse(res_hold.track_lost)
+        self.assertEqual(ctrl._wall_fallback_hold_frames, 19)  # capped at wall_hold_max_frames - 1
+        self.assertAlmostEqual(res_hold.wheel, 99.6, places=1)
+
+        # 2. Subsequent low-wall frame (ec_n=0, walls_px<800) must NOT false-trip hold_expired_stop on frame 1 (h=19 -> 20, still running)
+        ctrl._extract_corridor_edges = lambda *a, **kw: ([], [], [], 0.0, None)
+        ctrl._asphalt_mass_center = lambda *a, **kw: 200.0
+        res_low_wall = ctrl.process_frame(pink, dt=0.04, draw_overlay=False)
+        self.assertFalse(res_low_wall.track_lost)
+        self.assertEqual(ctrl._wall_fallback_hold_frames, 20)
+
+        # 3. Straightened dual borders (~0 deg) release Hold immediately
+        ctrl._wall_fallback_hold_frames = 15
+        l_str = [(140.0, float(y)) for y in ys]
+        r_str = [(260.0, float(y)) for y in ys]
+        ec_str = [(200.0, float(y)) for y in ys]
+        ctrl._extract_corridor_edges = lambda *a, **kw: (ec_str, l_str, r_str, 0.85, 120.0)
+        res_rel = ctrl.process_frame(pink, dt=0.04, draw_overlay=False)
+        self.assertFalse(res_rel.track_lost)
+        self.assertEqual(ctrl._wall_fallback_hold_frames, 0)
+        self.assertLess(res_rel.wheel, 90.0)
+
+    def test_illumination_adaptive_dim_pink_detected_and_warm_wood_rejected(self) -> None:
+        """Adaptive CIELAB thresholds detect dim-lit pink mat (L~70, A~139, A-B~13) while rejecting dim warm wood/floor (A~136, B~142)."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+        ctrl._active_polarity = "black_on_pink"
+        ctrl._detected_polarity = "black_on_pink"
+        bh, bw = cfg.bev_height, cfg.bev_width
+
+        # 1. Dim-lit pink mat with a dark vertical stripe (to ensure non-blank std(L) >= 4)
+        dim_pink_lab = np.zeros((bh, bw, 3), dtype=np.uint8)
+        dim_pink_lab[:, :, 0] = 70   # L ~ 70
+        dim_pink_lab[:, :, 1] = 139  # A ~ 139 (below bright-room 142)
+        dim_pink_lab[:, :, 2] = 126  # B ~ 126 -> A - B = 13 (below bright-room 16)
+        dim_pink_lab[:, 196:204, 0] = 35  # dark center dash/border stroke
+        _, corridor_pink, _, _ = ctrl._lab_masks(dim_pink_lab)
+        self.assertGreater(int(np.count_nonzero(corridor_pink)), 5000)
+
+        # 2. Dim warm wood / off-mat floor (L ~ 70, A ~ 136, B ~ 142 -> A - B = -6) -> rejected
+        dim_wood_lab = np.zeros((bh, bw, 3), dtype=np.uint8)
+        dim_wood_lab[:, :, 0] = 70
+        dim_wood_lab[:, :, 1] = 136
+        dim_wood_lab[:, :, 2] = 142
+        dim_wood_lab[:, 196:204, 0] = 35
+        _, corridor_wood, _, _ = ctrl._lab_masks(dim_wood_lab)
+        self.assertEqual(int(np.count_nonzero(corridor_wood)), 0)
+
+        # 3. Far-BEV desaturated pink under grazing light (L ~ 118, A ~ 138, B ~ 124 -> A - B = 14) -> detected
+        far_pink_lab = np.zeros((bh, bw, 3), dtype=np.uint8)
+        far_pink_lab[:, :, 0] = 118
+        far_pink_lab[:, :, 1] = 138
+        far_pink_lab[:, :, 2] = 124
+        far_pink_lab[:, 196:204, 0] = 45
+        _, corridor_far_pink, _, _ = ctrl._lab_masks(far_pink_lab)
+        self.assertGreater(int(np.count_nonzero(corridor_far_pink)), 5000)
+
+        # 4. Bright off-mat floor (L ~ 118, A ~ 130, B ~ 128 -> A - B = 2) -> rejected
+        floor_lab = np.zeros((bh, bw, 3), dtype=np.uint8)
+        floor_lab[:, :, 0] = 118
+        floor_lab[:, :, 1] = 130
+        floor_lab[:, :, 2] = 128
+        floor_lab[:, 196:204, 0] = 45
+        _, corridor_floor, _, _ = ctrl._lab_masks(floor_lab)
+        self.assertEqual(int(np.count_nonzero(corridor_floor)), 0)
+
+    def test_narrow_island_borders_rejected_by_calibrated_min_half_width(self) -> None:
+        """Under live config (default_lane_half_width_px=76), parallel borders 76px apart (half_w=38px) are rejected and do not shrink _lane_half_width_ema, while real lane (half_w=60px) passes."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+        bh = cfg.bev_height
+        rows = np.arange(bh - 10, int(bh * 0.35), -8, dtype=int)
+
+        # 1. Narrow empty island: xr - xl = 76 px -> half_w = 38.0 px < 47.12 px
+        init_hw = ctrl._lane_half_width_ema
+        left_island = [(162.0, float(y)) for y in rows]
+        right_island = [(238.0, float(y)) for y in rows]
+        center_island, _, _, _ = ctrl._build_edge_curves_and_centers(left_island, right_island, rows, bh)
+        self.assertEqual(len(center_island), 0)
+        self.assertAlmostEqual(ctrl._lane_half_width_ema, init_hw, places=6)
+
+        # 2. Real lane: xr - xl = 120 px -> half_w = 60.0 px >= 47.12 px
+        left_real = [(140.0, float(y)) for y in rows]
+        right_real = [(260.0, float(y)) for y in rows]
+        center_real, _, _, _ = ctrl._build_edge_curves_and_centers(left_real, right_real, rows, bh)
+        self.assertEqual(len(center_real), len(rows))
+        self.assertLess(ctrl._lane_half_width_ema, init_hw)
+        self.assertGreater(ctrl._lane_half_width_ema, 55.0)
+
+    def test_h6_25pct_hold_blocks_d2_reversal_without_dual_borders(self) -> None:
+        """Active Wall-Hold at 76.6% (|W - 50| = 26.6% >= 25%) blocks d == 2 top-left noise reversal without dual borders."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+        ctrl._active_polarity = "black_on_pink"
+        ctrl._detected_polarity = "black_on_pink"
+        ctrl._last_valid_wheel = 76.6
+        ctrl._smooth_wheel = 76.6
+        ctrl._wall_fallback_hold_frames = 10
+
+        pink = np.full((360, 640, 3), (140, 100, 195), dtype=np.uint8)
+        ctrl._extract_corridor_edges = lambda *a, **kw: ([], [], [], 0.0, None)
+        ctrl._chain_bev_dashes = lambda *a, **kw: [(0.2, 70.5), (9.2, 39.9)]
+
+        res = ctrl.process_frame(pink, dt=0.04, draw_overlay=False)
+        self.assertFalse(res.track_lost)
+        self.assertEqual(ctrl._wall_fallback_hold_frames, 11)
+        self.assertAlmostEqual(res.wheel, 76.6, places=1)
+        self.assertAlmostEqual(ctrl._last_valid_wheel, 76.6, places=1)
+
+    def test_d1_dual_border_slope_guard_holds_sharp_turn_and_releases_straight(self) -> None:
+        """Active Wall-Hold with d == 1 and L/R=1/1 angled >=38deg holds with h<=19 cap, and releases once straightened <38deg."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+        ctrl._active_polarity = "black_on_pink"
+        ctrl._detected_polarity = "black_on_pink"
+        pink = np.full((360, 640, 3), (140, 100, 195), dtype=np.uint8)
+        ctrl._chain_bev_dashes = lambda *a, **kw: [(103.1, 74.2)]
+
+        # 1. Angled +55 deg right with d=1 stray left dash -> stays in Hold, capped at h=19
+        ctrl._last_valid_wheel = 81.8
+        ctrl._smooth_wheel = 81.8
+        ctrl._wall_fallback_hold_frames = 19
+        ys = np.linspace(210.0, 120.0, 8)  # dy = 90, dx = +130 -> ~55.3 deg >= 38 deg
+        l_ang = [(120.0 + 130.0 * ((210.0 - y) / 90.0), float(y)) for y in ys]
+        r_ang = [(200.0 + 130.0 * ((210.0 - y) / 90.0), float(y)) for y in ys]
+        ec_ang = [(0.5 * (lp[0] + rp[0]), lp[1]) for lp, rp in zip(l_ang, r_ang)]
+        ctrl._extract_corridor_edges = lambda *a, **kw: (ec_ang, l_ang, r_ang, 0.85, 120.0)
+
+        res_hold = ctrl.process_frame(pink, dt=0.04, draw_overlay=False)
+        self.assertFalse(res_hold.track_lost)
+        self.assertEqual(ctrl._wall_fallback_hold_frames, 19)
+        self.assertAlmostEqual(res_hold.wheel, 81.8, places=1)
+
+        # 2. Straightened dual borders (~0 deg) with d=1 -> releases Hold cleanly
+        l_str = [(140.0, float(y)) for y in ys]
+        r_str = [(260.0, float(y)) for y in ys]
+        ec_str = [(200.0, float(y)) for y in ys]
+        ctrl._extract_corridor_edges = lambda *a, **kw: (ec_str, l_str, r_str, 0.85, 120.0)
+        res_rel = ctrl.process_frame(pink, dt=0.04, draw_overlay=False)
+        self.assertFalse(res_rel.track_lost)
+        self.assertEqual(ctrl._wall_fallback_hold_frames, 0)
+        self.assertLess(res_rel.wheel, 75.0)
+
+    def test_low_walls_3frame_debounce_keeps_40f_cap_then_drops_to_20f(self) -> None:
+        """At h>=21, 1-2 frames with walls_px<800 keep the 40f border Hold cap active; the 3rd consecutive low-wall frame drops cap to 20f and triggers hold_expired_stop."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+        ctrl._active_polarity = "black_on_pink"
+        ctrl._detected_polarity = "black_on_pink"
+        ctrl._last_valid_wheel = 95.0
+        ctrl._smooth_wheel = 95.0
+        ctrl._wall_fallback_hold_frames = 21
+        ctrl._low_walls_streak = 0
+
+        # Pure pink frame (healthy surface, walls_px = 0 < 800, ec_n = 0, d = 0)
+        pink = np.full((360, 640, 3), (140, 100, 195), dtype=np.uint8)
+        ctrl._extract_corridor_edges = lambda *a, **kw: ([], [], [], 0.0, None)
+        ctrl._chain_bev_dashes = lambda *a, **kw: []
+        ctrl._asphalt_mass_center = lambda *a, **kw: 200.0
+
+        # Frame 1 (low_walls_streak=1 < 3): stays in Hold under 40f cap (h=21 -> 22)
+        r1 = ctrl.process_frame(pink, dt=0.04, draw_overlay=False)
+        self.assertFalse(r1.track_lost)
+        self.assertEqual(ctrl._low_walls_streak, 1)
+        self.assertEqual(ctrl._wall_fallback_hold_frames, 22)
+
+        # Frame 2 (low_walls_streak=2 < 3): stays in Hold under 40f cap (h=22 -> 23)
+        r2 = ctrl.process_frame(pink, dt=0.04, draw_overlay=False)
+        self.assertFalse(r2.track_lost)
+        self.assertEqual(ctrl._low_walls_streak, 2)
+        self.assertEqual(ctrl._wall_fallback_hold_frames, 23)
+
+        # Frame 3 (low_walls_streak=3 >= 3): cap drops to 20f -> h=23 >= 20 -> hold_expired_stop (TRACK LOST, speed=0)
+        r3 = ctrl.process_frame(pink, dt=0.04, draw_overlay=False)
+        self.assertTrue(r3.track_lost)
+        self.assertEqual(r3.speed, 0.0)
+        self.assertEqual(ctrl._low_walls_streak, 3)
+
+    def test_realistic_sim_lighting_profiles_deterministic_and_calibrated(self) -> None:
+        """Realistic simulator dim/uneven lighting profiles are deterministic and compress BEV L/A/B toward real room shifts."""
+        from src.realistic_sim import RealisticTrackEnvironment
+
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+
+        env_norm = RealisticTrackEnvironment(theme="pink_realistic", lighting="normal", seed=42, live_vision_cfg=cfg)
+        env_dim_a = RealisticTrackEnvironment(theme="pink_realistic", lighting="dim", seed=42, live_vision_cfg=cfg)
+        env_dim_b = RealisticTrackEnvironment(theme="pink_realistic", lighting="dim", seed=42, live_vision_cfg=cfg)
+        env_uneven = RealisticTrackEnvironment(theme="pink_realistic", lighting="uneven", seed=42, live_vision_cfg=cfg)
+
+        sx, sy, st = env_norm.spawn_pose()
+        f_norm = env_norm.render_fpv(sx, sy, st)
+        f_dim_a = env_dim_a.render_fpv(sx, sy, st)
+        f_dim_b = env_dim_b.render_fpv(sx, sy, st)
+        f_uneven = env_uneven.render_fpv(sx, sy, st)
+
+        # Deterministic with identical seed
+        self.assertTrue(np.array_equal(f_dim_a, f_dim_b))
+
+        # Calibrated BEV LAB shifts
+        v = ctrl._bev_valid_bool
+        lab_norm = cv2.cvtColor(cv2.warpPerspective(f_norm, ctrl._M, (cfg.bev_width, cfg.bev_height)), cv2.COLOR_BGR2LAB)
+        lab_dim = cv2.cvtColor(cv2.warpPerspective(f_dim_a, ctrl._M, (cfg.bev_width, cfg.bev_height)), cv2.COLOR_BGR2LAB)
+        lab_un = cv2.cvtColor(cv2.warpPerspective(f_uneven, ctrl._M, (cfg.bev_width, cfg.bev_height)), cv2.COLOR_BGR2LAB)
+
+        self.assertGreater(float(np.median(lab_norm[:, :, 0][v])), float(np.median(lab_dim[:, :, 0][v])) + 30.0)
+        self.assertLessEqual(float(np.median(lab_dim[:, :, 0][v])), 95.0)
+        self.assertGreaterEqual(float(np.median(lab_dim[:, :, 0][v])), 75.0)
+        self.assertLess(float(np.median(lab_un[:, :, 1][v])), float(np.median(lab_norm[:, :, 1][v])) - 20.0)
+
+    def test_realistic_sim_fault_injection_deterministic_and_bounded(self) -> None:
+        """Realistic simulator standard fault injection is deterministic per seed, triggers blur/flicker/noise, and keeps pitch within +-1 deg."""
+        from src.realistic_sim import RealisticTrackEnvironment
+
+        env1 = RealisticTrackEnvironment(theme="pink_realistic", fault_profile="standard", seed=42)
+        env2 = RealisticTrackEnvironment(theme="pink_realistic", fault_profile="standard", seed=42)
+        sx, sy, st = env1.spawn_pose()
+
+        seen = {"blur": False, "flicker": False, "edge_noise": False}
+        max_abs_pitch = 0.0
+        for i in range(140):
+            f1 = env1.render_fpv(sx, sy, st)
+            f2 = env2.render_fpv(sx, sy, st)
+            if i < 5:
+                self.assertTrue(np.array_equal(f1, f2))
+            flags = env1.last_fault_flags
+            seen["blur"] = seen["blur"] or bool(flags["blur"])
+            seen["flicker"] = seen["flicker"] or bool(flags["flicker"])
+            seen["edge_noise"] = seen["edge_noise"] or bool(flags["edge_noise"])
+            max_abs_pitch = max(max_abs_pitch, abs(float(flags["pitch_deg"])))
+
+        self.assertTrue(seen["blur"])
+        self.assertTrue(seen["flicker"])
+        self.assertTrue(seen["edge_noise"])
+        self.assertGreater(max_abs_pitch, 0.05)
+        self.assertLessEqual(max_abs_pitch, 1.0 + 1e-6)
+
+    def test_resolve_polarity_cold_start_dim_pink_locks_black_on_pink(self) -> None:
+        """Cold-start in auto polarity on a dim/grazing pink mat (L=85, A=139, A-B=14) locks black_on_pink."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+        bh, bw = cfg.bev_height, cfg.bev_width
+        dim_pink_lab = np.zeros((bh, bw, 3), dtype=np.uint8)
+        dim_pink_lab[:, :, 0] = 85
+        dim_pink_lab[:, :, 1] = 139
+        dim_pink_lab[:, :, 2] = 125  # A - B = 14
+        dim_pink_lab[:, 196:204, 0] = 35  # non-blank dark stroke so std(L) >= 4
+
+        pol = ""
+        for _ in range(4):
+            pol = ctrl._resolve_polarity(dim_pink_lab)
+        self.assertEqual(pol, "black_on_pink")
+        self.assertEqual(ctrl._detected_polarity, "black_on_pink")
+
+    def test_resolve_polarity_cold_start_dim_white_and_warm_wood_never_lock_pink(self) -> None:
+        """Cold-start in auto polarity on dim white (L=95, A=128, B=128) and warm wood (L=90, A=135, B=140) never locks black_on_pink."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        bh, bw = cfg.bev_height, cfg.bev_width
+
+        # 1. Dim neutral white mat (A=128, B=128 -> A-B=0)
+        ctrl_w = LaneController(cfg)
+        dim_white = np.zeros((bh, bw, 3), dtype=np.uint8)
+        dim_white[:, :, 0] = 95
+        dim_white[:, :, 1] = 128
+        dim_white[:, :, 2] = 128
+        dim_white[:, 196:204, 0] = 30
+        pol_w = ""
+        for _ in range(4):
+            pol_w = ctrl_w._resolve_polarity(dim_white)
+        self.assertNotEqual(pol_w, "black_on_pink")
+
+        # 2. Warm wood floor (L=90, A=135, B=140 -> A-B=-5)
+        ctrl_wd = LaneController(cfg)
+        warm_wood = np.zeros((bh, bw, 3), dtype=np.uint8)
+        warm_wood[:, :, 0] = 90
+        warm_wood[:, :, 1] = 135
+        warm_wood[:, :, 2] = 140
+        warm_wood[:, 196:204, 0] = 30
+        pol_wd = ""
+        for _ in range(4):
+            pol_wd = ctrl_wd._resolve_polarity(warm_wood)
+        self.assertNotEqual(pol_wd, "black_on_pink")
+
+    def test_adaptive_blur_gate_keeps_sharp_frames_and_damps_dterm_on_blur(self) -> None:
+        """Sharp frames keep d_scale == 1.0 while a Gaussian-blurred frame drops d_scale and damps D-term."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+        ctrl._active_polarity = "black_on_pink"
+        ctrl._detected_polarity = "black_on_pink"
+
+        # Build a sharp pink frame with crisp dark dashes/borders so LapVar is high
+        sharp = np.full((360, 640, 3), (145, 92, 185), dtype=np.uint8)
+        for y in range(225, 345, 18):
+            cv2.rectangle(sharp, (310, y), (330, y + 8), (20, 18, 22), -1)
+        cv2.line(sharp, (180, 355), (250, 220), (20, 18, 22), 5)
+        cv2.line(sharp, (460, 355), (390, 220), (20, 18, 22), 5)
+
+        # Warm up sharpness baseline on sharp frames -> d_scale stays 1.0
+        for _ in range(5):
+            ctrl.process_frame(sharp, dt=0.04, draw_overlay=False)
+        self.assertAlmostEqual(ctrl._last_blur_d_scale, 1.0, places=4)
+        baseline_ema = float(ctrl._sharpness_ema)
+
+        # Strong Gaussian blur -> d_scale drops near 0 and baseline does NOT collapse
+        blurred = cv2.GaussianBlur(sharp, (11, 11), 3.0)
+        ctrl.process_frame(blurred, dt=0.04, draw_overlay=False)
+        self.assertLess(ctrl._last_blur_d_scale, 0.25)
+        self.assertAlmostEqual(float(ctrl._sharpness_ema), baseline_ema, places=4)
+
+    def test_blurry_frame_d0_blocks_premature_wall_hold_release(self) -> None:
+        """A blurred frame with d == 0 and L/R = 1/1 does NOT prematurely release an active Wall-Hold."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+        ctrl._active_polarity = "black_on_pink"
+        ctrl._detected_polarity = "black_on_pink"
+
+        sharp = np.full((360, 640, 3), (145, 92, 185), dtype=np.uint8)
+        for y in range(225, 345, 18):
+            cv2.rectangle(sharp, (310, y), (330, y + 8), (20, 18, 22), -1)
+        cv2.line(sharp, (180, 355), (250, 220), (20, 18, 22), 5)
+        cv2.line(sharp, (460, 355), (390, 220), (20, 18, 22), 5)
+        for _ in range(3):
+            ctrl.process_frame(sharp, dt=0.04, draw_overlay=False)
+        self.assertIsNotNone(ctrl._sharpness_ema)
+
+        # Enter active right Wall-Hold and feed a blurred frame with d=0 and straightened L/R=1/1
+        ctrl._last_valid_wheel = 96.0
+        ctrl._smooth_wheel = 96.0
+        ctrl._wall_fallback_hold_frames = 8
+        ys = np.linspace(210.0, 120.0, 8)
+        l_str = [(140.0, float(y)) for y in ys]
+        r_str = [(260.0, float(y)) for y in ys]
+        ec_str = [(200.0, float(y)) for y in ys]
+        ctrl._extract_corridor_edges = lambda *a, **kw: (ec_str, l_str, r_str, 0.85, 120.0)
+        ctrl._chain_bev_dashes = lambda *a, **kw: []
+
+        blurred = cv2.GaussianBlur(sharp, (11, 11), 3.0)
+        res_blur = ctrl.process_frame(blurred, dt=0.04, draw_overlay=False)
+        self.assertFalse(res_blur.track_lost)
+        self.assertEqual(ctrl._wall_fallback_hold_frames, 9)
+        self.assertAlmostEqual(res_blur.wheel, 96.0, places=1)
+
+        # Once sharp returns, straightened L/R=1/1 releases Hold cleanly
+        res_sharp = ctrl.process_frame(sharp, dt=0.04, draw_overlay=False)
+        self.assertFalse(res_sharp.track_lost)
+        self.assertEqual(ctrl._wall_fallback_hold_frames, 0)
+
+    def test_per_frame_border_swap_guard_rejects_right_landing_on_prev_left(self) -> None:
+        """Per-frame L<->R swap guard rejects a Right border candidate landing on previous frame's Left border (without 3 lost frames)."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+        bh, bw = cfg.bev_height, cfg.bev_width
+        # Establish valid previous left border at x=140, right border at x=260
+        ctrl._smooth_left_poly = (0.0, 0.0, 140.0)
+        ctrl._smooth_right_poly = (0.0, 0.0, 260.0)
+        ctrl._last_left_y_span = (220.0, 100.0)
+        ctrl._last_right_y_span = (220.0, 100.0)
+        ctrl._left_missed = 0
+        ctrl._right_missed = 0
+
+        # Simulate a frame where raycast returns right_pts landed at x=142 (on prev_left!)
+        ys = np.linspace(220.0, 100.0, 8)
+        swapped_r = [(142.0, float(y)) for y in ys]
+        ctrl._scan_continuous_edges = lambda *a, **kw: ([], swapped_r)
+
+        dummy_corr = np.full((bh, bw), 255, dtype=np.uint8)
+        ec, lc, rc, ecf, _ = ctrl._extract_corridor_edges(dummy_corr)
+        # Swapped right border must be dropped (not accepted as valid right poly)
+        self.assertIsNone(ctrl._smooth_right_poly)
+        self.assertEqual(len(rc), 0)
+
+    def test_cached_border_econf66_enters_wall_hold_instead_of_fallback_mid_turn(self) -> None:
+        """One live + one cached border (edge_conf=0.66 < 0.72) during a sharp turn (|lastW-50|>=25%) enters Wall-Hold instead of ASPHALT FALLBACK."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+        ctrl._active_polarity = "black_on_pink"
+        ctrl._detected_polarity = "black_on_pink"
+        ctrl._last_valid_wheel = 0.0
+        ctrl._smooth_wheel = 0.0
+        ctrl._wall_fallback_hold_frames = 0
+
+        pink = np.full((360, 640, 3), (140, 100, 195), dtype=np.uint8)
+        ys = np.linspace(210.0, 120.0, 8)
+        l_pts = [(140.0, float(y)) for y in ys]
+        r_pts = [(260.0, float(y)) for y in ys]
+        ec_pts = [(200.0, float(y)) for y in ys]
+        # Simulate e_conf = 0.66 (one live + one coasting cached border -> L/R=1/1 but not has_dual_border_lock)
+        ctrl._extract_corridor_edges = lambda *a, **kw: (ec_pts, l_pts, r_pts, 0.66, 120.0)
+        ctrl._chain_bev_dashes = lambda *a, **kw: []
+
+        res = ctrl.process_frame(pink, dt=0.04, draw_overlay=False)
+        self.assertFalse(res.track_lost)
+        self.assertEqual(ctrl._wall_fallback_hold_frames, 1)
+        self.assertLess(res.wheel, 10.0)
+
+    def test_pp_center_softening_smoothly_damps_small_angles_and_preserves_endpoints(self) -> None:
+        """Localized C1 smoothstep center-softening damps |u|<0.35 and is exact 1.0x for |u|>=0.35."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        cfg.pp_center_soft_gain = 0.70
+        ctrl = LaneController(cfg)
+
+        # Endpoints, center, and turn-in zone (|u| >= 0.35 -> W <= 32.5 or W >= 67.5) map identically
+        for exact_w in (0.0, 20.0, 30.0, 32.5, 50.0, 67.5, 70.0, 80.0, 100.0):
+            self.assertAlmostEqual(ctrl._apply_pp_center_softening(exact_w), exact_w, places=6)
+
+        # Small deviations inside |u| < 0.35 are damped symmetrically and preserve sign
+        w_right = ctrl._apply_pp_center_softening(60.0)
+        w_left = ctrl._apply_pp_center_softening(40.0)
+        self.assertGreater(w_right, 50.0)
+        self.assertLess(w_right, 60.0)
+        self.assertAlmostEqual(w_right - 50.0, 50.0 - w_left, places=6)
+
+        # Monotonicity across [0, 100]
+        vals = [ctrl._apply_pp_center_softening(float(x)) for x in range(0, 101, 5)]
+        self.assertTrue(all(vals[i] < vals[i + 1] for i in range(len(vals) - 1)))
+
+    def test_pp_center_softening_gain_one_is_exact_noop(self) -> None:
+        """Setting pp_center_soft_gain=1.0 is an exact no-op."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        cfg.pp_center_soft_gain = 1.0
+        ctrl = LaneController(cfg)
+        for w in (0.0, 12.5, 37.3, 50.0, 62.7, 87.5, 100.0):
+            self.assertEqual(ctrl._apply_pp_center_softening(w), w)
 
 
 if __name__ == "__main__":

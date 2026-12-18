@@ -1,58 +1,64 @@
-# Testing Strategy & Benchmark Plan
+# Testing Strategy & Verification Benchmarks
 
-**Project:** Real-time Autonomous Control of RC Cars (Ex4: The Amazing Race)  
-**Scope:** Automated verification, parameter tuning, and real-video regression across all supported tracks and surfaces.
+Our verification strategy combines fast deterministic unit/API tests with a 7-configuration closed-loop simulator benchmark matrix and real-video regression checks.
 
 ---
 
 ## 1. Testing Pyramid
 
-### Level 1 — Unit Tests (`tests/test_system.py`)
-* **Vehicle Kinematics (`TestRCVehicle`):**
-  * Verifies `wheel = 50%` yields $\delta = 0$ and straight motion.
-  * Verifies `wheel < 50%` turns left ($\Delta \theta < 0$), `wheel > 50%` turns right ($\Delta \theta > 0$), and `[0, 100]` command clamping.
-* **Vision & Control (`TestLaneController`):**
-  * Centered dashed line outputs `wheel ≈ 50%` and high `speed`.
-  * Left/right shifted dashes steer in the correct direction (`< 50%` / `> 50%`).
-  * Steep diagonal dashes trigger strong turn steering (`wheel > 68%`).
-  * Blank / covered-lens frame triggers `track_lost = True`, `confidence = 0.0`, and `speed = recovery_speed` (`28%`).
-  * Dynamic polarity auto-detection locks `white_on_dark` on dark asphalt and `black_on_white` on `WhiteLabTrackEnvironment`.
-* **Track & FPV Renderer (`TestTrackEnvironment`):**
-  * Verifies `render_fpv()` returns `(360, 640, 3)` `uint8` BGR images and `spawn_pose()` starts on-track.
-  * Verifies lap-arming hysteresis (jitter around start/finish does not falsely increment laps; full forward crossing increments `laps` to `1`).
-  * Verifies `WhiteLabTrackEnvironment` rendering and `off_track_events` foul counting (1 event per `on_track -> off_track` transition).
+```mermaid
+flowchart TD
+    L3["Tier 3: Real-Video & Live-Track Regression<br/>data/milestone_run28, pink/white FPV logs + overhead sync"]
+    L2["Tier 2: 7-Config 60s Headless Simulator Matrix<br/>3 Legacy (0 ms) + 4 Realistic Sim-to-Real (200 ms FIFO, CW/CCW)"]
+    L1["Tier 1: 42 Automated Unit & FastAPI Integration Tests<br/>python -m unittest tests/test_system.py -v (~3s, 100% deterministic)"]
 
-### Level 2 — Web UI & API Integration Tests (`TestWebAPI`)
-* Exercises FastAPI `TestClient` across `/`, `/api/status`, `/api/mode`, `/api/start`, `/api/pause`, `/api/stop`, `/api/options`, `/api/manual`, `/ws/manual`, `/api/snapshot`, and `/download/{telemetry.csv, overlay.mp4, raw.mp4, snapshot.jpg}`.
-* Verifies Simulator, Recorded Video, and Live mode endpoints, pause frame-freezing, snapshot export, autonomous `Speed Cap` (`5%–40%`, default `16%`), and `manual_speed` (`10%–100%`, default `40%`) clamping.
-
-### Level 3 — Closed-Loop Simulation Benchmark (`run_sim.py --headless`)
-* **Pass Criteria:** Complete $\ge 1$ full lap in 60 seconds (`Laps >= 1`).
-* **Optimization Metrics:** Maximize laps in 60 seconds while minimizing `off_track_events` (foul count) and `off_track_frames` across all 3 tracks (`--track lab`, `--track original`, `--track white`).
-* **Tuning Mechanism:**
-  * Closed-loop sweeps over Dual-Lookahead Pure Pursuit, Virtual Bumper, Anti-Chord-Cutting, and braking parameters in `VisionConfig` (`straight_lookahead_ratio`, `lookahead_from_bottom_ratio`, `sharp_turn_lookahead_ratio`, `far_lookahead_ratio`, `steer_gain`, `kd_cte`, `near_centering_gain`, `bumper_margin_pct`, `max_bumper_steer_pct`, `bumper_exponential_k`, `apex_outer_shift_ratio`, `far_offset_deadzone_px`, `far_offset_brake_gain`, `speed_curve_gamma`, `min_speed`, `max_speed`) under realistic `RCVehicle` servo dynamics and `1.2%` steering noise.
-  * Exported `telemetry.csv` and `overlay.mp4` enable frame-by-frame analysis of steering smoothness and cornering behavior.
-
-### Level 4 — Real FPV Video Regression (`run_video.py`)
-* Evaluates `LaneController` on real classroom FPV videos in `data/`:
-  * Dark-asphalt mat videos (`1920x1080`, ~25 FPS, auto-detected as `white_on_dark`).
-  * White lab mat videos (`4.mp4`–`8.mp4`, `848x478`, ~25 FPS, auto-detected as `black_on_white`).
-* **Real-Time Requirement:** Mean per-frame processing time must stay strictly below the `40 ms` budget at 25 FPS (`< 15 ms` target).
-* **Output Integrity:** Every `telemetry.csv` must match the exact source frame count and `<time, frame, wheel, speed>` schema.
+    L1 --> L2 --> L3
+```
 
 ---
 
-## 2. How to Run All Tests & Benchmarks
+## 2. Tier 1 — Automated Unit & Integration Suite (`tests/test_system.py`)
+
+Run with:
+```powershell
+python -m unittest tests/test_system.py -v
+```
+
+Currently **42 automated tests** covering:
+- **Vision & Polarity:** `white_on_dark`, `black_on_white` (including live polarity lock refusing `white_on_dark` flip on gray floor), and `black_on_pink` (including immediate Frame-1 `TRACK LOST` on wood table).
+- **Expanded BEV & Geometry:** Virtual A4 scale/parallelism invariance under `400×251` (`k = 1.25`, `y_bot = 0.96`), `valid_bev_mask` rejection of out-of-FOV black triangles, rear-axle `y_v = wheelbase_m + camera_blind_spot_m + dy_bev_m`.
+- **Glare & Chaining:** `7×7` elliptical glare-crack border classification (`5 px` white gap stays border, real dashes stay dashes), forward-only step-1 dash chaining (no backward flip on horizontal pairs), geometric tangent projection (`|dx| >= 12 px`), and `_target_jump_strikes` S-bend bypass.
+- **3-Layer Control & Safety:** $C^1$-smooth progressive steering boost (`alpha = 3.0`), asymmetric `_smooth_la_ratio` EMA (`0.80` down / `0.22` up), lowest-observed-row Virtual Bumper, unified Wall-Hold hysteresis (`40f` wall / `20f` no-wall caps, weak-frame non-reset, bumper suppression, immediate Frame-1 off-surface stop, `speed = 0.0` on all `TRACK LOST` paths).
+- **Calibration & Isolation:** Central JSON loading, clamping out-of-range/non-finite (`NaN`/`Inf`) values, slow-radius protection against fast slip diameters, and strict isolation of tests/simulators from local `car_calibration.json`.
+- **Simulators & Web API:** Legacy/Realistic mode switching without state leakage, directional lap counting (`>= 75%` progress), FastAPI endpoints (`/api/mode`, `/api/status`, `/api/upload_video`), and defensive input guards (`None`/empty frames, zero/negative geometry validation).
+
+---
+
+## 3. Tier 2 — 7-Track 60s Headless Simulator Matrix
+
+Every vision or control change must keep **all 7 configurations at `0` off-track**:
+
+| # | Track | Mode | Direction | Latency | Command |
+| :---: | :--- | :--- | :---: | :---: | :--- |
+| 1 | `lab` | Legacy | CW | `0 ms` | `python run_sim.py --track lab --headless --duration 60` |
+| 2 | `original` | Legacy | CW | `0 ms` | `python run_sim.py --track original --headless --duration 60` |
+| 3 | `white` | Legacy | CW | `0 ms` | `python run_sim.py --track white --headless --duration 60` |
+| 4 | `pink_realistic` | Realistic | CW | `200 ms` | `python run_sim.py --track pink_realistic --realistic --direction cw --headless --duration 60` |
+| 5 | `pink_realistic` | Realistic | CCW | `200 ms` | `python run_sim.py --track pink_realistic --realistic --direction ccw --headless --duration 60` |
+| 6 | `white_realistic` | Realistic | CW | `200 ms` | `python run_sim.py --track white_realistic --realistic --direction cw --headless --duration 60` |
+| 7 | `white_realistic` | Realistic | CCW | `200 ms` | `python run_sim.py --track white_realistic --realistic --direction ccw --headless --duration 60` |
+
+---
+
+## 4. Tier 3 — Offline Recorded-Video Regression
+
+Validate any live-profile change against recorded FPV runs before putting the physical car on the floor:
 
 ```powershell
-# Run all 13 unit & integration tests
-python -m unittest discover -s tests -v
-
-# Run 60s headless benchmarks on all 3 simulator tracks
-python run_sim.py --headless --track lab --out runs\bench_lab
-python run_sim.py --headless --track original --out runs\bench_original
-python run_sim.py --headless --track white --out runs\bench_white
-
-# Run real FPV video regression
-python run_video.py
+python run_video.py --video data\original.mp4
 ```
+
+Key checks on real recordings (e.g., `data/milestone_run28/`):
+- Zero false polarity flips on off-surface frames (`wood` / `gray floor`).
+- Zero glare-induced fake border dashes or backward-chaining steering reversals.
+- Clean straight-line smoothness (`mean |dw|`) without Virtual Bumper chatter.

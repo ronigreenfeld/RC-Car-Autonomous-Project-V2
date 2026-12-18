@@ -8,12 +8,15 @@ venv/
 # Large video binaries, local data, profiles & generated run artifacts
 *.mp4
 *.avi
+*.zip
+runs/
 data/
 profiles/
-runs/
 
-# Local hardware calibration utility (keep repo clean)
+# Local per-car hardware calibration utilities & profiles (keep repo hardware-agnostic)
 calibrate_car.py
+car_calibration.json
+car_profiles/
 
 # OS / IDE
 .DS_Store

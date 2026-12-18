@@ -4,7 +4,7 @@ Core control layer for the WiFi FPV RC car.
 Provides a thread-safe `CarController` with normalized percentage/angle APIs:
   - Throttle: -100.0 .. +100.0  (0 = stop, +100 = full forward, -100 = full reverse)
   - Steering:    0.0 ..  100.0  (0 = full left, 50 = straight, 100 = full right)
-  - Steering angle: -max_steer_deg .. +max_steer_deg (default +/-30 deg)
+  - Steering angle: -max_steer_deg .. +max_steer_deg (default +/-19.0 deg)
 
 Commands are dispatched immediately over UDP on every update and continuously
 refreshed by a background heartbeat thread so the car never drops connection
@@ -13,6 +13,8 @@ even if video processing or autonomous inference stalls.
 
 from __future__ import annotations
 
+import logging
+import math
 import socket
 import threading
 import time
@@ -20,14 +22,21 @@ from dataclasses import dataclass
 
 from src.hardware.car_config import CarConfig, DEFAULT_CONFIG
 
+_logger = logging.getLogger(__name__)
 
-def clamp(value: float, low: float, high: float) -> float:
-    return max(low, min(high, value))
+
+def clamp(value: float, low: float, high: float, default: float | None = None) -> float:
+    fval = float(value)
+    if not math.isfinite(fval):
+        if default is not None:
+            return default
+        return 0.0 if low <= 0.0 <= high else low
+    return max(low, min(high, fval))
 
 
 def steering_pct_to_deg(steering_pct: float, max_steer_deg: float) -> float:
     """Convert normalized steering (0..100, 50=straight) to wheel angle in degrees."""
-    pct = clamp(float(steering_pct), 0.0, 100.0)
+    pct = clamp(float(steering_pct), 0.0, 100.0, default=50.0)
     return ((pct - 50.0) / 50.0) * max_steer_deg
 
 
@@ -35,29 +44,36 @@ def steering_deg_to_pct(deg: float, max_steer_deg: float) -> float:
     """Convert wheel angle in degrees (-max..+max) to normalized steering (0..100)."""
     if max_steer_deg <= 0:
         raise ValueError("max_steer_deg must be positive")
-    clamped_deg = clamp(float(deg), -max_steer_deg, max_steer_deg)
+    clamped_deg = clamp(float(deg), -max_steer_deg, max_steer_deg, default=0.0)
     return 50.0 + (clamped_deg / max_steer_deg) * 50.0
 
 
 def steering_pct_to_raw(steering_pct: float, config: CarConfig = DEFAULT_CONFIG) -> int:
     """Map steering percentage (0..100, 50=center) to raw protocol byte (0..255)."""
-    pct = clamp(float(steering_pct), 0.0, 100.0)
+    pct = clamp(float(steering_pct), 0.0, 100.0, default=50.0)
     if config.invert_steering:
         pct = 100.0 - pct
 
+    center = int(
+        clamp(
+            config.steering_raw_center + config.steering_trim_raw,
+            config.steering_raw_min,
+            config.steering_raw_max,
+        )
+    )
     if pct == 50.0:
-        raw = config.steering_raw_center
+        raw = center
     elif pct < 50.0:
         ratio = pct / 50.0
         raw = round(
             config.steering_raw_min
-            + ratio * (config.steering_raw_center - config.steering_raw_min)
+            + ratio * (center - config.steering_raw_min)
         )
     else:
         ratio = (pct - 50.0) / 50.0
         raw = round(
-            config.steering_raw_center
-            + ratio * (config.steering_raw_max - config.steering_raw_center)
+            center
+            + ratio * (config.steering_raw_max - center)
         )
 
     return int(clamp(raw, 0, 255))
@@ -141,10 +157,14 @@ class CarController:
         self._throttle_pct: float = 0.0
         self._steering_pct: float = 50.0
         self._state = self._make_state(self._throttle_pct, self._steering_pct)
+        self._consecutive_send_errors: int = 0
+        self._max_consecutive_send_errors: int = 5
+        self._max_heartbeat_send_errors: int = 10
+        self._last_hb_error_log_ts: float = 0.0
 
     def _make_state(self, throttle_pct: float, steering_pct: float) -> CarState:
-        t_pct = clamp(float(throttle_pct), -100.0, 100.0)
-        s_pct = clamp(float(steering_pct), 0.0, 100.0)
+        t_pct = clamp(float(throttle_pct), -100.0, 100.0, default=0.0)
+        s_pct = clamp(float(steering_pct), 0.0, 100.0, default=50.0)
         return CarState(
             throttle_pct=t_pct,
             steering_pct=s_pct,
@@ -167,6 +187,7 @@ class CarController:
             if self._sock is None:
                 self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             self._stop_event.clear()
+            self._consecutive_send_errors = 0
             self._running = True
             try:
                 self._send_unlocked(self._state)
@@ -188,9 +209,58 @@ class CarController:
                     break
                 try:
                     self._send_unlocked(self._state)
-                except OSError:
-                    # Keep heartbeat thread alive across transient WiFi blips
-                    pass
+                    self._consecutive_send_errors = 0
+                except OSError as exc:
+                    self._consecutive_send_errors += 1
+                    now = time.monotonic()
+                    if self._consecutive_send_errors >= self._max_heartbeat_send_errors:
+                        if self._throttle_pct != 0.0 or self._steering_pct != 50.0:
+                            self._throttle_pct = 0.0
+                            self._steering_pct = 50.0
+                            self._state = self._make_state(0.0, 50.0)
+                        if now - self._last_hb_error_log_ts >= 1.0:
+                            self._last_hb_error_log_ts = now
+                            _logger.error(
+                                "Heartbeat UDP send failures (%d consecutive): %s — state zeroed to safe neutral",
+                                self._consecutive_send_errors,
+                                exc,
+                            )
+                    elif now - self._last_hb_error_log_ts >= 1.0:
+                        self._last_hb_error_log_ts = now
+                        _logger.warning(
+                            "Transient heartbeat UDP error (%d/%d): %s",
+                            self._consecutive_send_errors,
+                            self._max_heartbeat_send_errors,
+                            exc,
+                        )
+
+    def _send_with_guard_unlocked(self, caller: str) -> OSError | None:
+        """Send current state with transient OSError tolerance; returns fatal OSError on threshold."""
+        try:
+            self._send_unlocked(self._state)
+            self._consecutive_send_errors = 0
+            return None
+        except OSError as exc:
+            self._consecutive_send_errors += 1
+            if self._consecutive_send_errors < self._max_consecutive_send_errors:
+                _logger.warning(
+                    "Transient UDP send error in %s (%d/%d): %s",
+                    caller,
+                    self._consecutive_send_errors,
+                    self._max_consecutive_send_errors,
+                    exc,
+                )
+                return None
+            _logger.error(
+                "Sustained UDP send failures in %s (%d consecutive): %s — triggering safe stop",
+                caller,
+                self._consecutive_send_errors,
+                exc,
+            )
+            self._state = self._make_state(0.0, 50.0)
+            self._throttle_pct = 0.0
+            self._steering_pct = 50.0
+            return exc
 
     def drive(self, throttle_pct: float, steering_pct: float) -> CarState:
         """Atomically set throttle (-100..+100) and steering (0..100) and send immediately."""
@@ -198,8 +268,13 @@ class CarController:
             self._state = self._make_state(throttle_pct, steering_pct)
             self._throttle_pct = self._state.throttle_pct
             self._steering_pct = self._state.steering_pct
-            self._send_unlocked(self._state)
-            return self._state
+            fatal_exc = self._send_with_guard_unlocked("drive()")
+            state = self._state
+
+        if fatal_exc is not None:
+            self.emergency_stop()
+            raise fatal_exc
+        return state
 
     def drive_angle(self, throttle_pct: float, steering_deg: float) -> CarState:
         """Atomically set throttle (-100..+100) and wheel angle in degrees, and send immediately."""
@@ -211,16 +286,26 @@ class CarController:
         with self._lock:
             self._state = self._make_state(throttle_pct, self._steering_pct)
             self._throttle_pct = self._state.throttle_pct
-            self._send_unlocked(self._state)
-            return self._state
+            fatal_exc = self._send_with_guard_unlocked("set_throttle()")
+            state = self._state
+
+        if fatal_exc is not None:
+            self.emergency_stop()
+            raise fatal_exc
+        return state
 
     def set_steering(self, steering_pct: float) -> CarState:
         """Set steering (0..100, 50=straight), preserving current throttle, and send immediately."""
         with self._lock:
             self._state = self._make_state(self._throttle_pct, steering_pct)
             self._steering_pct = self._state.steering_pct
-            self._send_unlocked(self._state)
-            return self._state
+            fatal_exc = self._send_with_guard_unlocked("set_steering()")
+            state = self._state
+
+        if fatal_exc is not None:
+            self.emergency_stop()
+            raise fatal_exc
+        return state
 
     def set_steering_angle(self, deg: float) -> CarState:
         """Set steering by wheel angle in degrees (-max_steer_deg..+max_steer_deg)."""

@@ -6,13 +6,13 @@ Single-command launch:
 
 Architecture (Decoupled Producer-Consumer + Async Disk Writer):
 1. Producer: Dedicated daemon threading.Thread running `run_simulation_loop()`
-   for Simulator (3 tracks), Recorded Video, or Live WiFi FPV RC Car
-   (Manual with Watchdog + optional Real-Time Vision Overlay, or Autonomous
-   with 40% safety speed cap).
+   for Simulator (5 tracks: 3 legacy + 2 realistic), Recorded Video, or Live WiFi
+   FPV RC Car (Manual with Watchdog + optional Real-Time Vision Overlay, or
+   Autonomous with adjustable Speed Cap, default 16%, max 40%).
 2. Disk Writer: Dedicated background Queue thread for MP4/CSV logging so
    video encoding never stalls the live loop.
-3. Consumer: Non-blocking async `/video_feed` StreamingResponse yielding
-   `latest_jpeg_frame` with `await asyncio.sleep(0.03)`.
+3. Consumer: Event-driven async `/video_feed` StreamingResponse waking on
+   `_jpeg_cond` (`_wait_next_jpeg`) for minimal streaming latency.
 """
 
 from __future__ import annotations
@@ -22,9 +22,10 @@ from contextlib import asynccontextmanager
 import csv
 import glob
 import io
-import os
+import math
 from pathlib import Path
 import queue
+import re
 import shutil
 import sys
 import threading
@@ -33,7 +34,7 @@ from typing import AsyncGenerator, Optional
 import zipfile
 
 import cv2
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
 import numpy as np
 from pydantic import BaseModel
@@ -43,10 +44,22 @@ if __package__ in (None, ""):
     if _repo_root not in sys.path:
         sys.path.insert(0, _repo_root)
 
-from src.hardware import CarController, VideoStream
+from src.hardware import (
+    CalibrationProfile,
+    CarController,
+    VideoStream,
+    format_calibration_summary,
+    load_calibration,
+)
+from src.realistic_sim import (
+    LatencyQueue,
+    RealisticTrackEnvironment,
+    RealisticVehicle,
+    RealisticVehicleConfig,
+)
 from src.referee.router import referee_router, shutdown_referee
 from src.simulator import LabTrackEnvironment, RCVehicle, TrackEnvironment, WhiteLabTrackEnvironment
-from src.vision_core import LaneController
+from src.vision_core import LaneController, VisionConfig
 
 RUN_DIR = Path("runs/web_run")
 DATA_DIR = Path("data")
@@ -56,10 +69,13 @@ VALID_STATIC_MODES = {
     "simulator:lab",
     "simulator:original",
     "simulator:white",
+    "simulator:pink_realistic",
+    "simulator:white_realistic",
     "live:manual",
     "live:auto",
 }
 LIVE_SPEED_CAP = 16.0
+LIVE_CORNER_FLOOR = 14.5
 LIVE_SPEED_CAP_MIN = 5.0
 LIVE_SPEED_CAP_MAX = 40.0
 MANUAL_SPEED_DEFAULT = 40.0
@@ -97,9 +113,24 @@ def _wait_next_jpeg(last_seq: int, timeout_s: float = 0.25) -> tuple[int, Option
 
 # Thread synchronization & run state
 _state_lock = threading.Lock()
+_manual_dispatch_lock = threading.Lock()
 _stop_event = threading.Event()
 _worker_thread: Optional[threading.Thread] = None
 _active_car: Optional[CarController] = None
+_active_calibration: CalibrationProfile = load_calibration(enabled=True)
+print(format_calibration_summary(_active_calibration), flush=True)
+_live_vcfg_boot = VisionConfig.for_live_camera(calibration=_active_calibration)
+print(
+    f"[LiveVision] wheelbase={_live_vcfg_boot.wheelbase_m:.3f}m | "
+    f"blind_spot={_live_vcfg_boot.camera_blind_spot_m:.4f}m | "
+    f"y_bot={_live_vcfg_boot.ipm_bot_y_ratio:.2f} | "
+    f"bev={_live_vcfg_boot.bev_width}x{_live_vcfg_boot.bev_height} (k={_live_vcfg_boot.bev_width / 320.0:.2f}) | "
+    f"steer_gain={_live_vcfg_boot.steer_gain:.2f} | "
+    f"alpha={_live_vcfg_boot.progressive_steer_alpha:.1f} | "
+    f"border_hold_cap={_live_vcfg_boot.wall_hold_border_max_frames}f (walls>={_live_vcfg_boot.wall_hold_min_walls_px}) | "
+    f"live_corner_floor={_active_calibration.live_corner_floor:.1f}%",
+    flush=True,
+)
 
 _manual_throttle: float = 0.0
 _manual_steering: float = 50.0
@@ -122,6 +153,8 @@ _state: dict = {
     "record_live": True,
     "speed_cap": LIVE_SPEED_CAP,
     "manual_speed": MANUAL_SPEED_DEFAULT,
+    "sim_direction": "cw",
+    "sim_speed_mult": 1.0,
     "rtsp_status": "",
 }
 
@@ -166,6 +199,8 @@ class OptionsRequest(BaseModel):
     record_live: Optional[bool] = None
     speed_cap: Optional[float] = None
     manual_speed: Optional[float] = None
+    sim_direction: Optional[str] = None
+    sim_speed_mult: Optional[float] = None
 
 
 class ManualCmdRequest(BaseModel):
@@ -229,18 +264,24 @@ def _disk_writer_worker(
     csv_path: Path,
 ) -> None:
     """Background I/O worker so MP4 encoding never stalls the real-time loop."""
-    with open(csv_path, "w", newline="", encoding="utf-8") as f:
-        csv_writer = csv.writer(f)
-        csv_writer.writerow(["time", "frame", "wheel", "speed"])
-        while True:
-            item = q.get()
-            if item is None:
-                break
-            t_val, idx, wheel, speed, raw_f, ov_f = item
-            if raw_writer is not None and raw_f is not None:
-                raw_writer.write(raw_f)
-            overlay_writer.write(ov_f)
-            csv_writer.writerow([f"{t_val:.4f}", idx, f"{wheel:.2f}", f"{speed:.2f}"])
+    try:
+        with open(csv_path, "w", newline="", encoding="utf-8") as f:
+            csv_writer = csv.writer(f)
+            csv_writer.writerow(["time", "frame", "wheel", "speed"])
+            while True:
+                item = q.get()
+                if item is None:
+                    break
+                t_val, idx, wheel, speed, raw_f, ov_f = item
+                if raw_writer is not None and raw_f is not None:
+                    raw_writer.write(raw_f)
+                overlay_writer.write(ov_f)
+                csv_writer.writerow([f"{t_val:.4f}", idx, f"{wheel:.2f}", f"{speed:.2f}"])
+    finally:
+        if raw_writer is not None:
+            raw_writer.release()
+        if overlay_writer is not None:
+            overlay_writer.release()
 
 
 def _stop_io_worker(
@@ -254,17 +295,51 @@ def _stop_io_worker(
         try:
             log_q.put(None, timeout=1.0)
         except queue.Full:
-            pass
+            try:
+                log_q.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                log_q.put_nowait(None)
+            except queue.Full:
+                pass
         io_thread.join(timeout=5.0)
-    if raw_writer is not None:
-        raw_writer.release()
-    if overlay_writer is not None:
-        overlay_writer.release()
+    else:
+        if raw_writer is not None:
+            raw_writer.release()
+        if overlay_writer is not None:
+            overlay_writer.release()
 
 
-def _run_live_car_loop(mode: str, controller: LaneController) -> None:
-    """Live WiFi FPV RC car loop for both Manual (with Watchdog) and Autonomous (40% cap)."""
-    global latest_jpeg_frame, _active_car, _last_dispatched_manual
+class _ActiveCarGuard:
+    """Bind/unbind _active_car inside the CarController context so it clears before car.stop()."""
+
+    def __init__(self, car: CarController) -> None:
+        self._car = car
+
+    def __enter__(self) -> None:
+        global _active_car
+        with _manual_dispatch_lock:
+            with _state_lock:
+                _active_car = self._car
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        global _active_car
+        with _manual_dispatch_lock:
+            with _state_lock:
+                if _active_car is self._car:
+                    _active_car = None
+
+
+def _run_live_car_loop(
+    mode: str,
+    controller: LaneController,
+    calibration: Optional[CalibrationProfile] = None,
+) -> None:
+    """Live WiFi FPV RC car loop for both Manual (with Watchdog) and Autonomous modes."""
+    global _active_car, _last_dispatched_manual
+    cal = calibration or load_calibration(enabled=True)
+    corner_floor = cal.live_corner_floor
 
     with _state_lock:
         record_live = bool(_state["record_live"])
@@ -290,10 +365,7 @@ def _run_live_car_loop(mode: str, controller: LaneController) -> None:
         io_thread.start()
 
     try:
-        with CarController() as car, VideoStream(width=640, height=360) as stream:
-            with _state_lock:
-                _active_car = car
-
+        with CarController(config=cal.to_car_config()) as car, _ActiveCarGuard(car), VideoStream(width=640, height=360) as stream:
             last_id = 0
             step = 0
             t_start = time.perf_counter()
@@ -302,27 +374,32 @@ def _run_live_car_loop(mode: str, controller: LaneController) -> None:
             fps_frames = 0
             measured_fps = 0.0
             track_lost_since: Optional[float] = None
-            turn_entry_ts: Optional[float] = None
 
             while not _stop_event.is_set():
                 now = time.perf_counter()
-                watchdog_stop = False
-                with _state_lock:
-                    show_overlay = bool(_state["show_overlay"])
-                    m_throttle = _manual_throttle
-                    m_steering = _manual_steering
-                    m_ts = _manual_cmd_ts
-                    if mode == "live:manual" and (now - m_ts) > MANUAL_WATCHDOG_S:
-                        m_throttle = 0.0
-                        m_steering = 50.0
-                        if _last_dispatched_manual != (0.0, 50.0):
-                            _last_dispatched_manual = (0.0, 50.0)
-                            watchdog_stop = True
+                # Serialize manual watchdog stop with _apply_manual_command to prevent
+                # out-of-order UDP delivery leaving the car moving after timeout.
+                with _manual_dispatch_lock:
+                    watchdog_stop = False
+                    with _state_lock:
+                        show_overlay = bool(_state["show_overlay"])
+                        m_throttle = _manual_throttle
+                        m_steering = _manual_steering
+                        m_ts = _manual_cmd_ts
+                        if mode == "live:manual" and (now - m_ts) > MANUAL_WATCHDOG_S:
+                            m_throttle = 0.0
+                            m_steering = 50.0
+                            if (
+                                _last_dispatched_manual != (0.0, 50.0)
+                                or car.get_state().throttle_pct != 0.0
+                            ):
+                                _last_dispatched_manual = (0.0, 50.0)
+                                watchdog_stop = True
 
-                # Only dispatch on watchdog timeout transition; key changes dispatch
-                # immediately in _apply_manual_command (avoids 200Hz UDP flood)
-                if watchdog_stop:
-                    car.drive(throttle_pct=0.0, steering_pct=50.0)
+                    # Only dispatch on watchdog timeout transition; key changes dispatch
+                    # immediately in _apply_manual_command (avoids 200Hz UDP flood)
+                    if watchdog_stop:
+                        car.drive(throttle_pct=0.0, steering_pct=50.0)
 
                 pkt = stream.wait_for_next_packet(last_id, timeout_s=0.05)
                 now = time.perf_counter()
@@ -353,32 +430,19 @@ def _run_live_car_loop(mode: str, controller: LaneController) -> None:
                     # Critical path: run pure vision+control WITHOUT overlay, then actuate immediately
                     res = controller.process_frame(raw_frame, dt=dt, draw_overlay=False)
                     if res.track_lost:
-                        turn_entry_ts = None
                         if track_lost_since is None:
                             track_lost_since = now
-                        if (now - track_lost_since) >= LIVE_TRACK_LOST_STOP_S:
+                        if res.speed <= 0.0 or (now - track_lost_since) >= LIVE_TRACK_LOST_STOP_S:
                             cmd_speed = 0.0
                             cmd_wheel = 50.0
                         else:
-                            min_turn_speed = min(speed_cap, max(10.0, speed_cap * 0.70))
-                            cmd_speed = min_turn_speed
+                            cmd_speed = min(speed_cap, corner_floor)
                             cmd_wheel = res.wheel
                     else:
                         track_lost_since = None
-                        # Two-stage corner throttle: brake down to ~70% cap on turn entry (0.35s)
-                        # to prevent overshooting, then ramp to ~85% cap mid-corner for brisk turns.
-                        in_turn = (abs(res.wheel - 50.0) >= 15.0) or (res.speed < 72.0)
-                        if in_turn:
-                            if turn_entry_ts is None:
-                                turn_entry_ts = now
-                            turn_elapsed = now - turn_entry_ts
-                            mid_blend = float(np.clip((turn_elapsed - 0.35) / 0.35, 0.0, 1.0))
-                            entry_floor = min(speed_cap, max(10.0, speed_cap * 0.70))
-                            mid_floor = min(speed_cap, max(12.5, speed_cap * 0.85))
-                            min_turn_speed = entry_floor + mid_blend * (mid_floor - entry_floor)
-                        else:
-                            turn_entry_ts = None
-                            min_turn_speed = min(speed_cap, max(10.0, speed_cap * 0.70))
+                        # Clean corner braking: calibrated corner floor in hairpins (never stalling)
+                        # ramping smoothly up to speed_cap (15-16%) on straights.
+                        min_turn_speed = min(speed_cap, corner_floor)
                         lo_s = controller.cfg.min_speed
                         hi_s = max(lo_s + 1.0, controller.cfg.max_speed)
                         speed_norm = float(np.clip((res.speed - lo_s) / (hi_s - lo_s), 0.0, 1.0))
@@ -468,32 +532,73 @@ def run_simulation_loop() -> None:
     global latest_jpeg_frame
 
     RUN_DIR.mkdir(parents=True, exist_ok=True)
-    controller = LaneController()
-
     with _state_lock:
         mode = _state["mode"]
 
-    if mode in ("live:manual", "live:auto"):
-        _run_live_car_loop(mode, controller)
+    # Use A4-calibrated live-camera IPM for real car / realistic sim / recorded videos; keep sim IPM for legacy sims
+    is_realistic_sim = mode in ("simulator:pink_realistic", "simulator:white_realistic")
+    if mode.startswith("simulator") and not is_realistic_sim:
+        controller = LaneController()
+    elif mode in ("live:manual", "live:auto"):
+        global _active_calibration
+        _active_calibration = load_calibration(enabled=True)
+        print(format_calibration_summary(_active_calibration), flush=True)
+        controller = LaneController(VisionConfig.for_live_camera(calibration=_active_calibration))
+        _run_live_car_loop(mode, controller, _active_calibration)
         with _state_lock:
             _state["running"] = False
             _state["paused"] = False
         return
+    else:
+        controller = LaneController(VisionConfig.for_live_camera(use_calibration=False))
 
     log_q: queue.Queue = queue.Queue(maxsize=120)
 
     try:
-        if mode in ("simulator", "simulator:lab", "simulator:original", "simulator:white"):
-            if mode == "simulator:original":
-                env: TrackEnvironment = TrackEnvironment()
-            elif mode == "simulator:white":
-                env = WhiteLabTrackEnvironment()
+        if mode in (
+            "simulator",
+            "simulator:lab",
+            "simulator:original",
+            "simulator:white",
+            "simulator:pink_realistic",
+            "simulator:white_realistic",
+        ):
+            with _state_lock:
+                sim_dir = str(_state.get("sim_direction", "cw"))
+                speed_cap_sim = float(_state.get("speed_cap", LIVE_SPEED_CAP))
+
+            cmd_queue: Optional[LatencyQueue[tuple[float, float]]] = None
+            track_lost_since_sim: Optional[float] = None
+            if is_realistic_sim:
+                r_theme = "pink_realistic" if mode == "simulator:pink_realistic" else "white_realistic"
+                vcfg_r = controller.cfg
+                env = RealisticTrackEnvironment(
+                    theme=r_theme,
+                    direction=sim_dir,
+                    live_vision_cfg=vcfg_r,
+                )
+                sx, sy, stheta = env.spawn_pose()
+                veh_cfg = RealisticVehicleConfig(
+                    wheelbase_m=vcfg_r.wheelbase_m,
+                    camera_blind_spot_m=vcfg_r.camera_blind_spot_m,
+                    min_turn_radius_right_m=vcfg_r.min_turn_radius_right_m,
+                    min_turn_radius_left_m=vcfg_r.min_turn_radius_left_m,
+                )
+                car = RealisticVehicle(x=sx, y=sy, theta=stheta, v=0.0, config=veh_cfg)
+                dt = 0.04
+                fps = 25.0
+                cmd_queue = LatencyQueue(5)  # 200ms FIFO latency @ 25 FPS
             else:
-                env = LabTrackEnvironment()
-            sx, sy, stheta = env.spawn_pose()
-            car = RCVehicle(x=sx, y=sy, theta=stheta, v=0.0)
-            dt = 0.033
-            fps = 1.0 / dt
+                if mode == "simulator:original":
+                    env = TrackEnvironment()
+                elif mode == "simulator:white":
+                    env = WhiteLabTrackEnvironment()
+                else:
+                    env = LabTrackEnvironment()
+                sx, sy, stheta = env.spawn_pose()
+                car = RCVehicle(x=sx, y=sy, theta=stheta, v=0.0)
+                dt = 0.033
+                fps = 1.0 / dt
 
             fourcc = cv2.VideoWriter_fourcc(*"mp4v")
             raw_writer = cv2.VideoWriter(
@@ -514,35 +619,65 @@ def run_simulation_loop() -> None:
             next_tick = t_start
             fps_t0 = t_start
             fps_frames = 0
-            measured_fps = 30.0
+            measured_fps = fps
 
             try:
                 while not _stop_event.is_set():
                     with _state_lock:
                         paused = bool(_state["paused"])
+                        sim_mult = float(_state.get("sim_speed_mult", 1.0))
+                        speed_cap_sim = float(_state.get("speed_cap", LIVE_SPEED_CAP))
                     if paused:
                         time.sleep(0.03)
                         next_tick = time.perf_counter()
                         continue
 
+                    sim_time_s = step * dt
                     fpv = env.render_fpv(car.x, car.y, car.theta)
                     res = controller.process_frame(fpv, dt=dt, draw_overlay=True)
-                    car.update(res.wheel, res.speed, dt)
+
+                    if is_realistic_sim:
+                        if res.track_lost:
+                            if track_lost_since_sim is None:
+                                track_lost_since_sim = sim_time_s
+                            if res.speed <= 0.0 or (sim_time_s - track_lost_since_sim) >= LIVE_TRACK_LOST_STOP_S:
+                                cmd_speed, cmd_wheel = 0.0, 50.0
+                            else:
+                                cmd_speed, cmd_wheel = min(speed_cap_sim, LIVE_CORNER_FLOOR), res.wheel
+                        else:
+                            track_lost_since_sim = None
+                            min_ts = min(speed_cap_sim, LIVE_CORNER_FLOOR)
+                            lo_s = controller.cfg.min_speed
+                            hi_s = max(lo_s + 1.0, controller.cfg.max_speed)
+                            sn = float(np.clip((res.speed - lo_s) / (hi_s - lo_s), 0.0, 1.0))
+                            cmd_speed = min_ts + sn * (speed_cap_sim - min_ts)
+                            cmd_wheel = res.wheel
+                        delayed = cmd_queue.push_pop((cmd_wheel, cmd_speed)) if cmd_queue is not None else (cmd_wheel, cmd_speed)
+                        act_w, act_s = delayed if delayed is not None else (50.0, 0.0)
+                        car.update(act_w, act_s, dt)
+                        log_wheel, log_speed, algo_spd = cmd_wheel, cmd_speed, res.speed
+                    else:
+                        car.update(res.wheel, res.speed, dt)
+                        log_wheel, log_speed, algo_spd = res.wheel, res.speed, res.speed
+
                     on_track, laps = env.check_state(car.x, car.y)
 
                     mini = env.render_global_map(car.x, car.y, car.theta, size=128)
                     pip = _compose_fast_pip(
                         res.overlay_frame, mini, laps, on_track, env.off_track_events
                     )
+                    if is_realistic_sim:
+                        tag = f"REALISTIC | {sim_dir.upper()} | 200ms | {sim_mult:g}x"
+                        cv2.putText(pip, tag, (10, 44), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 220, 255), 1, cv2.LINE_AA)
 
                     ok, buf = cv2.imencode(".jpg", pip, [cv2.IMWRITE_JPEG_QUALITY, 70])
                     if ok:
                         _publish_jpeg(buf.tobytes())
 
                     if not log_q.full():
-                        log_q.put((step * dt, step, res.wheel, res.speed, fpv, pip.copy()))
+                        log_q.put((sim_time_s, step, log_wheel, log_speed, fpv, pip.copy()))
 
-                    next_tick += dt
+                    next_tick += dt / max(0.5, sim_mult)
                     _pace_until(next_tick)
 
                     now = time.perf_counter()
@@ -553,12 +688,12 @@ def run_simulation_loop() -> None:
                         fps_frames = 0
 
                     with _state_lock:
-                        _state["wheel"] = round(res.wheel, 1)
-                        _state["speed"] = round(res.speed, 1)
-                        _state["algo_speed"] = round(res.speed, 1)
+                        _state["wheel"] = round(log_wheel, 1)
+                        _state["speed"] = round(log_speed, 1)
+                        _state["algo_speed"] = round(algo_spd, 1)
                         _state["laps"] = laps
                         _state["off_track"] = env.off_track_events
-                        _state["elapsed_s"] = round(step * dt, 1)
+                        _state["elapsed_s"] = round(sim_time_s, 1)
                         _state["fps"] = round(measured_fps, 1)
                         _state["frame"] = step
 
@@ -570,8 +705,11 @@ def run_simulation_loop() -> None:
             vid_path = DATA_DIR / vid_name
             cap = cv2.VideoCapture(str(vid_path), cv2.CAP_FFMPEG)
             if not cap.isOpened():
+                cap.release()
                 cap = cv2.VideoCapture(str(vid_path))
-            if cap.isOpened():
+            if not cap.isOpened():
+                cap.release()
+            else:
                 raw_fps = cap.get(cv2.CAP_PROP_FPS)
                 fps = raw_fps if (raw_fps and raw_fps > 1.0) else 25.0
                 dt = 1.0 / fps
@@ -874,6 +1012,63 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       flex-direction: column;
       gap: 6px;
     }
+    .cat-bar {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 6px;
+    }
+    .cat-btn {
+      padding: 7px 6px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--muted);
+      font-size: 0.84rem;
+      font-weight: 700;
+      cursor: pointer;
+      transition: all 0.12s ease;
+    }
+    .cat-btn.active {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: #fff;
+    }
+    .sub-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 8px;
+      border-radius: 8px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+    }
+    .sub-btn {
+      padding: 5px 9px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--text);
+      font-size: 0.78rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .sub-btn.active {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #0b1220;
+    }
+    .sub-btn.alt {
+      background: #1e293b;
+      border-color: #38bdf8;
+      color: #7dd3fc;
+    }
+    .sub-pill {
+      margin-left: auto;
+      font-size: 0.73rem;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
     select {
       width: 100%;
       padding: 8px 10px;
@@ -1175,7 +1370,34 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     </div>
 
     <div class="controls">
-      <select id="modeSelect" onchange="changeMode()"></select>
+      <div class="cat-bar">
+        <button id="catDrive" class="cat-btn" onclick="selectCategory('drive')">Live Drive</button>
+        <button id="catSim" class="cat-btn active" onclick="selectCategory('sim')">Simulator</button>
+        <button id="catVideo" class="cat-btn" onclick="selectCategory('video')">Recorded Video</button>
+      </div>
+
+      <div id="subDrive" class="sub-bar" style="display:none;">
+        <button id="btnModeManual" class="sub-btn" onclick="setModeDirect('live:manual')">Manual (W/A/S/D)</button>
+        <button id="btnModeAuto" class="sub-btn" onclick="setModeDirect('live:auto')">Autonomous</button>
+        <span id="calPill" class="sub-pill">Profile: default</span>
+      </div>
+
+      <div id="subSim" class="sub-bar">
+        <button id="btnSim1" class="sub-btn" onclick="setModeDirect('simulator')">[1] Lab</button>
+        <button id="btnSim2" class="sub-btn" onclick="setModeDirect('simulator:original')">[2] Orig</button>
+        <button id="btnSim3" class="sub-btn" onclick="setModeDirect('simulator:white')">[3] White</button>
+        <button id="btnSim4" class="sub-btn" onclick="setModeDirect('simulator:pink_realistic')">[4] Pink-Real</button>
+        <button id="btnSim5" class="sub-btn" onclick="setModeDirect('simulator:white_realistic')">[5] White-Real</button>
+        <button id="btnSimDir" class="sub-btn alt" style="display:none;" onclick="toggleSimDirection()" title="Toggle CW / CCW (Key D)">[D] CW</button>
+        <button id="btnSimSpeed" class="sub-btn alt" onclick="toggleSimSpeed()" title="Toggle 1x / 2x playback (Key X)">[X] 1x</button>
+      </div>
+
+      <div id="subVideo" class="sub-bar" style="display:none;">
+        <select id="videoSelect" onchange="selectRecordedVideo()" style="flex:1;min-width:180px;"></select>
+        <button class="sub-btn alt" onclick="document.getElementById('videoUploadInput').click()">+ Upload MP4</button>
+        <input id="videoUploadInput" type="file" accept=".mp4,video/mp4" style="display:none;" onchange="uploadNewVideo(this)" />
+      </div>
+
       <div class="btn-row">
         <button id="btnStart" class="btn btn-start" onclick="startRace()">Start</button>
         <button id="btnPause" class="btn btn-pause" onclick="togglePause()">Pause</button>
@@ -1346,6 +1568,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
   <script>
     let activeMode = 'simulator';
+    let activeCategory = 'sim';
+    let lastLiveMode = 'live:auto';
+    let lastSimMode = 'simulator';
+    let lastVideoMode = '';
+    let simDirection = 'cw';
+    let simSpeedMult = 1.0;
     let isRunning = false;
     let currentSpeedCap = 16.0;
     let currentManualSpeed = 40.0;
@@ -1779,22 +2007,33 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           '<span><kbd>O</kbd> Overlay</span>' +
           '<span><kbd>+</kbd>/<kbd>-</kbd> Cap ±1%</span>' +
           '<span><kbd>M</kbd> Mute</span>';
-      } else {
+      } else if (mode.startsWith('video:')) {
         el.innerHTML =
           '<span><kbd>SPACE</kbd> Pause</span>' +
           '<span><kbd>R</kbd> Restart</span>' +
           '<span><kbd>P</kbd> Snapshot</span>' +
-          '<span><kbd>1</kbd>-<kbd>3</kbd> Tracks</span>' +
           '<span><kbd>M</kbd> Mute</span>' +
+          '<span><kbd>ESC</kbd> Stop</span>';
+      } else {
+        const isReal = mode === 'simulator:pink_realistic' || mode === 'simulator:white_realistic';
+        el.innerHTML =
+          '<span><kbd>1</kbd>-<kbd>5</kbd> Tracks</span>' +
+          (isReal ? '<span><kbd>D</kbd> CW/CCW</span>' : '') +
+          '<span><kbd>X</kbd> 1x/2x</span>' +
+          '<span><kbd>SPACE</kbd> Pause</span>' +
+          '<span><kbd>R</kbd> Restart</span>' +
+          '<span><kbd>P</kbd> Snapshot</span>' +
           '<span><kbd>ESC</kbd> Stop</span>';
       }
     }
 
-    async function changeMode() {
+    async function setModeDirect(mode, autoRestart = false) {
       cancelCountdown();
-      const mode = document.getElementById('modeSelect').value;
       if (document.activeElement) document.activeElement.blur();
       activeMode = mode;
+      if (mode.startsWith('live:')) lastLiveMode = mode;
+      else if (mode.startsWith('simulator')) lastSimMode = mode;
+      else if (mode.startsWith('video:')) lastVideoMode = mode;
       heldKeys.clear();
       updatePadHighlights();
       await fetch('/api/mode', {
@@ -1802,6 +2041,91 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ mode })
       });
+      if (autoRestart) {
+        await fetch('/api/start', { method: 'POST' });
+      }
+      refreshStatus();
+    }
+
+    function selectCategory(cat) {
+      activeCategory = cat;
+      if (cat === 'drive') {
+        setModeDirect(lastLiveMode);
+      } else if (cat === 'sim') {
+        setModeDirect(lastSimMode);
+      } else if (cat === 'video') {
+        const sel = document.getElementById('videoSelect');
+        const target = lastVideoMode || (sel.options.length > 0 ? ('video:' + sel.options[0].value) : '');
+        if (target) {
+          setModeDirect(target);
+        } else {
+          ['drive', 'sim', 'video'].forEach(c => {
+            const btn = document.getElementById('cat_' + c);
+            if (btn) btn.classList.toggle('active', c === 'video');
+          });
+          document.getElementById('subDrive').style.display = 'none';
+          document.getElementById('subSim').style.display = 'none';
+          document.getElementById('subVideo').style.display = 'flex';
+          showToast('No .mp4 videos in data/ yet — click + Upload MP4');
+        }
+      }
+    }
+
+    function selectRecordedVideo() {
+      const sel = document.getElementById('videoSelect');
+      if (sel.value) {
+        setModeDirect('video:' + sel.value);
+      }
+    }
+
+    async function uploadNewVideo(inputEl) {
+      const file = inputEl.files && inputEl.files[0];
+      if (!file) return;
+      const fd = new FormData();
+      fd.append('file', file);
+      showToast('Uploading ' + file.name + '...');
+      try {
+        const res = await fetch('/api/upload_video', { method: 'POST', body: fd });
+        const data = await res.json();
+        if (!res.ok) {
+          showToast('Upload failed: ' + (data.detail || res.statusText));
+          return;
+        }
+        showToast('Uploaded ' + data.filename);
+        await setModeDirect('video:' + data.filename);
+      } catch (e) {
+        showToast('Upload error');
+      } finally {
+        inputEl.value = '';
+      }
+    }
+
+    async function toggleSimDirection() {
+      const nextDir = simDirection === 'cw' ? 'ccw' : 'cw';
+      simDirection = nextDir;
+      const wasRunning = isRunning;
+      await fetch('/api/options', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sim_direction: nextDir })
+      });
+      showToast('Direction: ' + nextDir.toUpperCase());
+      if (wasRunning) {
+        await setModeDirect(activeMode, true);
+      } else {
+        refreshStatus();
+      }
+    }
+
+    async function toggleSimSpeed() {
+      const nextMult = simSpeedMult < 1.5 ? 2.0 : 1.0;
+      simSpeedMult = nextMult;
+      await fetch('/api/options', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sim_speed_mult: nextMult })
+      });
+      showToast('Simulator Speed: ' + nextMult + 'x');
       refreshStatus();
     }
 
@@ -2078,11 +2402,22 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const d = parseInt(code.slice(5), 10);
         const preset = d === 0 ? 100 : d * 10;
         adjustSpeedCap(preset - currentManualSpeed);
-      } else if (!isLive && (code === 'Digit1' || code === 'Digit2' || code === 'Digit3')) {
+      } else if (!isLive && (code === 'Digit1' || code === 'Digit2' || code === 'Digit3' || code === 'Digit4' || code === 'Digit5')) {
         e.preventDefault();
-        const map = { Digit1: 'simulator', Digit2: 'simulator:original', Digit3: 'simulator:white' };
-        document.getElementById('modeSelect').value = map[code];
-        changeMode();
+        const map = {
+          Digit1: 'simulator',
+          Digit2: 'simulator:original',
+          Digit3: 'simulator:white',
+          Digit4: 'simulator:pink_realistic',
+          Digit5: 'simulator:white_realistic'
+        };
+        setModeDirect(map[code], isRunning);
+      } else if ((activeMode === 'simulator:pink_realistic' || activeMode === 'simulator:white_realistic') && code === 'KeyD') {
+        e.preventDefault();
+        toggleSimDirection();
+      } else if (activeMode.startsWith('simulator') && code === 'KeyX') {
+        e.preventDefault();
+        toggleSimSpeed();
       }
     });
 
@@ -2122,28 +2457,57 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       btn.addEventListener('pointercancel', release);
     });
 
-    function syncModes(currentMode) {
-      const sel = document.getElementById('modeSelect');
-      const staticOpts = [
-        ['simulator', 'Mode: FPV Simulator (Lab Mat)'],
-        ['simulator:original', 'Mode: FPV Simulator (Original Track)'],
-        ['simulator:white', 'Mode: FPV Simulator (Track 3 - White/Black)'],
-        ['live:manual', 'Mode: Live RC Car — Manual (WiFi FPV)'],
-        ['live:auto', 'Mode: Live RC Car — Autonomous (WiFi FPV)']
-      ];
-      const expected = staticOpts.map(o => o[0]);
+    function syncModes(currentMode, availableVideos = [], calInfo = null) {
+      const isLive = currentMode.startsWith('live:');
+      const isVid = currentMode.startsWith('video:');
+      const isSim = currentMode.startsWith('simulator');
+      if (isLive) activeCategory = 'drive';
+      else if (isVid) activeCategory = 'video';
+      else if (isSim) activeCategory = 'sim';
+
+      document.getElementById('catDrive').classList.toggle('active', activeCategory === 'drive');
+      document.getElementById('catSim').classList.toggle('active', activeCategory === 'sim');
+      document.getElementById('catVideo').classList.toggle('active', activeCategory === 'video');
+
+      document.getElementById('subDrive').style.display = activeCategory === 'drive' ? 'flex' : 'none';
+      document.getElementById('subSim').style.display = activeCategory === 'sim' ? 'flex' : 'none';
+      document.getElementById('subVideo').style.display = activeCategory === 'video' ? 'flex' : 'none';
+
+      // Live sub-bar highlights + calibration pill
+      document.getElementById('btnModeManual').classList.toggle('active', currentMode === 'live:manual');
+      document.getElementById('btnModeAuto').classList.toggle('active', currentMode === 'live:auto');
+      if (calInfo) {
+        document.getElementById('calPill').textContent =
+          `Profile: ${calInfo.profile_name} | trim ${calInfo.steering_trim_raw >= 0 ? '+' : ''}${calInfo.steering_trim_raw} | floor ${calInfo.live_corner_floor}%`;
+      }
+
+      // Simulator sub-bar highlights (1-5, D, X)
+      document.getElementById('btnSim1').classList.toggle('active', currentMode === 'simulator' || currentMode === 'simulator:lab');
+      document.getElementById('btnSim2').classList.toggle('active', currentMode === 'simulator:original');
+      document.getElementById('btnSim3').classList.toggle('active', currentMode === 'simulator:white');
+      document.getElementById('btnSim4').classList.toggle('active', currentMode === 'simulator:pink_realistic');
+      document.getElementById('btnSim5').classList.toggle('active', currentMode === 'simulator:white_realistic');
+      const isReal = currentMode === 'simulator:pink_realistic' || currentMode === 'simulator:white_realistic';
+      const dirBtn = document.getElementById('btnSimDir');
+      dirBtn.style.display = isReal ? 'inline-block' : 'none';
+      dirBtn.textContent = '[D] ' + simDirection.toUpperCase();
+      document.getElementById('btnSimSpeed').textContent = '[X] ' + simSpeedMult + 'x';
+
+      // Video dropdown sync
+      const sel = document.getElementById('videoSelect');
       const existing = Array.from(sel.options).map(o => o.value);
-      if (JSON.stringify(expected) !== JSON.stringify(existing)) {
+      if (JSON.stringify(availableVideos) !== JSON.stringify(existing)) {
         sel.innerHTML = '';
-        staticOpts.forEach(([val, txt]) => {
+        availableVideos.forEach(v => {
           const opt = document.createElement('option');
-          opt.value = val;
-          opt.textContent = txt;
+          opt.value = v;
+          opt.textContent = v;
           sel.appendChild(opt);
         });
       }
-      if (expected.includes(currentMode)) {
-        sel.value = currentMode;
+      if (isVid) {
+        const curName = currentMode.slice(6);
+        if (availableVideos.includes(curName)) sel.value = curName;
       }
     }
 
@@ -2246,7 +2610,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           }
         }
 
-        syncModes(data.mode);
+        if (typeof data.sim_direction === 'string') simDirection = data.sim_direction;
+        if (typeof data.sim_speed_mult === 'number') simSpeedMult = data.sim_speed_mult;
+        syncModes(data.mode, data.available_videos || [], data.calibration || null);
 
         const art = data.artifacts || {};
         const anyArt = !!(art['telemetry.csv'] || art['overlay.mp4'] || art['raw.mp4'] || art['snapshot.jpg']);
@@ -2301,6 +2667,7 @@ async def api_status() -> dict:
     with _state_lock:
         snapshot = dict(_state)
     snapshot["available_videos"] = _cached_videos
+    snapshot["calibration"] = _active_calibration.to_status_dict()
     snapshot["artifacts"] = {
         name: (RUN_DIR / name).exists() and (name == "snapshot.jpg" or not snapshot["running"])
         for name in ALLOWED_ARTIFACTS
@@ -2342,41 +2709,113 @@ async def api_set_options(req: OptionsRequest) -> dict:
             _state["manual_speed"] = float(
                 np.clip(req.manual_speed, MANUAL_SPEED_MIN, MANUAL_SPEED_MAX)
             )
+        if req.sim_direction is not None and req.sim_direction.lower() in ("cw", "ccw"):
+            _state["sim_direction"] = req.sim_direction.lower()
+        if req.sim_speed_mult is not None:
+            _state["sim_speed_mult"] = 2.0 if float(req.sim_speed_mult) >= 1.5 else 1.0
         return {
             "ok": True,
             "show_overlay": _state["show_overlay"],
             "record_live": _state["record_live"],
             "speed_cap": _state["speed_cap"],
             "manual_speed": _state["manual_speed"],
+            "sim_direction": _state["sim_direction"],
+            "sim_speed_mult": _state["sim_speed_mult"],
         }
+
+
+MAX_UPLOAD_VIDEO_BYTES = 500 * 1024 * 1024  # 500 MB safety ceiling
+
+
+def _write_upload_chunked(src_file: io.BufferedIOBase, dest: Path, max_bytes: int) -> int:
+    """Write uploaded file to disk in 1 MB chunks, enforcing max_bytes."""
+    total = 0
+    tmp = dest.with_suffix(".mp4.tmp")
+    try:
+        with tmp.open("wb") as out:
+            while True:
+                chunk = src_file.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise OverflowError(f"Upload exceeds {max_bytes // (1024 * 1024)} MB limit")
+                out.write(chunk)
+        if total < 16:
+            tmp.unlink(missing_ok=True)
+            return total
+        tmp.replace(dest)
+        return total
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _build_artifacts_zip(files: list[Path]) -> bytes:
+    """Build run artifacts ZIP archive synchronously (called inside asyncio.to_thread)."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for path in files:
+            zf.write(path, arcname=path.name)
+    return buf.getvalue()
+
+
+@app.post("/api/upload_video")
+async def api_upload_video(file: UploadFile = File(...)) -> dict:
+    """Upload a recorded .mp4 video into data/ and refresh the available video list."""
+    global _cached_videos
+    orig_name = Path(file.filename or "upload.mp4").name
+    if not orig_name.lower().endswith(".mp4"):
+        raise HTTPException(status_code=400, detail="Only .mp4 files are supported.")
+    safe_stem = re.sub(r"[^a-zA-Z0-9_\-\.]", "_", Path(orig_name).stem).strip("._") or "uploaded_video"
+    safe_name = f"{safe_stem}.mp4"
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    dest = DATA_DIR / safe_name
+    try:
+        written = await asyncio.to_thread(_write_upload_chunked, file.file, dest, MAX_UPLOAD_VIDEO_BYTES)
+    except OverflowError as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
+    finally:
+        await file.close()
+    if written < 16:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+    _cached_videos = _list_videos()
+    return {"ok": True, "filename": safe_name, "available_videos": _cached_videos}
 
 
 def _apply_manual_command(throttle: float, steering: float) -> tuple[float, float]:
     """Update manual command, refresh watchdog, and dispatch UDP immediately on change."""
     global _manual_throttle, _manual_steering, _manual_cmd_ts, _last_dispatched_manual
-    car: Optional[CarController] = None
-    should_dispatch = False
-    with _state_lock:
-        max_thr = float(_state["manual_speed"])
-        thr = float(np.clip(throttle, -max_thr, max_thr))
-        steer = float(np.clip(steering, 0.0, 100.0))
-        _manual_throttle = thr
-        _manual_steering = steer
-        _manual_cmd_ts = time.perf_counter()
-        if _active_car is not None and _state["mode"] == "live:manual":
-            if (thr, steer) != _last_dispatched_manual:
-                _last_dispatched_manual = (thr, steer)
-                car = _active_car
-                should_dispatch = True
-    if should_dispatch and car is not None:
-        car.drive(throttle_pct=thr, steering_pct=steer)
+    raw_thr = float(throttle)
+    raw_steer = float(steering)
+    if not math.isfinite(raw_thr):
+        raw_thr = 0.0
+    if not math.isfinite(raw_steer):
+        raw_steer = 50.0
+    with _manual_dispatch_lock:
+        car: Optional[CarController] = None
+        should_dispatch = False
+        with _state_lock:
+            max_thr = float(_state["manual_speed"])
+            thr = float(np.clip(raw_thr, -max_thr, max_thr))
+            steer = float(np.clip(raw_steer, 0.0, 100.0))
+            _manual_throttle = thr
+            _manual_steering = steer
+            _manual_cmd_ts = time.perf_counter()
+            if _active_car is not None and _state["mode"] == "live:manual" and not _stop_event.is_set():
+                if (thr, steer) != _last_dispatched_manual:
+                    _last_dispatched_manual = (thr, steer)
+                    car = _active_car
+                    should_dispatch = True
+        if should_dispatch and car is not None:
+            car.drive(throttle_pct=thr, steering_pct=steer)
     return thr, steer
 
 
 @app.post("/api/manual")
 async def api_manual_cmd(req: ManualCmdRequest) -> dict:
     """Update manual throttle/steering command and refresh browser watchdog timestamp."""
-    thr, steer = _apply_manual_command(req.throttle, req.steering)
+    thr, steer = await asyncio.to_thread(_apply_manual_command, req.throttle, req.steering)
     return {"ok": True, "throttle": thr, "steering": steer}
 
 
@@ -2389,10 +2828,13 @@ async def ws_manual_control(ws: WebSocket) -> None:
             data = await ws.receive_json()
             thr = float(data.get("throttle", 0.0))
             steer = float(data.get("steering", 50.0))
-            _apply_manual_command(thr, steer)
+            await asyncio.to_thread(_apply_manual_command, thr, steer)
     except (WebSocketDisconnect, Exception):
         # Safety: immediately zero throttle on disconnect
-        _apply_manual_command(0.0, 50.0)
+        try:
+            await asyncio.to_thread(_apply_manual_command, 0.0, 50.0)
+        except OSError:
+            pass
 
 
 @app.post("/api/pause")
@@ -2408,7 +2850,8 @@ async def api_pause() -> dict:
 async def api_snapshot() -> dict:
     """Save the current live frame as snapshot.jpg for immediate download."""
     RUN_DIR.mkdir(parents=True, exist_ok=True)
-    frame_bytes = latest_jpeg_frame
+    with _jpeg_cond:
+        frame_bytes = latest_jpeg_frame
     if not frame_bytes:
         raise HTTPException(status_code=404, detail="No frame available yet")
     snap_path = RUN_DIR / "snapshot.jpg"
@@ -2421,7 +2864,7 @@ async def api_start() -> dict:
     """Start the background Producer thread."""
     global _worker_thread, _manual_throttle, _manual_steering, _manual_cmd_ts, _last_dispatched_manual
     with _state_lock:
-        if _state["running"]:
+        if _state["running"] or (_worker_thread is not None and _worker_thread.is_alive()):
             return {"ok": True, "running": True}
         _stop_event.clear()
         _manual_throttle = 0.0
@@ -2452,11 +2895,16 @@ async def api_stop() -> dict:
     with _state_lock:
         thread = _worker_thread
     if thread is not None and thread.is_alive():
-        await asyncio.to_thread(thread.join, 3.0)
+        await asyncio.to_thread(thread.join, 6.0)
+        if thread.is_alive():
+            raise HTTPException(
+                status_code=503,
+                detail="Worker thread did not stop within timeout; retry stop before restarting.",
+            )
     with _state_lock:
-        _state["running"] = False
-        _state["paused"] = False
         if _worker_thread is thread:
+            _state["running"] = False
+            _state["paused"] = False
             _worker_thread = None
     return {"ok": True, "running": False}
 
@@ -2485,12 +2933,9 @@ async def download_all_zip() -> Response:
     if not files:
         raise HTTPException(status_code=404, detail="No artifacts available yet")
 
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for path in files:
-            zf.write(path, arcname=path.name)
+    zip_bytes = await asyncio.to_thread(_build_artifacts_zip, files)
     return Response(
-        content=buf.getvalue(),
+        content=zip_bytes,
         media_type="application/zip",
         headers={"Content-Disposition": 'attachment; filename="rc_run_artifacts.zip"'},
     )

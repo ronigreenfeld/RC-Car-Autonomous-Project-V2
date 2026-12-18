@@ -36,6 +36,7 @@ class CarConfig:
     steering_raw_min: int = 0x00     # full left raw byte (0)
     steering_raw_center: int = 0x74  # calibrated straight raw byte (116)
     steering_raw_max: int = 0xFF     # full right raw byte (255)
+    steering_trim_raw: int = -2      # fine mechanical neutral trim (- = left, + = right)
     invert_steering: bool = False
 
     # -- Throttle calibration -------------------------------------------------

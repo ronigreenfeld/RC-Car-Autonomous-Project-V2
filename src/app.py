@@ -18,6 +18,7 @@ Architecture (Decoupled Producer-Consumer + Async Disk Writer):
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import csv
 import glob
 import io
@@ -25,6 +26,7 @@ import os
 from pathlib import Path
 import queue
 import shutil
+import sys
 import threading
 import time
 from typing import AsyncGenerator, Optional
@@ -36,7 +38,13 @@ from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingRes
 import numpy as np
 from pydantic import BaseModel
 
+if __package__ in (None, ""):
+    _repo_root = str(Path(__file__).resolve().parent.parent)
+    if _repo_root not in sys.path:
+        sys.path.insert(0, _repo_root)
+
 from src.hardware import CarController, VideoStream
+from src.referee.router import referee_router, shutdown_referee
 from src.simulator import LabTrackEnvironment, RCVehicle, TrackEnvironment, WhiteLabTrackEnvironment
 from src.vision_core import LaneController
 
@@ -643,7 +651,20 @@ def run_simulation_loop() -> None:
             _state["paused"] = False
 
 
-app = FastAPI(title="Autonomous RC Control — KISS Dashboard", version="1.3.0")
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    try:
+        yield
+    finally:
+        shutdown_referee()
+
+
+app = FastAPI(
+    title="Autonomous RC Control — KISS Dashboard",
+    version="2.0.0",
+    lifespan=_lifespan,
+)
+app.include_router(referee_router)
 
 
 DASHBOARD_HTML = """<!DOCTYPE html>
@@ -960,6 +981,116 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     .dl-link.disabled { background: #263042; color: var(--muted); pointer-events: none; }
     .toast { font-size: 0.8rem; color: var(--accent); text-align: center; display: none; }
     .toast.show { display: block; }
+    body.referee-wide { max-width: 1180px; }
+    .ref-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.85fr) minmax(290px, 1fr);
+      gap: 10px;
+      align-items: start;
+    }
+    .ref-stage {
+      background: #000;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+      position: relative;
+      aspect-ratio: 16 / 9;
+      cursor: crosshair;
+    }
+    .ref-stage img { width: 100%; height: 100%; object-fit: contain; display: block; user-select: none; }
+    .ref-hint {
+      position: absolute;
+      bottom: 6px;
+      left: 8px;
+      right: 8px;
+      background: rgba(15, 19, 26, 0.82);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 4px 8px;
+      font-size: 0.74rem;
+      color: var(--text);
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      pointer-events: none;
+    }
+    .ref-side {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      max-height: calc(100vh - 96px);
+      overflow-y: auto;
+    }
+    .ref-subtabs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+    .ref-subbtn {
+      padding: 5px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: #10151f;
+      color: var(--muted);
+      font-size: 0.78rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .ref-subbtn.active { background: var(--primary); color: #fff; border-color: var(--primary); }
+    .ref-subpanel { display: none; flex-direction: column; gap: 7px; }
+    .ref-subpanel.active { display: flex; }
+    .ref-row { display: flex; gap: 6px; align-items: center; }
+    .ref-row > * { flex: 1; }
+    .ref-select, .ref-input {
+      background: #0f131a;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 7px;
+      font-size: 0.78rem;
+    }
+    .ref-btn {
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: #222b3a;
+      color: var(--text);
+      font-size: 0.76rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .ref-btn.primary { background: var(--primary); border-color: var(--primary); color: #fff; }
+    .ref-btn.accent { background: var(--accent); border-color: var(--accent); color: #08120e; }
+    .ref-btn.danger { background: var(--danger); border-color: var(--danger); color: #fff; }
+    .ref-btn.active-tool { outline: 2px solid var(--warn); background: #2d2616; color: #fde68a; }
+    .ref-car-card {
+      background: #111722;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 9px;
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 3px 8px;
+      font-size: 0.76rem;
+    }
+    .ref-car-card.offtrack { border-color: var(--danger); background: rgba(239, 68, 68, 0.12); }
+    .ref-car-title { font-weight: 700; font-size: 0.84rem; }
+    .ref-car-meta { color: var(--muted); font-size: 0.72rem; }
+    .ref-winner {
+      background: rgba(16, 185, 129, 0.16);
+      border: 1px solid var(--accent);
+      color: #a7f3d0;
+      border-radius: 8px;
+      padding: 6px 8px;
+      font-size: 0.78rem;
+      font-weight: 700;
+      text-align: center;
+      display: none;
+    }
+    .ref-winner.show { display: block; }
+    .ref-slider-row { display: grid; grid-template-columns: 1fr auto; gap: 4px; font-size: 0.74rem; color: var(--muted); }
+    .ref-slider-row input { grid-column: 1 / -1; width: 100%; accent-color: var(--primary); }
+    @media (max-width: 820px) { .ref-grid { grid-template-columns: 1fr; } }
   </style>
 </head>
 <body>
@@ -974,6 +1105,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <div class="tabs">
     <button class="tab-btn active" onclick="showTab('live', this)">Live Control</button>
     <button class="tab-btn" onclick="showTab('logs', this)">Logs &amp; Downloads</button>
+    <button class="tab-btn" onclick="showTab('referee', this)">Overhead Referee</button>
   </div>
 
   <div id="tab-live" class="panel active">
@@ -1105,6 +1237,113 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     </div>
   </div>
 
+  <div id="tab-referee" class="panel">
+    <div class="ref-grid">
+      <div class="ref-stage" id="refStage" onclick="onRefCanvasClick(event)" onmousedown="onRefMouseDown(event)" onmousemove="onRefMouseMove(event)" onmouseup="onRefMouseUp()" onmouseleave="onRefMouseUp()">
+        <img id="refVideo" alt="Overhead Referee Stream" />
+        <div class="ref-hint">
+          <span id="refToolHint">Mode: Passive Monitor (Click Start Worker to begin)</span>
+          <span id="refPerfMeta">OFFLINE</span>
+        </div>
+      </div>
+
+      <div class="ref-side">
+        <div class="ref-subtabs">
+          <button class="ref-subbtn active" onclick="showRefSubtab('race', this)">Race &amp; Scoreboard</button>
+          <button class="ref-subbtn" onclick="showRefSubtab('cal', this)">Calibration &amp; Config</button>
+        </div>
+
+        <div id="ref-sub-race" class="ref-subpanel active">
+          <div class="ref-row">
+            <select id="refSource" class="ref-select" onchange="refOnSourceChange()">
+              <option value="synthetic">Synthetic Overhead Sim</option>
+              <option value="usb:0">USB Webcam 0</option>
+              <option value="usb:1">USB Webcam 1</option>
+            </select>
+            <button class="ref-btn primary" onclick="refStartWorker()">Start</button>
+            <button class="ref-btn danger" onclick="refStopWorker()">Stop</button>
+          </div>
+
+          <div class="ref-row">
+            <select id="refRaceMode" class="ref-select" onchange="refApplyConfig()">
+              <option value="pursuit">Pursuit (Per-Car Start)</option>
+              <option value="shared">Shared Finish Line</option>
+            </select>
+            <select id="refWinRule" class="ref-select" onchange="refApplyConfig()">
+              <option value="laps:3">3 Laps</option>
+              <option value="laps:5">5 Laps</option>
+              <option value="timed:60">60s Timed</option>
+            </select>
+          </div>
+
+          <div class="ref-row">
+            <button class="ref-btn accent" onclick="refPost('/api/referee/race/start', {})">Start Race</button>
+            <button class="ref-btn" onclick="refPost('/api/referee/race/reset', {})">Reset</button>
+          </div>
+
+          <div id="refVideoCtrls" class="ref-row" style="display:none;">
+            <button id="btnRefPause" class="ref-btn" onclick="refPost('/api/referee/video_control', {command:'toggle_pause'})">⏸ Pause Video</button>
+            <button class="ref-btn" onclick="refPost('/api/referee/video_control', {command:'restart'})">⏮ Restart 0s</button>
+          </div>
+
+          <div id="refWinnerBanner" class="ref-winner"></div>
+          <div id="refScoreboard" style="display:flex; flex-direction:column; gap:6px;">
+            <div class="ref-car-card"><div class="ref-car-title">Waiting for Referee...</div><div class="ref-car-meta">IDLE</div></div>
+          </div>
+          <div id="refStatusMsg" style="font-size:0.72rem; color:var(--muted);"></div>
+        </div>
+
+        <div id="ref-sub-cal" class="ref-subpanel">
+          <div class="ref-row">
+            <button class="ref-btn" onclick="refPost('/api/referee/capture_bg', {})">1. Capture BG</button>
+            <button id="toolCorners" class="ref-btn" onclick="setRefTool('corners')">2. 4 Corners</button>
+          </div>
+          <div class="ref-row">
+            <button id="toolWand" class="ref-btn" onclick="setRefTool('wand')">3. Magic Wand</button>
+            <button id="toolErase" class="ref-btn" onclick="setRefTool('erase')">🧹 Erase Mask</button>
+            <button id="toolPaint" class="ref-btn" onclick="setRefTool('paint')">🖌 Add Mask</button>
+          </div>
+          <div class="ref-row">
+            <button id="toolSectors" class="ref-btn" onclick="setRefTool('sectors')">4. 3 Sectors</button>
+            <button id="toolSampleA" class="ref-btn" onclick="setRefTool('sampleA')">5a. Sample A</button>
+            <button id="toolSampleB" class="ref-btn" onclick="setRefTool('sampleB')">5b. Sample B</button>
+          </div>
+
+          <label style="display:flex; align-items:center; gap:6px; font-size:0.75rem; color:var(--muted); cursor:pointer;">
+            <input id="chkFgOnly" type="checkbox" onchange="refApplyConfig()" />
+            1-Car FG-Only Mode (for videos without roof stickers)
+          </label>
+
+          <div class="ref-slider-row">
+            <span>Off-Track Threshold</span><strong id="valOffThresh">80%</strong>
+            <input id="slOffThresh" type="range" min="40" max="95" step="5" value="80" oninput="refApplyConfig()" />
+          </div>
+          <div class="ref-slider-row">
+            <span>Parallax Margin</span><strong id="valParallax">10 px</strong>
+            <input id="slParallax" type="range" min="0" max="25" step="1" value="10" oninput="refApplyConfig()" />
+          </div>
+          <div class="ref-slider-row">
+            <span>Debounce Frames</span><strong id="valDebounce">3</strong>
+            <input id="slDebounce" type="range" min="1" max="8" step="1" value="3" oninput="refApplyConfig()" />
+          </div>
+          <div class="ref-slider-row">
+            <span>Sticker Hue Tolerance</span><strong id="valHueTol">14</strong>
+            <input id="slHueTol" type="range" min="6" max="30" step="1" value="14" oninput="refApplyConfig()" />
+          </div>
+
+          <div class="ref-row">
+            <input id="refProfileName" class="ref-input" type="text" placeholder="profile_name" value="lab_track" />
+            <button class="ref-btn primary" onclick="refSaveProfile()">Save</button>
+          </div>
+          <div class="ref-row">
+            <select id="refProfileList" class="ref-select"></select>
+            <button class="ref-btn" onclick="refLoadProfile()">Load</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <script>
     let activeMode = 'simulator';
     let isRunning = false;
@@ -1209,12 +1448,305 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
     }
 
+    let activeTab = 'live';
+    let refTool = 'none';
+    let refPickedPts = [];
+    let refPickedGates = [];
+    let refStatusInFlight = false;
+    let refBrushDown = false;
+    let refLastBrushTs = 0;
+    let refIsRunning = false;
+
     function showTab(name, btn) {
+      activeTab = name;
       document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
       document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
       document.getElementById('tab-' + name).classList.add('active');
       btn.classList.add('active');
+      document.body.classList.toggle('referee-wide', name === 'referee');
+      const refImg = document.getElementById('refVideo');
+      if (refImg) {
+        if (name === 'referee') {
+          if (refIsRunning && !refImg.src.includes('/referee/video_feed')) {
+            refImg.src = '/referee/video_feed?t=' + Date.now();
+          }
+        } else {
+          refImg.removeAttribute('src');
+        }
+      }
+      if (name === 'referee') {
+        refreshRefereeStatus();
+      }
     }
+
+    function showRefSubtab(name, btn) {
+      document.querySelectorAll('.ref-subpanel').forEach(p => p.classList.remove('active'));
+      document.querySelectorAll('.ref-subbtn').forEach(b => b.classList.remove('active'));
+      document.getElementById('ref-sub-' + name).classList.add('active');
+      btn.classList.add('active');
+    }
+
+    async function refPost(url, body) {
+      try {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body || {})
+        });
+        const data = await res.json();
+        setTimeout(refreshRefereeStatus, 120);
+        return data;
+      } catch (e) {
+        return { ok: false };
+      }
+    }
+
+    function refOnSourceChange() {
+      if (refIsRunning) {
+        refStartWorker();
+      }
+    }
+
+    function refStartWorker() {
+      const src = document.getElementById('refSource').value;
+      const img = document.getElementById('refVideo');
+      document.getElementById('refPerfMeta').textContent = 'CONNECTING...';
+      refPost('/api/referee/start', { source: src }).then(() => {
+        if (img && activeTab === 'referee' && !img.src.includes('/referee/video_feed')) {
+          img.src = '/referee/video_feed?t=' + Date.now();
+        }
+      });
+    }
+
+    function refStopWorker() {
+      const img = document.getElementById('refVideo');
+      if (img) img.removeAttribute('src');
+      refPost('/api/referee/stop', {});
+    }
+
+    function setRefTool(tool) {
+      refTool = (refTool === tool) ? 'none' : tool;
+      refPickedPts = [];
+      refPickedGates = [];
+      ['toolCorners', 'toolWand', 'toolErase', 'toolPaint', 'toolSectors', 'toolSampleA', 'toolSampleB'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.classList.remove('active-tool');
+      });
+      const map = {
+        corners: ['toolCorners', 'Click 4 mat corners on RAW view: TL → TR → BR → BL'],
+        wand: ['toolWand', 'Click inside the road surface to build Track Mask'],
+        erase: ['toolErase', 'Click & drag to ERASE unwanted areas from Track Mask (click button again when done)'],
+        paint: ['toolPaint', 'Click & drag to ADD areas to Track Mask (click button again when done)'],
+        sectors: ['toolSectors', 'Click 2 points per sector gate (S1, S2, S3 = 6 clicks)'],
+        sampleA: ['toolSampleA', 'Click directly on Car A roof sticker'],
+        sampleB: ['toolSampleB', 'Click directly on Car B roof sticker'],
+      };
+      if (refTool !== 'none' && map[refTool]) {
+        const el = document.getElementById(map[refTool][0]);
+        if (el) el.classList.add('active-tool');
+        document.getElementById('refToolHint').textContent = map[refTool][1];
+        if (refTool === 'corners') {
+          refPost('/api/referee/view_mode', { view_mode: 'raw' });
+        } else {
+          refPost('/api/referee/view_mode', { view_mode: 'topdown' });
+        }
+      } else {
+        document.getElementById('refToolHint').textContent = 'Mode: Passive Monitor';
+        refPost('/api/referee/view_mode', { view_mode: 'topdown' });
+      }
+    }
+
+    function _sendBrushEvent(ev) {
+      const now = performance.now();
+      if (now - refLastBrushTs < 45) return;
+      refLastBrushTs = now;
+      const stage = document.getElementById('refStage');
+      const rect = stage.getBoundingClientRect();
+      const x = ((ev.clientX - rect.left) / rect.width) * 640.0;
+      const y = ((ev.clientY - rect.top) / rect.height) * 360.0;
+      refPost('/api/referee/mask/brush', {
+        x,
+        y,
+        radius: 24,
+        erase: refTool === 'erase',
+      });
+    }
+
+    function onRefMouseDown(ev) {
+      if (refTool !== 'erase' && refTool !== 'paint') return;
+      ev.preventDefault();
+      refBrushDown = true;
+      refLastBrushTs = 0;
+      _sendBrushEvent(ev);
+    }
+
+    function onRefMouseMove(ev) {
+      if (!refBrushDown) return;
+      if (refTool !== 'erase' && refTool !== 'paint') return;
+      ev.preventDefault();
+      _sendBrushEvent(ev);
+    }
+
+    function onRefMouseUp() {
+      refBrushDown = false;
+    }
+
+    function onRefCanvasClick(ev) {
+      if (refTool === 'none' || refTool === 'erase' || refTool === 'paint') return;
+      const stage = document.getElementById('refStage');
+      const rect = stage.getBoundingClientRect();
+      const x = ((ev.clientX - rect.left) / rect.width) * 640.0;
+      const y = ((ev.clientY - rect.top) / rect.height) * 360.0;
+
+      if (refTool === 'corners') {
+        refPickedPts.push([x, y]);
+        document.getElementById('refToolHint').textContent = `Corners picked: ${refPickedPts.length}/4`;
+        if (refPickedPts.length === 4) {
+          refPost('/api/referee/corners', { corners: refPickedPts });
+          setRefTool('none');
+        }
+      } else if (refTool === 'wand') {
+        refPost('/api/referee/mask/magic_wand', { x, y, tolerance: 28.0 });
+        setRefTool('none');
+      } else if (refTool === 'sectors') {
+        refPickedPts.push([x, y]);
+        if (refPickedPts.length === 2) {
+          const idx = refPickedGates.length + 1;
+          refPickedGates.push({ p1: refPickedPts[0], p2: refPickedPts[1], label: 'S' + idx });
+          refPickedPts = [];
+          document.getElementById('refToolHint').textContent = `Sector gates: ${refPickedGates.length}/3`;
+          if (refPickedGates.length === 3) {
+            refPost('/api/referee/sectors', { gates: refPickedGates });
+            setRefTool('none');
+          }
+        }
+      } else if (refTool === 'sampleA') {
+        refPost('/api/referee/sample_color', { car_id: 'Car A', x, y });
+        setRefTool('none');
+      } else if (refTool === 'sampleB') {
+        refPost('/api/referee/sample_color', { car_id: 'Car B', x, y });
+        setRefTool('none');
+      }
+    }
+
+    function refApplyConfig() {
+      const offPct = Number(document.getElementById('slOffThresh').value);
+      const parallax = Number(document.getElementById('slParallax').value);
+      const debounce = Number(document.getElementById('slDebounce').value);
+      const hTol = Number(document.getElementById('slHueTol').value);
+      document.getElementById('valOffThresh').textContent = offPct + '%';
+      document.getElementById('valParallax').textContent = parallax + ' px';
+      document.getElementById('valDebounce').textContent = String(debounce);
+      document.getElementById('valHueTol').textContent = String(hTol);
+
+      const raceMode = document.getElementById('refRaceMode').value;
+      const [winCond, winVal] = document.getElementById('refWinRule').value.split(':');
+      const fgOnlyEl = document.getElementById('chkFgOnly');
+      const cfg = {
+        race_mode: raceMode,
+        win_condition: winCond,
+        target_laps: winCond === 'laps' ? Number(winVal) : 3,
+        race_duration_s: winCond === 'timed' ? Number(winVal) : 60.0,
+        off_track_threshold_pct: offPct / 100.0,
+        parallax_margin_px: parallax,
+        off_track_debounce_frames: debounce,
+        fg_only_single_car: fgOnlyEl ? fgOnlyEl.checked : false,
+        h_tol: hTol,
+      };
+      refPost('/api/referee/config', { config: cfg });
+    }
+
+    function refSaveProfile() {
+      const name = (document.getElementById('refProfileName').value || 'default').trim();
+      refPost('/api/referee/profile/save', { name });
+    }
+
+    function refLoadProfile() {
+      const name = document.getElementById('refProfileList').value;
+      if (name) refPost('/api/referee/profile/load', { name });
+    }
+
+    async function refreshRefereeStatus() {
+      if (activeTab !== 'referee' || refStatusInFlight) return;
+      refStatusInFlight = true;
+      try {
+        const res = await fetch('/api/referee/status');
+        const st = await res.json();
+        refIsRunning = !!st.running;
+        const meta = document.getElementById('refPerfMeta');
+        meta.textContent = st.running
+          ? `${st.source} | ${st.fps} FPS (${st.proc_ms}ms) | ${st.race_elapsed_s.toFixed(1)}s`
+          : 'OFFLINE';
+
+        const msgEl = document.getElementById('refStatusMsg');
+        if (msgEl) msgEl.textContent = st.last_message || '';
+
+        const winEl = document.getElementById('refWinnerBanner');
+        if (st.winner) {
+          winEl.textContent = `🏆 ${st.win_reason || ('Winner: ' + st.winner)}`;
+          winEl.classList.add('show');
+        } else {
+          winEl.classList.remove('show');
+        }
+
+        const board = document.getElementById('refScoreboard');
+        const cars = st.cars || {};
+        const ids = Object.keys(cars).sort();
+        if (ids.length > 0) {
+          board.innerHTML = ids.map(cid => {
+            const c = cars[cid];
+            const best = c.best_lap_s != null ? c.best_lap_s.toFixed(2) + 's' : '--';
+            const last = c.last_lap_s != null ? c.last_lap_s.toFixed(2) + 's' : '--';
+            const offPct = Math.round((c.off_track_pct || 0) * 100);
+            return `<div class="ref-car-card ${c.is_off_track ? 'offtrack' : ''}">
+              <div>
+                <div class="ref-car-title">${cid} · Laps: ${c.laps}</div>
+                <div class="ref-car-meta">Last: ${last} | Best: ${best} | S:${c.sectors_visited}/3</div>
+              </div>
+              <div style="text-align:right">
+                <div style="font-weight:700; color:${c.fouls > 0 ? 'var(--danger)' : 'var(--accent)'}">Fouls: ${c.fouls}</div>
+                <div class="ref-car-meta">${c.status} (${offPct}% out)</div>
+              </div>
+            </div>`;
+          }).join('');
+        }
+
+        const sel = document.getElementById('refProfileList');
+        const profs = st.profiles || [];
+        if (sel && sel.options.length !== profs.length) {
+          sel.innerHTML = profs.length
+            ? profs.map(p => `<option value="${p}">${p}</option>`).join('')
+            : '<option value="">(no saved profiles)</option>';
+        }
+
+        // Populate recorded overhead videos in source dropdown
+        const srcSel = document.getElementById('refSource');
+        const vids = st.videos || [];
+        if (srcSel && srcSel.dataset.vids !== vids.join('|')) {
+          const prevVal = srcSel.value;
+          srcSel.dataset.vids = vids.join('|');
+          let opts = '<option value="synthetic">Synthetic Overhead Sim</option>'
+            + '<option value="usb:0">USB Webcam 0</option>'
+            + '<option value="usb:1">USB Webcam 1</option>';
+          vids.forEach(v => {
+            opts += `<option value="video:${v}">Video: ${v}</option>`;
+          });
+          srcSel.innerHTML = opts;
+          if (prevVal) srcSel.value = prevVal;
+        }
+
+        const vidCtrls = document.getElementById('refVideoCtrls');
+        if (vidCtrls) {
+          const isVid = !!(st.running && st.source && st.source.startsWith('video:'));
+          vidCtrls.style.display = isVid ? 'flex' : 'none';
+          const pBtn = document.getElementById('btnRefPause');
+          if (pBtn) pBtn.textContent = st.video_paused ? '▶ Resume Video' : '⏸ Pause Video';
+        }
+      } catch (e) {} finally {
+        refStatusInFlight = false;
+      }
+    }
+    setInterval(refreshRefereeStatus, 300);
 
     function showToast(msg) {
       const el = document.getElementById('toast');

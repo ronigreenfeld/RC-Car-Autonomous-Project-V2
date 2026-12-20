@@ -2011,6 +2011,100 @@ class TestWebAPI(unittest.TestCase):
         for w in (0.0, 12.5, 37.3, 50.0, 62.7, 87.5, 100.0):
             self.assertEqual(ctrl._apply_pp_center_softening(w), w)
 
+    def test_estop_latch_blocks_drive_until_clear_estop(self) -> None:
+        """emergency_stop() latches _estop_latched so in-flight drive() calls cannot re-enable throttle until clear_estop()."""
+        from src.hardware.car_config import CarConfig
+        from src.hardware.car_control import CarController
+
+        sent_packets: list[bytes] = []
+
+        class DummySock:
+            def sendto(self, data: bytes, addr: tuple) -> int:
+                sent_packets.append(data)
+                return len(data)
+            def close(self) -> None:
+                pass
+
+        cfg = CarConfig(emergency_stop_repeats=2, emergency_stop_interval_s=0.001, heartbeat_hz=40.0)
+        car = CarController(config=cfg, sock=DummySock())
+        car.drive(16.0, 80.0)
+        self.assertAlmostEqual(car.get_state().throttle_pct, 16.0, places=2)
+
+        car.emergency_stop()
+        self.assertTrue(car.estop_latched)
+        self.assertEqual(car.get_state().throttle_pct, 0.0)
+        self.assertEqual(car.get_state().steering_pct, 50.0)
+
+        # Subsequent drive/set_throttle/set_steering calls must be ignored while latched
+        car.drive(18.0, 100.0)
+        car.set_throttle(15.0)
+        car.set_steering(10.0)
+        self.assertEqual(car.get_state().throttle_pct, 0.0)
+        self.assertEqual(car.get_state().steering_pct, 50.0)
+
+        # Explicit clear_estop() re-enables driving
+        car.clear_estop()
+        self.assertFalse(car.estop_latched)
+        car.drive(15.0, 65.0)
+        self.assertAlmostEqual(car.get_state().throttle_pct, 15.0, places=2)
+        self.assertAlmostEqual(car.get_state().steering_pct, 65.0, places=2)
+
+    def test_command_age_watchdog_zeros_throttle_after_stall(self) -> None:
+        """Heartbeat command-age watchdog overrides non-zero throttle to safe neutral (0%, 50%) after >0.5s stall."""
+        import time as _time
+        from src.hardware.car_config import CarConfig
+        from src.hardware.car_control import CarController
+
+        class DummySock:
+            def sendto(self, data: bytes, addr: tuple) -> int:
+                return len(data)
+            def close(self) -> None:
+                pass
+
+        cfg = CarConfig(emergency_stop_repeats=1, emergency_stop_interval_s=0.001, heartbeat_hz=50.0)
+        car = CarController(config=cfg, sock=DummySock())
+        car._cmd_watchdog_s = 0.08
+        car.start()
+        try:
+            car.drive(16.0, 75.0)
+            self.assertAlmostEqual(car.get_state().throttle_pct, 16.0, places=2)
+            # Wait past watchdog timeout without sending another drive()
+            _time.sleep(0.18)
+            st = car.get_state()
+            self.assertEqual(st.throttle_pct, 0.0)
+            self.assertEqual(st.steering_pct, 50.0)
+        finally:
+            car.stop()
+
+    def test_video_stream_get_stats_decays_fps_to_zero_on_stall(self) -> None:
+        """VideoStream.get_stats() reports live FPS when frames arrive and decays to 0.0 FPS when stalled >0.5s."""
+        import time as _time
+        from src.hardware.video_stream import FramePacket, VideoStream
+
+        vs = VideoStream(rtsp_url="rtsp://127.0.0.1/dummy", backend="opencv", auto_reconnect=False)
+        frame = np.zeros((360, 640, 3), dtype=np.uint8)
+        now = _time.monotonic()
+
+        # Simulate active 25 FPS stream
+        with vs._lock:
+            vs._connected = True
+            vs._status = "LIVE"
+            vs._frame_times.extend([now - 0.08, now - 0.04, now])
+            vs._latest_packet = FramePacket(frame=frame, frame_id=3, timestamp=now)
+        st_live = vs.get_stats()
+        self.assertGreater(st_live.fps, 20.0)
+        self.assertEqual(st_live.transport, "udp")
+
+        # Simulate stalled stream (>0.5s old timestamp) -> FPS must decay to 0.0
+        stale_ts = now - 0.80
+        with vs._lock:
+            vs._frame_times.clear()
+            vs._frame_times.extend([stale_ts - 0.08, stale_ts - 0.04, stale_ts])
+            vs._latest_packet = FramePacket(frame=frame, frame_id=3, timestamp=stale_ts)
+        st_stale = vs.get_stats()
+        self.assertEqual(st_stale.fps, 0.0)
+        self.assertGreater(st_stale.frame_age_ms, 500.0)
+
 
 if __name__ == "__main__":
     unittest.main()

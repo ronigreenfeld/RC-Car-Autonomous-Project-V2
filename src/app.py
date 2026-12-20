@@ -140,6 +140,7 @@ _state: dict = {
     "off_track": 0,
     "elapsed_s": 0.0,
     "fps": 0.0,
+    "dt_ms": 0.0,
     "frame": 0,
     "show_overlay": True,
     "record_live": True,
@@ -148,6 +149,8 @@ _state: dict = {
     "sim_direction": "cw",
     "sim_speed_mult": 1.0,
     "rtsp_status": "",
+    "rtsp_transport": "",
+    "rtsp_last_error": "",
 }
 
 
@@ -358,6 +361,7 @@ def _run_live_car_loop(
 
     try:
         with CarController(config=cal.to_car_config()) as car, _ActiveCarGuard(car), VideoStream(width=640, height=360) as stream:
+            car.clear_estop()
             last_id = 0
             step = 0
             t_start = time.perf_counter()
@@ -397,22 +401,36 @@ def _run_live_car_loop(
                 now = time.perf_counter()
                 if pkt is None:
                     if mode == "live:auto" and step > 0 and (now - last_frame_t) > LIVE_FRAME_TIMEOUT_S:
-                        car.stop_throttle()
+                        car.drive(0.0, 50.0)
+                        st = stream.get_stats()
                         with _state_lock:
+                            _state["wheel"] = 50.0
                             _state["speed"] = 0.0
+                            _state["fps"] = round(st.fps, 1)
+                            _state["dt_ms"] = round((now - last_frame_t) * 1000.0, 1)
                             _state["rtsp_status"] = "TIMEOUT - STOPPED"
+                            _state["rtsp_transport"] = st.transport
+                            _state["rtsp_last_error"] = st.last_error
                     continue
 
                 last_id = pkt.frame_id
                 if mode == "live:auto" and pkt.age_ms > LIVE_STALE_FRAME_MS:
                     if (now - last_frame_t) > LIVE_FRAME_TIMEOUT_S:
-                        car.stop_throttle()
+                        car.drive(0.0, 50.0)
+                        st = stream.get_stats()
                         with _state_lock:
+                            _state["wheel"] = 50.0
                             _state["speed"] = 0.0
+                            _state["fps"] = round(st.fps, 1)
+                            _state["dt_ms"] = round((now - last_frame_t) * 1000.0, 1)
                             _state["rtsp_status"] = f"STALE ({pkt.age_ms:.0f}ms)"
+                            _state["rtsp_transport"] = st.transport
+                            _state["rtsp_last_error"] = st.last_error
                     continue
 
-                dt = max(0.01, min(0.15, now - last_frame_t))
+                raw_dt_s = max(0.0, now - last_frame_t)
+                raw_dt_ms = (raw_dt_s * 1000.0) if step > 0 else 40.0
+                dt = max(0.01, min(0.15, raw_dt_s))
                 last_frame_t = now
                 raw_frame = pkt.frame
 
@@ -496,14 +514,19 @@ def _run_live_car_loop(
                     fps_t0 = now
                     fps_frames = 0
 
+                st = stream.get_stats()
+                live_fps = st.fps if st.fps > 0.0 else measured_fps
                 with _state_lock:
                     _state["wheel"] = round(cmd_wheel, 1)
                     _state["speed"] = round(cmd_speed, 1)
                     _state["algo_speed"] = round(algo_speed, 1)
                     _state["elapsed_s"] = round(now - t_start, 1)
-                    _state["fps"] = round(measured_fps, 1)
+                    _state["fps"] = round(live_fps, 1)
+                    _state["dt_ms"] = round(raw_dt_ms, 1)
                     _state["frame"] = step
                     _state["rtsp_status"] = f"LIVE ({pkt.age_ms:.0f}ms)"
+                    _state["rtsp_transport"] = st.transport
+                    _state["rtsp_last_error"] = st.last_error
 
                 step += 1
     except Exception as exc:
@@ -839,6 +862,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       color: var(--muted);
       border: 1px solid var(--border);
     }
+    .badge.warn {
+      background: #78350f;
+      color: #fde68a;
+      border-color: var(--warn);
+      font-weight: 700;
+    }
     .badge.live { background: rgba(16,185,129,0.16); color: var(--accent); border-color: var(--accent); }
     .badge.paused { background: rgba(245,158,11,0.16); color: var(--warn); border-color: var(--warn); }
     .tabs { display: flex; gap: 6px; margin-bottom: 6px; }
@@ -1162,6 +1191,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <h1>Autonomous RC Control</h1>
     <div class="header-right">
       <button id="btnMute" class="mute-btn" onclick="toggleMute()" title="Toggle Sound &amp; Voice">🔊 Sound</button>
+      <span id="fpsBadge" class="badge" style="display:none;">-- FPS</span>
       <span id="statusBadge" class="badge">STANDBY</span>
     </div>
   </header>
@@ -2031,19 +2061,29 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         }
 
         const badge = document.getElementById('statusBadge');
+        const fpsBadge = document.getElementById('fpsBadge');
         if (countdownActive) {
           badge.textContent = 'GET READY...';
           badge.className = 'badge paused';
+          fpsBadge.style.display = 'none';
         } else if (data.running && data.paused) {
           badge.textContent = 'PAUSED';
           badge.className = 'badge paused';
+          fpsBadge.style.display = 'none';
         } else if (data.running) {
           const extra = data.rtsp_status ? (' | ' + data.rtsp_status) : '';
           badge.textContent = 'LIVE ' + data.fps.toFixed(0) + ' FPS' + extra;
           badge.className = 'badge live';
+          const dtMs = Math.round(data.dt_ms || 0);
+          const lowFps = (data.fps < 16) || (dtMs > 100);
+          fpsBadge.style.display = 'inline-block';
+          fpsBadge.textContent = (lowFps ? '⚠ ' : '') + data.fps.toFixed(1) + ' FPS | ' + dtMs + 'ms';
+          fpsBadge.className = lowFps ? 'badge warn' : 'badge live';
+          if (data.rtsp_last_error) fpsBadge.title = 'RTSP (' + (data.rtsp_transport || 'udp') + '): ' + data.rtsp_last_error;
         } else {
           badge.textContent = 'STANDBY';
           badge.className = 'badge';
+          fpsBadge.style.display = 'none';
         }
 
         document.getElementById('btnStart').disabled = data.running || countdownActive;
@@ -2349,7 +2389,10 @@ async def api_start() -> dict:
         _state["speed"] = 0.0
         _state["algo_speed"] = 0.0
         _state["fps"] = 0.0
+        _state["dt_ms"] = 0.0
         _state["rtsp_status"] = ""
+        _state["rtsp_transport"] = ""
+        _state["rtsp_last_error"] = ""
         _worker_thread = threading.Thread(target=run_simulation_loop, daemon=True)
         _worker_thread.start()
     return {"ok": True, "running": True}

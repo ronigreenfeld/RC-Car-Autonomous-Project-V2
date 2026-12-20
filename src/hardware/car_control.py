@@ -157,6 +157,10 @@ class CarController:
         self._throttle_pct: float = 0.0
         self._steering_pct: float = 50.0
         self._state = self._make_state(self._throttle_pct, self._steering_pct)
+        self._estop_latched: bool = False
+        self._last_cmd_ts: float = time.monotonic()
+        self._cmd_watchdog_s: float = 0.50
+        self._last_watchdog_log_ts: float = 0.0
         self._consecutive_send_errors: int = 0
         self._max_consecutive_send_errors: int = 5
         self._max_heartbeat_send_errors: int = 10
@@ -188,6 +192,8 @@ class CarController:
                 self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             self._stop_event.clear()
             self._consecutive_send_errors = 0
+            self._estop_latched = False
+            self._last_cmd_ts = time.monotonic()
             self._running = True
             try:
                 self._send_unlocked(self._state)
@@ -207,6 +213,24 @@ class CarController:
             with self._lock:
                 if not self._running:
                     break
+                now = time.monotonic()
+                if self._estop_latched and (self._throttle_pct != 0.0 or self._steering_pct != 50.0):
+                    self._throttle_pct = 0.0
+                    self._steering_pct = 50.0
+                    self._state = self._make_state(0.0, 50.0)
+                elif (
+                    self._throttle_pct != 0.0
+                    and (now - self._last_cmd_ts) > self._cmd_watchdog_s
+                ):
+                    self._throttle_pct = 0.0
+                    self._steering_pct = 50.0
+                    self._state = self._make_state(0.0, 50.0)
+                    if now - self._last_watchdog_log_ts >= 1.0:
+                        self._last_watchdog_log_ts = now
+                        _logger.warning(
+                            "Command-age watchdog (>%.2fs without drive() update) — overriding heartbeat to safe neutral",
+                            self._cmd_watchdog_s,
+                        )
                 try:
                     self._send_unlocked(self._state)
                     self._consecutive_send_errors = 0
@@ -265,6 +289,9 @@ class CarController:
     def drive(self, throttle_pct: float, steering_pct: float) -> CarState:
         """Atomically set throttle (-100..+100) and steering (0..100) and send immediately."""
         with self._lock:
+            if self._estop_latched:
+                return self._state
+            self._last_cmd_ts = time.monotonic()
             self._state = self._make_state(throttle_pct, steering_pct)
             self._throttle_pct = self._state.throttle_pct
             self._steering_pct = self._state.steering_pct
@@ -284,6 +311,9 @@ class CarController:
     def set_throttle(self, throttle_pct: float) -> CarState:
         """Set throttle (-100..+100), preserving current steering, and send immediately."""
         with self._lock:
+            if self._estop_latched:
+                return self._state
+            self._last_cmd_ts = time.monotonic()
             self._state = self._make_state(throttle_pct, self._steering_pct)
             self._throttle_pct = self._state.throttle_pct
             fatal_exc = self._send_with_guard_unlocked("set_throttle()")
@@ -297,6 +327,9 @@ class CarController:
     def set_steering(self, steering_pct: float) -> CarState:
         """Set steering (0..100, 50=straight), preserving current throttle, and send immediately."""
         with self._lock:
+            if self._estop_latched:
+                return self._state
+            self._last_cmd_ts = time.monotonic()
             self._state = self._make_state(self._throttle_pct, steering_pct)
             self._steering_pct = self._state.steering_pct
             fatal_exc = self._send_with_guard_unlocked("set_steering()")
@@ -320,12 +353,26 @@ class CarController:
         """Stop the motor (0% throttle) immediately while keeping steering unchanged."""
         return self.set_throttle(0.0)
 
-    def emergency_stop(self) -> CarState:
-        """Immediately stop throttle and center steering, sending a safety burst of UDP packets."""
+    def clear_estop(self) -> None:
+        """Explicitly release the E-STOP latch when intentionally starting a new driving session."""
         with self._lock:
+            self._estop_latched = False
+            self._last_cmd_ts = time.monotonic()
+
+    @property
+    def estop_latched(self) -> bool:
+        """Return True if emergency_stop() has latched the controller."""
+        with self._lock:
+            return self._estop_latched
+
+    def emergency_stop(self) -> CarState:
+        """Immediately latch E-STOP, zero throttle & center steering, and send a safety UDP burst."""
+        with self._lock:
+            self._estop_latched = True
             self._state = self._make_state(0.0, 50.0)
             self._throttle_pct = 0.0
             self._steering_pct = 50.0
+            self._last_cmd_ts = time.monotonic()
             state = self._state
 
         for i in range(self.config.emergency_stop_repeats):

@@ -127,6 +127,9 @@ class StreamStats:
     height: int
     frames_received: int
     reconnects: int
+    transport: str = "udp"
+    last_error: str = ""
+    stderr_tail: tuple[str, ...] = ()
 
 
 class VideoStream:
@@ -180,6 +183,9 @@ class VideoStream:
         self._actual_width = 0
         self._actual_height = 0
         self._frame_times: deque[float] = deque(maxlen=30)
+        self._stderr_lines: deque[str] = deque(maxlen=20)
+        self._last_error: str = ""
+        self._stderr_thread: threading.Thread | None = None
 
     def start(self) -> None:
         """Start the background capture thread (non-blocking)."""
@@ -253,6 +259,26 @@ class VideoStream:
                     proc.stdout.close()
                 except (OSError, ValueError, RuntimeError):
                     pass
+            if proc.stderr is not None:
+                try:
+                    proc.stderr.close()
+                except (OSError, ValueError, RuntimeError):
+                    pass
+
+    def _drain_stderr(self, pipe: Any) -> None:
+        """Lightweight non-blocking drain of FFmpeg stderr into a 20-line ring buffer."""
+        try:
+            for raw_line in iter(pipe.readline, b""):
+                if not raw_line:
+                    break
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                with self._lock:
+                    self._stderr_lines.append(line)
+                    self._last_error = line
+        except (OSError, ValueError):
+            pass
 
     def _run_ffmpeg_loop(self) -> None:
         assert self._ffmpeg_exe is not None
@@ -282,12 +308,20 @@ class VideoStream:
                 proc = subprocess.Popen(
                     cmd,
                     stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
                     bufsize=max(65536, yuv_frame_bytes),
                     creationflags=creationflags,
                 )
                 with self._lock:
                     self._proc = proc
+                if proc.stderr is not None:
+                    self._stderr_thread = threading.Thread(
+                        target=self._drain_stderr,
+                        args=(proc.stderr,),
+                        name="VideoStreamStderr",
+                        daemon=True,
+                    )
+                    self._stderr_thread.start()
 
                 stdout = proc.stdout
                 assert stdout is not None
@@ -406,15 +440,22 @@ class VideoStream:
             return None
 
     def get_stats(self) -> StreamStats:
-        """Return live FPS, frame age, resolution, backend, and connection state."""
+        """Return live FPS (decaying to 0.0 on stall), frame age, resolution, backend, and diagnostics."""
         with self._lock:
+            now = time.monotonic()
+            age_ms = self._latest_packet.age_ms if self._latest_packet is not None else 0.0
             fps = 0.0
-            if len(self._frame_times) >= 2:
+            # Decay FPS to 0.0 whenever the stream has stalled (> 0.5s since last frame)
+            if (
+                self._latest_packet is not None
+                and age_ms <= 500.0
+                and len(self._frame_times) >= 2
+                and (now - self._frame_times[-1]) <= 0.5
+            ):
                 dt = self._frame_times[-1] - self._frame_times[0]
                 if dt > 0:
                     fps = (len(self._frame_times) - 1) / dt
 
-            age_ms = self._latest_packet.age_ms if self._latest_packet is not None else 0.0
             return StreamStats(
                 connected=self._connected,
                 status=self._status,
@@ -425,6 +466,9 @@ class VideoStream:
                 height=self._actual_height,
                 frames_received=self._frames_received,
                 reconnects=self._reconnects,
+                transport=self.transport,
+                last_error=self._last_error,
+                stderr_tail=tuple(self._stderr_lines),
             )
 
     def stop(self) -> None:

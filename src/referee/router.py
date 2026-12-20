@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import io
+from pathlib import Path
+import re
 from typing import Any, AsyncGenerator, Optional
+import zipfile
 
-from fastapi import APIRouter, Request
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, File, HTTPException, Request, UploadFile
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 
-from src.referee.worker import RefereeProcessManager, list_overhead_videos
+from src.referee.camera_discovery import discover_usb_cameras
+from src.referee.exporter import EXPORTS_ROOT, list_race_exports
+from src.referee.worker import RefereeProcessManager, UPLOADS_DIR, list_overhead_videos
 
 referee_router = APIRouter(tags=["referee"])
 _manager = RefereeProcessManager()
@@ -65,6 +71,7 @@ class SectorsRequest(BaseModel):
 
 class SharedLineRequest(BaseModel):
     gate: Optional[GatePayload] = None
+    auto_sectors: bool = True
 
 
 class SampleColorRequest(BaseModel):
@@ -85,9 +92,101 @@ class VideoControlRequest(BaseModel):
     command: str = "toggle_pause"  # "pause" | "resume" | "toggle_pause" | "restart"
 
 
+class VideoSeekRequest(BaseModel):
+    frame: int = 0
+
+
+class ClearStepRequest(BaseModel):
+    step: str  # "corners" | "mask" | "sectors" | "shared_line" | "colors"
+
+
 @referee_router.get("/api/referee/videos")
 def api_referee_videos() -> dict[str, Any]:
     return {"videos": list_overhead_videos()}
+
+
+@referee_router.get("/api/referee/exports")
+def api_referee_exports() -> dict[str, Any]:
+    return {"exports": list_race_exports()}
+
+
+@referee_router.get("/api/referee/exports/{race_id}/download")
+def api_referee_export_download(race_id: str) -> Response:
+    """Package a finished race export directory into a downloadable ZIP bundle."""
+    safe_id = Path(race_id).name
+    if not safe_id or safe_id != race_id or safe_id in (".", "..", "uploads"):
+        raise HTTPException(status_code=400, detail="Invalid race_id")
+
+    race_dir = (EXPORTS_ROOT / safe_id).resolve()
+    exports_root_resolved = EXPORTS_ROOT.resolve()
+    if not str(race_dir).startswith(str(exports_root_resolved)) or not race_dir.is_dir():
+        raise HTTPException(status_code=404, detail=f"Race export '{safe_id}' not found")
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for file_path in sorted(race_dir.iterdir()):
+            if file_path.is_file():
+                zf.write(file_path, arcname=file_path.name)
+    buf.seek(0)
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{safe_id}.zip"'},
+    )
+
+
+@referee_router.post("/api/referee/upload_video")
+async def api_referee_upload_video(file: UploadFile = File(...)) -> dict[str, Any]:
+    """Save an uploaded overhead video under gitignored runs/referee/uploads/ and load it PAUSED on Frame 0."""
+    orig_name = Path(file.filename or "overhead.mp4").name
+    ext = Path(orig_name).suffix.lower()
+    if ext not in {".mp4", ".avi", ".mov", ".mkv"}:
+        raise HTTPException(status_code=400, detail="Unsupported video format (use .mp4, .avi, .mov, or .mkv)")
+
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(orig_name).stem).strip("._-") or "overhead"
+    safe_name = f"{stem}{ext}"
+    UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    dest = UPLOADS_DIR / safe_name
+
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="Uploaded video file is empty")
+    dest.write_bytes(content)
+
+    _manager.ensure_started()
+    source_id = f"upload:{safe_name}"
+    ok = _manager.send_command({"action": "set_source", "source": source_id}, auto_start=True)
+    return {"ok": ok, "filename": safe_name, "source": source_id}
+
+
+@referee_router.post("/api/referee/video_seek")
+def api_referee_video_seek(req: VideoSeekRequest) -> dict[str, Any]:
+    ok = _manager.send_command({"action": "video_seek", "frame": int(req.frame)})
+    return {"ok": ok, "frame": int(req.frame)}
+
+
+@referee_router.post("/api/referee/auto_corners")
+def api_referee_auto_corners() -> dict[str, Any]:
+    ok = _manager.send_command({"action": "auto_corners"})
+    return {"ok": ok}
+
+
+@referee_router.post("/api/referee/auto_mask")
+def api_referee_auto_mask() -> dict[str, Any]:
+    ok = _manager.send_command({"action": "auto_mask"})
+    return {"ok": ok}
+
+
+@referee_router.post("/api/referee/clear_step")
+def api_referee_clear_step(req: ClearStepRequest) -> dict[str, Any]:
+    ok = _manager.send_command({"action": "clear_step", "step": req.step})
+    return {"ok": ok, "step": req.step}
+
+
+@referee_router.post("/api/referee/recompute_centerline")
+def api_referee_recompute_centerline() -> dict[str, Any]:
+    ok = _manager.send_command({"action": "recompute_centerline"})
+    return {"ok": ok}
 
 
 @referee_router.post("/api/referee/video_control")
@@ -99,6 +198,16 @@ def api_referee_video_control(req: VideoControlRequest) -> dict[str, Any]:
 @referee_router.get("/api/referee/status")
 def api_referee_status() -> dict[str, Any]:
     return _manager.get_status()
+
+
+@referee_router.get("/api/referee/cameras")
+def api_referee_cameras() -> dict[str, Any]:
+    return {"cameras": discover_usb_cameras()}
+
+
+@referee_router.get("/api/referee/world_state")
+def api_referee_world_state() -> dict[str, Any]:
+    return {"world_state": _manager.get_world_state()}
 
 
 @referee_router.post("/api/referee/start")
@@ -172,8 +281,10 @@ def api_referee_sectors(req: SectorsRequest) -> dict[str, Any]:
 @referee_router.post("/api/referee/shared_line")
 def api_referee_shared_line(req: SharedLineRequest) -> dict[str, Any]:
     gate = req.gate.model_dump() if req.gate is not None else None
-    ok = _manager.send_command({"action": "set_shared_line", "gate": gate})
-    return {"ok": ok}
+    ok = _manager.send_command(
+        {"action": "set_shared_line", "gate": gate, "auto_sectors": req.auto_sectors}
+    )
+    return {"ok": ok, "auto_sectors": req.auto_sectors}
 
 
 @referee_router.post("/api/referee/sample_color")

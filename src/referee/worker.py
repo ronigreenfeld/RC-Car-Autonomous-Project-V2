@@ -32,9 +32,12 @@ import numpy as np
 from src.referee.calibration import (
     apply_mask_brush,
     apply_mask_polygon,
+    auto_detect_track_mask,
+    auto_place_sectors_from_finish,
     build_track_mask_magic_wand,
     compute_padded_homography,
     compute_temporal_median_bg,
+    detect_aruco_corners,
     list_profiles,
     load_profile,
     sample_sticker_color,
@@ -42,8 +45,10 @@ from src.referee.calibration import (
     warp_topdown,
 )
 from src.referee.detector_tracker import OverheadCarTracker
+from src.referee.exporter import RaceArtifactRecorder
 from src.referee.race_engine import RaceEngine
 from src.referee.synthetic_source import SyntheticOverheadSource
+from src.referee.vision_layer import OverheadVisionLayer
 from src.referee.types import (
     CarColorProfile,
     CarDetection,
@@ -56,16 +61,17 @@ from src.referee.types import (
 
 PROFILES_DIR = Path("profiles/referee")
 OVERHEAD_VIDEOS_DIR = Path("data/overhead")
+UPLOADS_DIR = Path("runs/referee/uploads")
 SHM_FRAME_BYTES = 512 * 1024  # 512 KB tear-free JPEG slot
 
 
 def list_overhead_videos() -> list[str]:
-    """List recorded overhead video files available under data/overhead/."""
-    if not OVERHEAD_VIDEOS_DIR.exists():
+    """List user-uploaded overhead video files under runs/referee/uploads/."""
+    if not UPLOADS_DIR.exists():
         return []
     exts = {".mp4", ".avi", ".mov", ".mkv"}
     return sorted(
-        p.name for p in OVERHEAD_VIDEOS_DIR.iterdir()
+        p.name for p in UPLOADS_DIR.iterdir()
         if p.is_file() and p.suffix.lower() in exts
     )
 SHM_HEADER_FMT = "<II"  # (seq_id: uint32, payload_len: uint32)
@@ -137,6 +143,7 @@ def _render_referee_overlay(
     telemetry: dict[str, CarRaceTelemetry],
     engine: RaceEngine,
     cfg: RefereeConfig,
+    centerline_waypoints: Optional[list[tuple[float, float]]] = None,
 ) -> np.ndarray:
     """Draw calibration guides, track mask, sector gates, car footprints, and race HUD."""
     out = frame_bgr.copy()
@@ -173,6 +180,13 @@ def _render_referee_overlay(
         contours, _ = cv2.findContours(legal_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         cv2.drawContours(out, contours, -1, (80, 220, 160), 1, cv2.LINE_AA)
 
+    # Subtle derived centerline loop guide (cyan dotted polyline)
+    if centerline_waypoints and len(centerline_waypoints) >= 12:
+        step_cl = max(1, len(centerline_waypoints) // 50)
+        for idx in range(0, len(centerline_waypoints), step_cl):
+            pt = (int(round(centerline_waypoints[idx][0])), int(round(centerline_waypoints[idx][1])))
+            cv2.circle(out, pt, 1, (220, 200, 60), -1, cv2.LINE_AA)
+
     # Sector gates (yellow)
     for idx, gate in enumerate(sector_gates):
         p1 = (int(round(gate.p1[0])), int(round(gate.p1[1])))
@@ -190,15 +204,31 @@ def _render_referee_overlay(
             cv2.LINE_AA,
         )
 
-    # Shared finish line (white/blue checkered style)
-    if cfg.race_mode == "shared" and shared_finish is not None:
+    # Unified Start/Finish line (prominent magenta/white double-line + START/FINISH tag)
+    show_shared_finish = shared_finish is not None and not (
+        cfg.race_mode == "pursuit" and engine.race_state == "RACING"
+    )
+    if show_shared_finish and shared_finish is not None:
         p1 = (int(round(shared_finish.p1[0])), int(round(shared_finish.p1[1])))
         p2 = (int(round(shared_finish.p2[0])), int(round(shared_finish.p2[1])))
-        cv2.line(out, p1, p2, (255, 255, 255), 4, cv2.LINE_AA)
-        cv2.line(out, p1, p2, (255, 130, 0), 2, cv2.LINE_AA)
+        cv2.line(out, p1, p2, (255, 255, 255), 5, cv2.LINE_AA)
+        cv2.line(out, p1, p2, (255, 60, 220), 2, cv2.LINE_AA)
+        mid = ((p1[0] + p2[0]) // 2, (p1[1] + p2[1]) // 2)
+        cv2.putText(
+            out,
+            "START/FINISH",
+            (mid[0] + 6, mid[1] - 6),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.48,
+            (255, 195, 255),
+            2,
+            cv2.LINE_AA,
+        )
 
     # Per-car personal finish lines + footprints + labels
     for cid, tel in telemetry.items():
+        if cfg.participant_mode == "solo" and cid != "Car A":
+            continue
         prof = car_colors.get(cid)
         color = prof.display_bgr if prof is not None else (0, 220, 255)
 
@@ -219,7 +249,8 @@ def _render_referee_overlay(
             cv2.polylines(out, [box], isClosed=True, color=draw_col, thickness=2, lineType=cv2.LINE_AA)
             cv2.circle(out, (int(round(det.x)), int(round(det.y))), 4, draw_col, -1)
 
-            tag = f"{cid} L{tel.laps}"
+            lpm_str = f" {tel.lpm:.1f}/m" if tel.laps > 0 else ""
+            tag = f"{cid} L{tel.laps}{lpm_str}"
             if det.is_off_track:
                 tag += " OFF!"
             elif not det.detected:
@@ -237,8 +268,9 @@ def _render_referee_overlay(
 
     # Top compact HUD strip
     cv2.rectangle(out, (0, 0), (w, 28), (18, 22, 30), -1)
-    hud_left = f"REFEREE | {engine.race_state} | {engine.race_elapsed_s:05.2f}s | Mode: {cfg.race_mode.upper()}"
-    cv2.putText(out, hud_left, (10, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (230, 235, 245), 1, cv2.LINE_AA)
+    pmode = "SOLO" if cfg.participant_mode == "solo" else "H2H"
+    hud_left = f"REFEREE | {pmode} | {engine.race_state} | {engine.race_elapsed_s:05.2f}s | {cfg.race_mode.upper()}"
+    cv2.putText(out, hud_left, (10, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (230, 235, 245), 1, cv2.LINE_AA)
 
     if engine.winner is not None:
         banner = f"WINNER: {engine.winner}"
@@ -270,15 +302,23 @@ def referee_process_main(
 
     shm = shared_memory.SharedMemory(name=shm_name)
     cfg = RefereeConfig()
-    tracker = OverheadCarTracker(cfg)
+    vision = OverheadVisionLayer(cfg)
+    tracker = vision.tracker
     engine = RaceEngine(cfg)
+    recorder = RaceArtifactRecorder()
+    last_export_dir: Optional[str] = None
+    last_export_id: Optional[str] = None
 
     source_name = "synthetic"
     view_mode = "topdown"
     video_paused = False
+    video_frame = 0
+    video_total_frames = 0
     video_path: Optional[Path] = None
+    corners_mode = "none"  # "none" | "auto" | "manual"
+    mask_mode = "none"  # "none" | "auto" | "manual"
     profile_name = "synthetic_default"
-    last_message = "Ready (Synthetic Overhead Sim loaded)"
+    last_message = "Ready (Synthetic Overhead Sim parked behind Start/Finish)"
 
     synth: Optional[SyntheticOverheadSource] = None
     cap: Optional[cv2.VideoCapture] = None
@@ -293,15 +333,18 @@ def referee_process_main(
     car_colors: dict[str, CarColorProfile] = {}
 
     def _init_synthetic_defaults() -> None:
-        nonlocal synth, corners_src, homography, bg_raw, bg_topdown, track_mask, sector_gates, shared_finish, car_colors
+        nonlocal synth, corners_src, homography, bg_raw, bg_topdown, track_mask
+        nonlocal sector_gates, shared_finish, car_colors, corners_mode, mask_mode
         if synth is None:
             synth = SyntheticOverheadSource(
                 width=cfg.proc_width,
                 height=cfg.proc_height,
                 padding_ratio=cfg.homography_padding_ratio,
+                draw_aruco_corners=True,
             )
         else:
             synth.reset()
+        synth.set_participant_mode(cfg.participant_mode)
         corners_src = synth.ground_truth_corners_raw()
         homography = synth.ground_truth_homography()
         bg_raw = synth.ground_truth_bg_raw()
@@ -309,10 +352,14 @@ def referee_process_main(
         track_mask = synth.ground_truth_track_mask()
         sector_gates = synth.ground_truth_sector_gates()
         shared_finish = synth.ground_truth_shared_finish_line()
+        synth.park_behind_start(cfg.race_mode, shared_finish)
+        corners_mode = "manual"
+        mask_mode = "manual"
+        vision.aruco_calibrated = False
 
         tracker.set_background(bg_topdown)
-        tracker.set_track_mask(track_mask)
-        # Auto-sample Car A & Car B from synthetic frame 1 so demo works out of the box
+        vision.set_track_mask(track_mask)
+        # Auto-sample active cars from parked synthetic frame so demo works out of the box
         sample_td, _ = synth.step(dt=0.0, return_raw=False)
         poses = synth.get_car_poses_topdown()
         car_colors = {}
@@ -332,6 +379,7 @@ def referee_process_main(
     latest_raw: Optional[np.ndarray] = None
     latest_topdown: Optional[np.ndarray] = None
     latest_detections: dict[str, CarDetection] = {}
+    latest_world_state_dict: Optional[dict[str, Any]] = None
     seq_id = 0
     fps_ema = 0.0
     last_loop_t = time.perf_counter()
@@ -342,14 +390,23 @@ def referee_process_main(
             source=source_name,
             view_mode=view_mode,
             video_paused=video_paused,
+            video_frame=video_frame,
+            video_total_frames=video_total_frames,
             fps=round(fps_ema, 1),
             proc_ms=round(proc_ms, 2),
             has_bg=bg_topdown is not None,
             has_homography=homography is not None,
             has_mask=track_mask is not None,
+            has_centerline=len(vision.centerline_waypoints) >= 12,
+            centerline_count=len(vision.centerline_waypoints),
+            aruco_calibrated=vision.aruco_calibrated,
+            corners_mode=corners_mode,
+            mask_mode=mask_mode,
             sector_count=len(sector_gates),
             has_shared_line=shared_finish is not None,
+            shared_finish_line=shared_finish.to_dict() if shared_finish is not None else None,
             sampled_cars=sorted(car_colors.keys()),
+            participant_mode=cfg.participant_mode,
             race_state=engine.race_state,
             race_elapsed_s=round(engine.race_elapsed_s, 3),
             winner=engine.winner,
@@ -358,8 +415,13 @@ def referee_process_main(
             cars={cid: tel.to_dict() for cid, tel in engine.get_telemetry().items()},
             config=cfg.to_dict(),
             profile_name=profile_name,
+            recording_active=recorder.active and cfg.record_race,
+            last_export_dir=last_export_dir,
+            last_export_id=last_export_id,
+            dropped_rec_frames=recorder.dropped_frames,
             last_message=last_message,
         ).to_dict()
+        snap["world_state"] = latest_world_state_dict
         # Drop stale status and keep only the latest snapshot
         try:
             while True:
@@ -402,24 +464,36 @@ def referee_process_main(
                     break
 
                 elif action == "set_source":
+                    recorder.abort_or_close()
+                    last_export_id = None
                     new_src = str(cmd.get("source", "synthetic"))
                     if cap is not None:
                         cap.release()
                         cap = None
                     video_paused = False
+                    video_frame = 0
+                    video_total_frames = 0
                     video_path = None
                     if new_src == "synthetic":
+                        already_synth = (source_name == "synthetic" and synth is not None)
                         source_name = "synthetic"
                         view_mode = "topdown"
-                        _init_synthetic_defaults()
-                        last_message = "Switched to Synthetic Overhead Sim"
-                    elif new_src.startswith("video:"):
+                        if not already_synth:
+                            _init_synthetic_defaults()
+                            last_message = "Switched to Synthetic Overhead Sim (parked behind Start/Finish)"
+                        else:
+                            assert synth is not None
+                            synth.set_participant_mode(cfg.participant_mode)
+                            synth.park_behind_start(cfg.race_mode, shared_finish)
+                            last_message = "Synthetic Overhead Sim active (calibration preserved)"
+                    elif new_src.startswith("upload:") or new_src.startswith("video:"):
+                        is_upload = new_src.startswith("upload:")
                         fname = Path(new_src.split(":", 1)[1]).name
-                        candidate = OVERHEAD_VIDEOS_DIR / fname
+                        candidate = (UPLOADS_DIR / fname) if is_upload else (OVERHEAD_VIDEOS_DIR / fname)
                         if candidate.exists():
                             cap = cv2.VideoCapture(str(candidate))
                             if cap.isOpened():
-                                source_name = f"video:{fname}"
+                                source_name = f"upload:{fname}" if is_upload else f"video:{fname}"
                                 video_path = candidate
                                 view_mode = "raw"
                                 corners_src = []
@@ -427,8 +501,20 @@ def referee_process_main(
                                 track_mask = None
                                 sector_gates = []
                                 shared_finish = None
+                                corners_mode = "none"
+                                mask_mode = "none"
+                                vision.aruco_calibrated = False
                                 engine.reset()
                                 tracker.reset_tracks()
+                                video_total_frames = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0))
+                                cap.set(cv2.CAP_PROP_POS_FRAMES, 0.0)
+                                ok0, f0 = cap.read()
+                                if ok0 and f0 is not None:
+                                    if f0.shape[1] != cfg.proc_width or f0.shape[0] != cfg.proc_height:
+                                        f0 = cv2.resize(f0, (cfg.proc_width, cfg.proc_height))
+                                    latest_raw = f0
+                                video_frame = 0
+                                video_paused = True  # Always start PAUSED on Frame 0 for calibration
                                 # Auto-compute temporal median empty background
                                 med_bg = compute_temporal_median_bg(
                                     candidate, cfg.proc_width, cfg.proc_height, num_samples=15
@@ -442,7 +528,10 @@ def referee_process_main(
                                 prof_a = CarColorProfile(name="Car A", h_center=22, h_tol=18, display_bgr=(0, 220, 255))
                                 car_colors = {"Car A": prof_a}
                                 tracker.set_car_color("Car A", prof_a)
-                                last_message = f"Loaded video '{fname}' (Auto Median BG ready)"
+                                last_message = (
+                                    f"Loaded '{fname}' paused at frame 0/{video_total_frames} "
+                                    "— calibrate then press Play or Start Race"
+                                )
                             else:
                                 cap.release()
                                 cap = None
@@ -455,6 +544,9 @@ def referee_process_main(
                         except ValueError:
                             cam_idx = 0
                         cap = _open_usb_camera(cam_idx, cfg.proc_width, cfg.proc_height)
+                        corners_mode = "none"
+                        mask_mode = "none"
+                        vision.aruco_calibrated = False
                         if cap is not None:
                             source_name = f"usb:{cam_idx}"
                             view_mode = "raw"
@@ -513,21 +605,43 @@ def referee_process_main(
 
                 elif action == "video_control":
                     vc = str(cmd.get("command", ""))
+                    is_file_src = source_name.startswith("upload:") or source_name.startswith("video:")
                     if vc == "pause":
                         video_paused = True
-                        last_message = "Video paused"
+                        last_message = f"Video paused at frame {video_frame}/{video_total_frames}"
                     elif vc == "resume":
                         video_paused = False
-                        last_message = "Video resumed"
+                        last_message = "Video playing"
                     elif vc == "toggle_pause":
                         video_paused = not video_paused
-                        last_message = "Video paused" if video_paused else "Video resumed"
-                    elif vc == "restart" and cap is not None and source_name.startswith("video:"):
+                        last_message = "Video paused" if video_paused else "Video playing"
+                    elif vc == "restart" and cap is not None and is_file_src:
                         cap.set(cv2.CAP_PROP_POS_FRAMES, 0.0)
+                        ok0, f0 = cap.read()
+                        if ok0 and f0 is not None:
+                            if f0.shape[1] != cfg.proc_width or f0.shape[0] != cfg.proc_height:
+                                f0 = cv2.resize(f0, (cfg.proc_width, cfg.proc_height))
+                            latest_raw = f0
+                        video_frame = 0
                         tracker.reset_tracks()
                         engine.reset()
-                        video_paused = False
-                        last_message = "Video restarted from 0s"
+                        video_paused = True
+                        last_message = "Video restarted (paused at frame 0)"
+
+                elif action == "video_seek":
+                    is_file_src = source_name.startswith("upload:") or source_name.startswith("video:")
+                    if cap is not None and is_file_src:
+                        target_f = max(0, min(max(0, video_total_frames - 1), int(cmd.get("frame", 0))))
+                        cap.set(cv2.CAP_PROP_POS_FRAMES, float(target_f))
+                        ok_s, fr_s = cap.read()
+                        if ok_s and fr_s is not None:
+                            if fr_s.shape[1] != cfg.proc_width or fr_s.shape[0] != cfg.proc_height:
+                                fr_s = cv2.resize(fr_s, (cfg.proc_width, cfg.proc_height))
+                            latest_raw = fr_s
+                            video_frame = target_f
+                            video_paused = True
+                            tracker.reset_tracks()
+                            last_message = f"Paused at frame {video_frame}/{video_total_frames}"
 
                 elif action == "set_view_mode":
                     vm = str(cmd.get("view_mode", "topdown"))
@@ -537,10 +651,13 @@ def referee_process_main(
                 elif action == "capture_bg":
                     if source_name == "synthetic" and synth is not None:
                         bg_raw = synth.ground_truth_bg_raw()
-                    elif source_name.startswith("video:") and video_path is not None:
-                        bg_raw = compute_temporal_median_bg(
-                            video_path, cfg.proc_width, cfg.proc_height, num_samples=15
-                        )
+                    elif (source_name.startswith("upload:") or source_name.startswith("video:")) and video_path is not None:
+                        if video_paused and latest_raw is not None:
+                            bg_raw = latest_raw.copy()
+                        else:
+                            bg_raw = compute_temporal_median_bg(
+                                video_path, cfg.proc_width, cfg.proc_height, num_samples=15
+                            )
                     elif cap is not None:
                         frames = []
                         for _ in range(5):
@@ -573,11 +690,107 @@ def referee_process_main(
                             dst_h=cfg.proc_height,
                             padding_ratio=cfg.homography_padding_ratio,
                         )
+                        vision.aruco_calibrated = False
+                        corners_mode = "manual"
                         if bg_raw is not None:
                             bg_topdown = warp_topdown(bg_raw, homography, cfg.proc_width, cfg.proc_height)
                             tracker.set_background(bg_topdown)
                         view_mode = "topdown"
-                        last_message = "Applied 4-corner padded Homography"
+                        last_message = "Applied manual 4-corner padded Homography"
+
+                elif action == "auto_corners":
+                    src_img = latest_raw if latest_raw is not None else bg_raw
+                    if src_img is None:
+                        last_message = "Auto-corners failed: no camera frame yet"
+                    else:
+                        det_corners, found_ids, missing_ids = detect_aruco_corners(src_img)
+                        if det_corners is not None:
+                            corners_src = det_corners
+                            homography = compute_padded_homography(
+                                corners_src,
+                                dst_w=cfg.proc_width,
+                                dst_h=cfg.proc_height,
+                                padding_ratio=cfg.homography_padding_ratio,
+                            )
+                            vision.aruco_calibrated = True
+                            corners_mode = "auto"
+                            if bg_raw is not None:
+                                bg_topdown = warp_topdown(bg_raw, homography, cfg.proc_width, cfg.proc_height)
+                                tracker.set_background(bg_topdown)
+                            view_mode = "topdown"
+                            last_message = "Auto-corners locked via ArUco IDs [0(TL), 1(TR), 2(BR), 3(BL)]"
+                        else:
+                            id_names = {0: "0(TL)", 1: "1(TR)", 2: "2(BR)", 3: "3(BL)"}
+                            miss_txt = ", ".join(id_names.get(m, str(m)) for m in missing_ids)
+                            found_txt = ", ".join(id_names.get(f, str(f)) for f in found_ids) or "none"
+                            last_message = (
+                                f"Auto-corners: found [{found_txt}], missing [{miss_txt}] "
+                                "— kept existing corners; use manual 4 Corners"
+                            )
+
+                elif action == "auto_mask":
+                    mask_src = bg_topdown if bg_topdown is not None else latest_topdown
+                    if mask_src is None:
+                        last_message = "Auto track mask failed: capture background first"
+                    else:
+                        auto_m = auto_detect_track_mask(mask_src)
+                        if auto_m is not None:
+                            track_mask = auto_m
+                            mask_mode = "auto"
+                            vision.set_track_mask(track_mask)
+                            engine.configure(cfg, sector_gates, shared_finish, track_mask)
+                            cl_info = (
+                                f"centerline={len(vision.centerline_waypoints)}pts"
+                                if vision.centerline_waypoints
+                                else "manual sectors"
+                            )
+                            last_message = f"Auto track mask detected ({cl_info})"
+                        else:
+                            last_message = (
+                                "Auto track mask failed (dark mat or glare) "
+                                "— kept existing mask; use Magic Wand or Brush"
+                            )
+
+                elif action == "recompute_centerline":
+                    if track_mask is not None:
+                        vision.set_track_mask(track_mask, auto_extract_centerline=True)
+                        cl_n = len(vision.centerline_waypoints)
+                        last_message = (
+                            f"Centerline updated ({cl_n}pts)"
+                            if cl_n >= 12
+                            else "Mask updated (no closed centerline; manual sectors active)"
+                        )
+
+                elif action == "clear_step":
+                    step_name = str(cmd.get("step", ""))
+                    if step_name == "corners":
+                        corners_src = []
+                        homography = None
+                        vision.aruco_calibrated = False
+                        corners_mode = "none"
+                        view_mode = "raw"
+                        last_message = "Cleared 4-corner Homography"
+                    elif step_name == "mask":
+                        track_mask = None
+                        mask_mode = "none"
+                        vision.track_mask = None
+                        vision.centerline_waypoints = []
+                        tracker._track_mask = None
+                        tracker._legal_mask = None
+                        engine.configure(cfg, sector_gates, shared_finish, None)
+                        last_message = "Cleared track mask & centerline"
+                    elif step_name == "sectors":
+                        sector_gates = []
+                        engine.configure(cfg, sector_gates, shared_finish, track_mask)
+                        last_message = "Cleared 3 sector gates"
+                    elif step_name == "shared_line":
+                        shared_finish = None
+                        engine.configure(cfg, sector_gates, None, track_mask)
+                        last_message = "Cleared shared finish line"
+                    elif step_name == "colors":
+                        car_colors = {}
+                        tracker.clear_car_colors()
+                        last_message = "Cleared sampled car colors"
 
                 elif action == "magic_wand_mask":
                     # Always use the current sharp topdown frame for Magic Wand
@@ -591,9 +804,11 @@ def referee_process_main(
                         sy = int(round(float(cmd.get("y", cfg.proc_height // 2))))
                         tol = float(cmd.get("tolerance", 24.0))
                         track_mask = build_track_mask_magic_wand(wand_src, (sx, sy), lab_tolerance=tol)
-                        tracker.set_track_mask(track_mask)
+                        mask_mode = "manual"
+                        vision.set_track_mask(track_mask)
                         engine.configure(cfg, sector_gates, shared_finish, track_mask)
-                        last_message = f"Generated track mask (tol={tol:.0f})"
+                        cl_info = f"centerline={len(vision.centerline_waypoints)}pts" if vision.centerline_waypoints else "manual sectors"
+                        last_message = f"Generated manual track mask (tol={tol:.0f}, {cl_info})"
 
                 elif action == "edit_mask_polygon":
                     pts = cmd.get("points", [])
@@ -601,9 +816,10 @@ def referee_process_main(
                     if track_mask is None:
                         track_mask = np.zeros((cfg.proc_height, cfg.proc_width), dtype=np.uint8)
                     track_mask = apply_mask_polygon(track_mask, pts, erase=erase)
-                    tracker.set_track_mask(track_mask)
+                    mask_mode = "manual"
+                    vision.set_track_mask(track_mask)
                     engine.configure(cfg, sector_gates, shared_finish, track_mask)
-                    last_message = "Updated track mask polygon"
+                    last_message = "Updated manual track mask polygon"
 
                 elif action == "edit_mask_brush":
                     if track_mask is None:
@@ -615,7 +831,9 @@ def referee_process_main(
                         radius=int(cmd.get("radius", 14)),
                         erase=bool(cmd.get("erase", False)),
                     )
-                    tracker.set_track_mask(track_mask)
+                    mask_mode = "manual"
+                    # Skip expensive centerline re-extraction on every brush mousemove
+                    vision.set_track_mask(track_mask, auto_extract_centerline=False)
                     engine.configure(cfg, sector_gates, shared_finish, track_mask)
 
                 elif action == "set_sectors":
@@ -626,9 +844,32 @@ def referee_process_main(
 
                 elif action == "set_shared_line":
                     g = cmd.get("gate")
+                    auto_sec = bool(cmd.get("auto_sectors", True))
                     shared_finish = LineGate.from_dict(g) if g else None
+                    if shared_finish is not None and auto_sec:
+                        if not vision.centerline_waypoints and track_mask is not None:
+                            vision.set_track_mask(track_mask, auto_extract_centerline=True)
+                        if vision.centerline_waypoints:
+                            auto_gates = auto_place_sectors_from_finish(
+                                vision.centerline_waypoints,
+                                shared_finish,
+                                track_mask,
+                                parallax_margin_px=cfg.parallax_margin_px,
+                                max_half_len_px=cfg.personal_line_max_half_len_px,
+                            )
+                            if len(auto_gates) == 3:
+                                sector_gates = auto_gates
+                                last_message = "Set Shared Finish Line & auto-placed S1/S2/S3"
+                            else:
+                                last_message = "Set Shared Finish Line (place S1-S3 manually)"
+                        else:
+                            last_message = "Set Shared Finish Line (no closed centerline; place S1-S3 manually)"
+                    else:
+                        last_message = "Updated shared finish line"
                     engine.configure(cfg, sector_gates, shared_finish, track_mask)
-                    last_message = "Updated shared finish line"
+                    if source_name == "synthetic" and synth is not None and engine.race_state == "IDLE":
+                        synth.park_behind_start(cfg.race_mode, shared_finish)
+                        tracker.reset_tracks()
 
                 elif action == "sample_color":
                     cid = str(cmd.get("car_id", "Car A"))
@@ -646,6 +887,18 @@ def referee_process_main(
                     merged.update(updates)
                     cfg = RefereeConfig.from_dict(merged)
                     tracker.update_config(cfg)
+                    if source_name == "synthetic" and synth is not None:
+                        synth.set_participant_mode(cfg.participant_mode)
+                        if engine.race_state == "IDLE":
+                            synth.park_behind_start(cfg.race_mode, shared_finish)
+                            # Ensure sampled car colors exist for active cars
+                            sample_td, _ = synth.step(dt=0.0, return_raw=False)
+                            poses = synth.get_car_poses_topdown()
+                            for cid, (cx, cy, _) in poses.items():
+                                if cid not in car_colors:
+                                    prof = sample_sticker_color(sample_td, (cx, cy), name=cid)
+                                    car_colors[cid] = prof
+                                    tracker.set_car_color(cid, prof)
                     engine.configure(cfg, sector_gates, shared_finish, track_mask)
                     if "h_tol" in updates:
                         for prof in car_colors.values():
@@ -653,28 +906,77 @@ def referee_process_main(
                     last_message = "Updated referee config"
 
                 elif action == "start_race":
+                    # Ensure synthetic defaults are initialized before precondition checks
+                    if source_name == "synthetic" and synth is None:
+                        _init_synthetic_defaults()
+
+                    # Explicit precondition checks before starting
+                    if cfg.race_mode == "shared" and shared_finish is None:
+                        last_message = "Cannot start: draw Start/Finish line (4a. Finish) first"
+                        continue
+                    if len(sector_gates) == 0:
+                        last_message = "Cannot start: place S1-S3 sector gates first"
+                        continue
+
+                    recorder.abort_or_close()
+                    last_export_id = None
                     if source_name == "synthetic":
-                        if synth is None:
-                            _init_synthetic_defaults()
-                        else:
-                            synth.reset()
-                            tracker.reset_tracks()
+                        assert synth is not None
+                        synth.set_participant_mode(cfg.participant_mode)
+                        synth.park_behind_start(cfg.race_mode, shared_finish)
+                        tracker.reset_tracks()
+                        # Sample fresh parked detections behind Start/Finish
+                        parked_raw, _ = synth.step(dt=0.0, return_raw=True)
+                        vision.cfg = cfg
+                        vision.homography = homography
+                        vision.track_mask = track_mask
+                        _, latest_detections, _ = vision.step(
+                            raw_frame_bgr=parked_raw,
+                            timestamp_s=time.perf_counter(),
+                            dt=1.0 / max(10.0, cfg.target_fps),
+                            source=source_name,
+                        )
+                    elif source_name.startswith("upload:") or source_name.startswith("video:"):
+                        # Automatically resume playback when Start Race is pressed on a paused video
+                        video_paused = False
+
                     init_pos = {
                         cid: (det.x, det.y)
                         for cid, det in latest_detections.items()
                         if not det.lost
                     }
-                    car_ids = sorted(car_colors.keys()) or ["Car A", "Car B"]
+                    car_ids = (
+                        ["Car A"]
+                        if cfg.participant_mode == "solo"
+                        else (sorted(car_colors.keys()) or ["Car A", "Car B"])
+                    )
                     engine.configure(cfg, sector_gates, shared_finish, track_mask)
-                    engine.start_race(time.perf_counter(), car_ids, init_pos)
-                    last_message = f"Race started ({cfg.race_mode}, {cfg.win_condition})"
+                    engine.start_race(
+                        time.perf_counter(),
+                        car_ids,
+                        init_pos,
+                        armed=cfg.arm_on_start_line,
+                    )
+                    rec_fps = fps_ema if fps_ema >= 8.0 else cfg.target_fps
+                    recorder.start(
+                        participant_mode=cfg.participant_mode,
+                        fps=rec_fps,
+                        record_video=cfg.record_race,
+                    )
+                    if engine.race_state == "ARMED":
+                        last_message = f"Race ARMED ({cfg.participant_mode}, {cfg.race_mode}) — waiting for Start/Finish crossing"
+                    else:
+                        last_message = f"Race started ({cfg.participant_mode}, {cfg.race_mode}, {cfg.win_condition})"
 
                 elif action == "reset_race":
+                    recorder.abort_or_close()
+                    last_export_id = None
                     engine.reset()
                     tracker.reset_tracks()
                     if source_name == "synthetic" and synth is not None:
-                        synth.reset()
-                    last_message = "Race reset"
+                        synth.set_participant_mode(cfg.participant_mode)
+                        synth.park_behind_start(cfg.race_mode, shared_finish)
+                    last_message = "Race reset (parked behind Start/Finish)"
 
                 elif action == "save_profile":
                     pname = str(cmd.get("name", profile_name)).strip() or "default"
@@ -686,6 +988,8 @@ def referee_process_main(
                         shared_finish_line=shared_finish,
                         car_colors=car_colors,
                         config=cfg,
+                        centerline_waypoints=[[x, y] for x, y in vision.centerline_waypoints],
+                        aruco_calibrated=vision.aruco_calibrated,
                     )
                     save_profile(PROFILES_DIR, prof_obj, bg_topdown, track_mask)
                     profile_name = prof_obj.name
@@ -712,7 +1016,15 @@ def referee_process_main(
                         if bg_topdown is not None:
                             tracker.set_background(bg_topdown)
                         if track_mask is not None:
-                            tracker.set_track_mask(track_mask)
+                            saved_cl = [(p[0], p[1]) for p in prof_obj.centerline_waypoints] if prof_obj.centerline_waypoints else None
+                            vision.set_track_mask(track_mask, centerline_waypoints=saved_cl)
+                        vision.aruco_calibrated = prof_obj.aruco_calibrated
+                        corners_mode = (
+                            "auto"
+                            if prof_obj.aruco_calibrated
+                            else ("manual" if homography is not None else "none")
+                        )
+                        mask_mode = "manual" if track_mask is not None else "none"
                         tracker.clear_car_colors()
                         for cid, cp in car_colors.items():
                             tracker.set_car_color(cid, cp)
@@ -735,34 +1047,55 @@ def referee_process_main(
                 if synth is None:
                     _init_synthetic_defaults()
                 assert synth is not None
-                raw_frame, _ = synth.step(dt=1.0 / max(10.0, cfg.target_fps), return_raw=True)
+                synth_dt = (
+                    (1.0 / max(10.0, cfg.target_fps))
+                    if engine.race_state in ("ARMED", "RACING")
+                    else 0.0
+                )
+                raw_frame, _ = synth.step(dt=synth_dt, return_raw=True)
             elif cap is not None:
-                if source_name.startswith("video:") and video_paused and latest_raw is not None:
+                is_file_src = source_name.startswith("upload:") or source_name.startswith("video:")
+                if is_file_src and video_paused and latest_raw is not None:
                     raw_frame = latest_raw
                 else:
                     ok_f, raw_frame = cap.read()
                     if not ok_f or raw_frame is None:
-                        if source_name.startswith("video:"):
-                            cap.set(cv2.CAP_PROP_POS_FRAMES, 0.0)
-                            ok_f, raw_frame = cap.read()
-                        if not ok_f or raw_frame is None:
+                        if is_file_src:
+                            # End of uploaded video: pause on last frame cleanly
+                            video_paused = True
+                            if latest_raw is not None:
+                                raw_frame = latest_raw
+                            else:
+                                time.sleep(0.02)
+                                continue
+                        else:
                             time.sleep(0.02)
                             continue
-                    if raw_frame.shape[1] != cfg.proc_width or raw_frame.shape[0] != cfg.proc_height:
-                        raw_frame = cv2.resize(raw_frame, (cfg.proc_width, cfg.proc_height))
+                    else:
+                        if is_file_src:
+                            video_frame = max(0, int(cap.get(cv2.CAP_PROP_POS_FRAMES)) - 1)
+                        if raw_frame.shape[1] != cfg.proc_width or raw_frame.shape[0] != cfg.proc_height:
+                            raw_frame = cv2.resize(raw_frame, (cfg.proc_width, cfg.proc_height))
             else:
                 time.sleep(0.03)
                 continue
 
             latest_raw = raw_frame
-            if homography is not None:
-                topdown = warp_topdown(raw_frame, homography, cfg.proc_width, cfg.proc_height)
-            else:
-                topdown = raw_frame
+            # Sync Shared Overhead Vision & Map Layer and emit read-only OverheadWorldState
+            vision.cfg = cfg
+            vision.homography = homography
+            vision.track_mask = track_mask
+            topdown, latest_detections, world_state = vision.step(
+                raw_frame_bgr=raw_frame,
+                timestamp_s=now_t,
+                dt=dt,
+                source=source_name,
+            )
             latest_topdown = topdown
+            latest_world_state_dict = world_state.to_dict()
 
-            # 3. Run hybrid detector + Kalman + race engine
-            latest_detections = tracker.process_frame(topdown, dt=dt)
+            # 3. Referee Logic Layer consumes tracked detections
+            prev_race_state = engine.race_state
             telemetry = engine.update(now_t, latest_detections)
 
             # 4. Render overlay & encode JPEG inside worker
@@ -780,8 +1113,52 @@ def referee_process_main(
                 telemetry=telemetry,
                 engine=engine,
                 cfg=cfg,
+                centerline_waypoints=vision.centerline_waypoints,
             )
             _write_jpeg_shm(annotated)
+
+            # Isolated low-priority recording & race-end export
+            if recorder.active:
+                ov_for_rec = (
+                    annotated
+                    if view_mode == "topdown"
+                    else _render_referee_overlay(
+                        frame_bgr=topdown,
+                        view_mode="topdown",
+                        corners_src=corners_src,
+                        track_mask=track_mask,
+                        legal_mask=tracker.legal_mask,
+                        sector_gates=sector_gates,
+                        shared_finish=shared_finish,
+                        car_colors=car_colors,
+                        detections=latest_detections,
+                        telemetry=telemetry,
+                        engine=engine,
+                        cfg=cfg,
+                        centerline_waypoints=vision.centerline_waypoints,
+                    )
+                )
+                recorder.enqueue_frames(raw_frame, ov_for_rec)
+
+                if prev_race_state == "RACING" and engine.race_state == "FINISHED":
+                    summary_payload = {
+                        "source": source_name,
+                        "participant_mode": cfg.participant_mode,
+                        "race_mode": cfg.race_mode,
+                        "win_condition": cfg.win_condition,
+                        "race_elapsed_s": round(engine.race_elapsed_s, 3),
+                        "winner": engine.winner,
+                        "win_gap_s": engine.win_gap_s,
+                        "win_reason": engine.win_reason,
+                        "cars": {cid: tel.to_dict() for cid, tel in telemetry.items()},
+                    }
+                    exported = recorder.finalize(summary_payload)
+                    if exported is not None:
+                        last_export_dir = str(exported)
+                        last_export_id = exported.name
+                        last_message = f"Race finished! Exported '{last_export_id}'"
+                    if source_name == "synthetic" and synth is not None:
+                        synth.park_behind_start(cfg.race_mode, shared_finish)
 
             proc_ms = (time.perf_counter() - loop_t0) * 1000.0
             inst_fps = 1.0 / max(1e-4, dt)
@@ -794,6 +1171,10 @@ def referee_process_main(
             if sleep_s > 0.001:
                 time.sleep(sleep_s)
     finally:
+        try:
+            recorder.abort_or_close()
+        except Exception:
+            pass
         if cap is not None:
             try:
                 cap.release()
@@ -818,6 +1199,7 @@ class RefereeProcessManager:
         self._shm_lock: Optional[Any] = None
         self._stop_event: Optional[Any] = None
         self._last_status: dict[str, Any] = RefereeSnapshot(running=False).to_dict()
+        self._last_world_state: Optional[dict[str, Any]] = None
         self._atexit_registered = False
 
     def is_running(self) -> bool:
@@ -869,20 +1251,33 @@ class RefereeProcessManager:
             except queue.Full:
                 return False
 
+    def _drain_status_locked(self) -> None:
+        if self._status_queue is not None:
+            try:
+                while True:
+                    payload = self._status_queue.get_nowait()
+                    if "world_state" in payload:
+                        self._last_world_state = payload.pop("world_state")
+                    self._last_status = payload
+            except queue.Empty:
+                pass
+
     def get_status(self) -> dict[str, Any]:
+        """Lightweight status snapshot (excludes full 200-pt centerline payload)."""
         with self._lock:
-            if self._status_queue is not None:
-                try:
-                    while True:
-                        self._last_status = self._status_queue.get_nowait()
-                except queue.Empty:
-                    pass
+            self._drain_status_locked()
             running = self._proc is not None and self._proc.is_alive()
             status = dict(self._last_status)
             status["running"] = running
             status["profiles"] = list_profiles(PROFILES_DIR)
             status["videos"] = list_overhead_videos()
             return status
+
+    def get_world_state(self) -> Optional[dict[str, Any]]:
+        """Non-blocking read of the latest serialized OverheadWorldState."""
+        with self._lock:
+            self._drain_status_locked()
+            return self._last_world_state
 
     def get_latest_jpeg(self) -> tuple[int, Optional[bytes]]:
         """Tear-free read of the latest JPEG frame from SharedMemory."""
@@ -935,6 +1330,7 @@ class RefereeProcessManager:
         self._shm_lock = None
         self._stop_event = None
         self._last_status = RefereeSnapshot(running=False).to_dict()
+        self._last_world_state = None
 
     def shutdown(self) -> None:
         with self._lock:

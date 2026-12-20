@@ -70,6 +70,111 @@ class LineGate:
         )
 
 
+@dataclass(frozen=True)
+class CarPose:
+    """Read-only per-car pose emitted by the Shared Overhead Vision & Map Layer."""
+
+    car_id: str
+    x: float
+    y: float
+    heading_rad: Optional[float]  # None when stationary/unknown at startup
+    heading_valid: bool
+    vx: float
+    vy: float
+    confidence: float  # [0.0..1.0]
+    status: str  # "TRACKING" | "COASTING" | "LOST"
+    is_moving: bool
+    off_track_pct: float
+    is_off_track: bool
+    off_track_event: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "car_id": self.car_id,
+            "x": round(self.x, 2),
+            "y": round(self.y, 2),
+            "heading_rad": round(self.heading_rad, 4) if self.heading_rad is not None else None,
+            "heading_valid": self.heading_valid,
+            "vx": round(self.vx, 2),
+            "vy": round(self.vy, 2),
+            "confidence": round(self.confidence, 3),
+            "status": self.status,
+            "is_moving": self.is_moving,
+            "off_track_pct": round(self.off_track_pct, 3),
+            "is_off_track": self.is_off_track,
+            "off_track_event": self.off_track_event,
+        }
+
+
+@dataclass(frozen=True)
+class TrackGeometry:
+    """Calibrated top-down track geometry shared with referee and future overhead driving."""
+
+    proc_width: int = 640
+    proc_height: int = 360
+    padding_ratio: float = 0.14
+    centerline_waypoints: tuple[tuple[float, float], ...] = ()
+    mean_road_half_width_px: float = 28.0
+    has_homography: bool = False
+    has_mask: bool = False
+
+    @property
+    def has_centerline(self) -> bool:
+        return len(self.centerline_waypoints) >= 12
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "proc_width": self.proc_width,
+            "proc_height": self.proc_height,
+            "padding_ratio": self.padding_ratio,
+            "centerline_waypoints": [[round(x, 2), round(y, 2)] for x, y in self.centerline_waypoints],
+            "mean_road_half_width_px": round(self.mean_road_half_width_px, 2),
+            "has_homography": self.has_homography,
+            "has_mask": self.has_mask,
+            "has_centerline": self.has_centerline,
+        }
+
+
+@dataclass(frozen=True)
+class OverheadWorldState:
+    """Immutable, JSON-serializable per-frame world state from the Shared Vision & Map Layer."""
+
+    timestamp_s: float
+    frame_id: int
+    source: str
+    cars: dict[str, CarPose]
+    track: TrackGeometry
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "timestamp_s": round(self.timestamp_s, 4),
+            "frame_id": int(self.frame_id),
+            "source": self.source,
+            "cars": {cid: pose.to_dict() for cid, pose in self.cars.items()},
+            "track": self.track.to_dict(),
+        }
+
+
+@dataclass
+class FoulEvent:
+    """Extensible typed infraction record (off_track only in Issue #2, informational)."""
+
+    car_id: str
+    foul_type: str = "off_track"
+    race_elapsed_s: float = 0.0
+    value: float = 0.0
+    penalty_s: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "car_id": self.car_id,
+            "foul_type": self.foul_type,
+            "race_elapsed_s": round(self.race_elapsed_s, 3),
+            "value": round(self.value, 3),
+            "penalty_s": round(self.penalty_s, 3),
+        }
+
+
 @dataclass
 class RefereeConfig:
     """Configurable parameters for overhead vision, tracking, fouls, and race rules."""
@@ -88,6 +193,7 @@ class RefereeConfig:
     min_sticker_area_px: int = 10
     max_sticker_area_px: int = 1200
     fg_only_single_car: bool = False
+    participant_mode: str = "head_to_head"  # "solo" (stickerless Car A) or "head_to_head"
     max_coast_frames: int = 5
     gate_radius_px: float = 75.0
 
@@ -99,7 +205,7 @@ class RefereeConfig:
     parallax_margin_px: int = 10
     off_track_debounce_frames: int = 3
 
-    # Lap & sector rules
+    # Lap, sector, and recording rules
     min_lap_cooldown_s: float = 2.0
     per_car_init_move_px: float = 20.0
     personal_line_max_half_len_px: float = 55.0
@@ -108,6 +214,8 @@ class RefereeConfig:
     win_condition: str = "laps"  # "laps" or "timed"
     target_laps: int = 3
     race_duration_s: float = 60.0
+    record_race: bool = True
+    arm_on_start_line: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -130,6 +238,8 @@ class TrackProfile:
     shared_finish_line: Optional[LineGate] = None
     car_colors: dict[str, CarColorProfile] = field(default_factory=dict)
     config: RefereeConfig = field(default_factory=RefereeConfig)
+    centerline_waypoints: list[list[float]] = field(default_factory=list)
+    aruco_calibrated: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -142,6 +252,8 @@ class TrackProfile:
             ),
             "car_colors": {k: v.to_dict() for k, v in self.car_colors.items()},
             "config": self.config.to_dict(),
+            "centerline_waypoints": [[float(p[0]), float(p[1])] for p in self.centerline_waypoints],
+            "aruco_calibrated": bool(self.aruco_calibrated),
         }
 
     @classmethod
@@ -157,6 +269,7 @@ class TrackProfile:
             k: CarColorProfile.from_dict(v) for k, v in data.get("car_colors", {}).items()
         }
         cfg = RefereeConfig.from_dict(data.get("config", {}))
+        centerline = [[float(p[0]), float(p[1])] for p in data.get("centerline_waypoints", [])]
         return cls(
             name=str(data.get("name", "default")),
             corners_src=corners,
@@ -165,6 +278,8 @@ class TrackProfile:
             shared_finish_line=shared,
             car_colors=colors,
             config=cfg,
+            centerline_waypoints=centerline,
+            aruco_calibrated=bool(data.get("aruco_calibrated", False)),
         )
 
 
@@ -186,6 +301,31 @@ class CarDetection:
     is_off_track: bool
     off_track_event: bool
     area_px: float = 0.0
+    heading_valid: bool = False
+    confidence: float = 1.0
+
+    def to_car_pose(self) -> CarPose:
+        if self.lost:
+            status = "LOST"
+        elif self.detected:
+            status = "TRACKING"
+        else:
+            status = "COASTING"
+        return CarPose(
+            car_id=self.car_id,
+            x=self.x,
+            y=self.y,
+            heading_rad=self.heading_rad if self.heading_valid else None,
+            heading_valid=self.heading_valid,
+            vx=self.vx,
+            vy=self.vy,
+            confidence=self.confidence,
+            status=status,
+            is_moving=self.is_moving,
+            off_track_pct=self.off_track_pct,
+            is_off_track=self.is_off_track,
+            off_track_event=self.off_track_event,
+        )
 
 
 @dataclass
@@ -194,11 +334,14 @@ class CarRaceTelemetry:
 
     car_id: str
     laps: int = 0
+    lpm: float = 0.0
+    final_lpm: Optional[float] = None
     last_lap_s: Optional[float] = None
     best_lap_s: Optional[float] = None
     total_race_s: float = 0.0
     last_cross_t: Optional[float] = None
     fouls: int = 0
+    foul_events: list[dict[str, Any]] = field(default_factory=list)
     is_off_track: bool = False
     off_track_pct: float = 0.0
     sectors_visited: int = 0
@@ -222,15 +365,24 @@ class RefereeSnapshot:
     source: str = "synthetic"
     view_mode: str = "topdown"  # "raw" (for corner picking) or "topdown"
     video_paused: bool = False
+    video_frame: int = 0
+    video_total_frames: int = 0
     fps: float = 0.0
     proc_ms: float = 0.0
     has_bg: bool = False
     has_homography: bool = False
     has_mask: bool = False
+    has_centerline: bool = False
+    centerline_count: int = 0
+    aruco_calibrated: bool = False
+    corners_mode: str = "none"  # "none" | "auto" | "manual"
+    mask_mode: str = "none"  # "none" | "auto" | "manual"
     sector_count: int = 0
     has_shared_line: bool = False
+    shared_finish_line: Optional[dict[str, Any]] = None
     sampled_cars: list[str] = field(default_factory=list)
-    race_state: str = "IDLE"  # "IDLE" | "RACING" | "FINISHED"
+    participant_mode: str = "head_to_head"
+    race_state: str = "IDLE"  # "IDLE" | "ARMED" | "RACING" | "FINISHED"
     race_elapsed_s: float = 0.0
     winner: Optional[str] = None
     win_gap_s: Optional[float] = None
@@ -238,8 +390,11 @@ class RefereeSnapshot:
     cars: dict[str, dict[str, Any]] = field(default_factory=dict)
     config: dict[str, Any] = field(default_factory=dict)
     profile_name: str = "default"
+    recording_active: bool = False
+    last_export_dir: Optional[str] = None
+    last_export_id: Optional[str] = None
+    dropped_rec_frames: int = 0
     last_message: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
-

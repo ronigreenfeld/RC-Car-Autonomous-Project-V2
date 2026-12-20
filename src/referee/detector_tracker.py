@@ -302,8 +302,17 @@ class OverheadCarTracker:
         dt: float,
     ) -> dict[str, CarDetection]:
         """Detect and track all configured cars on a single top-down frame."""
-        if not self._car_colors:
-            return {}
+        use_solo_fg = (self.cfg.participant_mode == "solo") or self.cfg.fg_only_single_car
+        if use_solo_fg:
+            # In Solo mode, always track Car A via background subtraction without requiring a roof sticker
+            prof_a = self._car_colors.get("Car A") or CarColorProfile(
+                name="Car A", h_center=22, h_tol=18, display_bgr=(0, 220, 255)
+            )
+            active_items = [("Car A", prof_a)]
+        else:
+            if not self._car_colors:
+                return {}
+            active_items = list(self._car_colors.items())
 
         hsv = cv2.cvtColor(topdown_bgr, cv2.COLOR_BGR2HSV)
         if self._bg_lab_f32 is not None and self._bg_lab_f32.shape[:2] == topdown_bgr.shape[:2]:
@@ -320,10 +329,6 @@ class OverheadCarTracker:
 
         results: dict[str, CarDetection] = {}
 
-        active_items = list(self._car_colors.items())
-        if self.cfg.fg_only_single_car and active_items:
-            active_items = [active_items[0]]
-
         for car_id, color_prof in active_items:
             st = self._states.setdefault(car_id, _CarKalmanState(car_id))
 
@@ -334,8 +339,8 @@ class OverheadCarTracker:
                 px, py, pred_vx, pred_vy = st.predict(dt)
                 pred_xy = (px, py)
 
-            # 2. Hybrid sticker mask (HSV AND dilated foreground), or FG-only for stickerless single-car video
-            if self.cfg.fg_only_single_car and fg_dilated is not None:
+            # 2. Hybrid sticker mask (HSV AND dilated foreground), or FG-only in Solo mode
+            if use_solo_fg and fg_dilated is not None:
                 sticker_mask = fg_dilated
                 if self._legal_mask is not None and self._legal_mask.shape[:2] == sticker_mask.shape[:2]:
                     masked_road = cv2.bitwise_and(sticker_mask, self._legal_mask)
@@ -429,6 +434,14 @@ class OverheadCarTracker:
                 is_off = st.is_off_track
                 off_event = False
 
+            if lost:
+                confidence = 0.0
+            elif detected:
+                confidence = 1.0
+            else:
+                denom = float(max(1, self.cfg.max_coast_frames + 1))
+                confidence = max(0.1, 1.0 - (st.coast_frames / denom))
+
             results[car_id] = CarDetection(
                 car_id=car_id,
                 x=x,
@@ -444,6 +457,8 @@ class OverheadCarTracker:
                 is_off_track=is_off,
                 off_track_event=off_event,
                 area_px=area_px,
+                heading_valid=st.has_heading,
+                confidence=confidence,
             )
 
         return results

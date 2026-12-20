@@ -55,6 +55,7 @@ class SyntheticOverheadSource:
         road_half_width_px: float = 28.0,
         perspective_tilt: bool = True,
         lighting_drift_l: float = 0.0,
+        draw_aruco_corners: bool = False,
         cars: Optional[list[SyntheticCarSpec]] = None,
     ) -> None:
         self.width = int(width)
@@ -63,11 +64,12 @@ class SyntheticOverheadSource:
         self.road_half_width_px = float(road_half_width_px)
         self.perspective_tilt = bool(perspective_tilt)
         self.lighting_drift_l = float(lighting_drift_l)
+        self.draw_aruco_corners = bool(draw_aruco_corners)
 
         self.cars = cars or [
             SyntheticCarSpec(
                 car_id="Car A",
-                s_start=0.05,
+                s_start=0.96,  # Parked just behind Start/Finish line (s=0.0)
                 speed_laps_per_s=0.18,
                 body_bgr=(55, 55, 65),
                 sticker_bgr=(35, 35, 245),  # Bright red
@@ -75,13 +77,14 @@ class SyntheticOverheadSource:
             ),
             SyntheticCarSpec(
                 car_id="Car B",
-                s_start=0.52,
+                s_start=0.48,  # Opposite side for Pursuit; moved near 0.94 in Shared
                 speed_laps_per_s=0.165,
                 body_bgr=(65, 60, 50),
                 sticker_bgr=(40, 235, 50),  # Bright green
                 lane_offset_px=4.0,
             ),
         ]
+        self._active_car_ids: set[str] = {c.car_id for c in self.cars}
 
         self._s_pos: dict[str, float] = {c.car_id: c.s_start % 1.0 for c in self.cars}
         self._t_sim: float = 0.0
@@ -194,10 +197,69 @@ class SyntheticOverheadSource:
             p1 = tuple(np.round(self._centerline[j]).astype(int))
             cv2.line(bg, p0, p1, (45, 45, 45), 2, cv2.LINE_AA)
 
+        # Optional 4-corner ArUco markers (DICT_4X4_50, IDs 0=TL, 1=TR, 2=BR, 3=BL)
+        if self.draw_aruco_corners:
+            aruco_dict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+            m_size = 32
+            half = m_size // 2
+            corner_centers = [
+                (pad_x, pad_y),
+                (self.width - pad_x, pad_y),
+                (self.width - pad_x, self.height - pad_y),
+                (pad_x, self.height - pad_y),
+            ]
+            for mid, (cx, cy) in enumerate(corner_centers):
+                marker = cv2.aruco.generateImageMarker(aruco_dict, mid, m_size)
+                marker_bgr = cv2.cvtColor(marker, cv2.COLOR_GRAY2BGR)
+                # White quiet zone around marker
+                q = 4
+                cv2.rectangle(
+                    bg,
+                    (cx - half - q, cy - half - q),
+                    (cx + half + q, cy + half + q),
+                    (255, 255, 255),
+                    -1,
+                )
+                bg[cy - half : cy + half, cx - half : cx + half] = marker_bgr
+
         # Exact binary road mask
         mask = np.zeros((self.height, self.width), dtype=np.uint8)
         cv2.polylines(mask, [pts], isClosed=True, color=255, thickness=road_w)
         return bg, mask
+
+    def set_participant_mode(self, participant_mode: str) -> None:
+        """Render/step only Car A in 'solo' mode, or all cars in 'head_to_head'."""
+        if participant_mode == "solo":
+            self._active_car_ids = {"Car A"}
+        else:
+            self._active_car_ids = {c.car_id for c in self.cars}
+
+    def s_for_gate(self, gate: LineGate) -> float:
+        """Project a gate's midpoint onto the synthetic track centerline and return s in [0, 1)."""
+        mx = 0.5 * (gate.p1[0] + gate.p2[0])
+        my = 0.5 * (gate.p1[1] + gate.p2[1])
+        pts = self._centerline
+        dists_sq = (pts[:, 0] - mx) ** 2 + (pts[:, 1] - my) ** 2
+        best_idx = int(np.argmin(dists_sq))
+        return float(best_idx) / float(len(pts))
+
+    def park_behind_start(
+        self,
+        race_mode: str = "shared",
+        shared_finish_line: Optional[LineGate] = None,
+    ) -> None:
+        """Park active car(s) stationary just behind the currently active start line."""
+        self._t_sim = 0.0
+        self._frame_idx = 0
+        s_ref = self.s_for_gate(shared_finish_line) if shared_finish_line is not None else 0.0
+        for car in self.cars:
+            if race_mode == "shared":
+                if car.car_id == "Car A":
+                    self._s_pos[car.car_id] = (s_ref - 0.04) % 1.0
+                else:
+                    self._s_pos[car.car_id] = (s_ref - 0.06) % 1.0
+            else:
+                self._s_pos[car.car_id] = car.s_start % 1.0
 
     def reset(self) -> None:
         self._s_pos = {c.car_id: c.s_start % 1.0 for c in self.cars}
@@ -248,9 +310,11 @@ class SyntheticOverheadSource:
         )
 
     def get_car_poses_topdown(self) -> dict[str, tuple[float, float, float]]:
-        """Current ground-truth (x, y, heading_rad) for each car in topdown coords."""
+        """Current ground-truth (x, y, heading_rad) for each active car in topdown coords."""
         poses: dict[str, tuple[float, float, float]] = {}
         for car in self.cars:
+            if car.car_id not in self._active_car_ids:
+                continue
             lat = car.lane_offset_px
             for t0, t1, exc_lat in car.excursions:
                 if t0 <= self._t_sim <= t1:
@@ -264,25 +328,30 @@ class SyntheticOverheadSource:
         return poses
 
     def step(self, dt: float = 1.0 / 22.0, return_raw: bool = True) -> tuple[np.ndarray, float]:
-        """Advance cars by dt seconds and render either raw (tilted) or topdown frame."""
-        for car in self.cars:
-            if not car.stationary:
-                direction = 1.0
-                if car.reverse_window is not None:
-                    t0, t1 = car.reverse_window
-                    if t0 <= self._t_sim <= t1:
-                        direction = -1.0
-                self._s_pos[car.car_id] = (
-                    self._s_pos[car.car_id] + direction * car.speed_laps_per_s * dt
-                ) % 1.0
+        """Advance active cars by dt seconds and render either raw (tilted) or topdown frame."""
+        if dt > 0.0:
+            for car in self.cars:
+                if car.car_id not in self._active_car_ids:
+                    continue
+                if not car.stationary:
+                    direction = 1.0
+                    if car.reverse_window is not None:
+                        t0, t1 = car.reverse_window
+                        if t0 <= self._t_sim <= t1:
+                            direction = -1.0
+                    self._s_pos[car.car_id] = (
+                        self._s_pos[car.car_id] + direction * car.speed_laps_per_s * dt
+                    ) % 1.0
 
-        self._t_sim += dt
-        self._frame_idx += 1
+            self._t_sim += dt
+            self._frame_idx += 1
 
         frame_td = self._bg_topdown.copy()
         poses = self.get_car_poses_topdown()
 
         for car in self.cars:
+            if car.car_id not in self._active_car_ids:
+                continue
             x, y, hdg = poses[car.car_id]
             angle_deg = math.degrees(hdg)
 

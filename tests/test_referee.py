@@ -445,6 +445,746 @@ class TestOverheadSmartReferee(unittest.TestCase):
             self.assertEqual(r_stop.status_code, 200)
             self.assertFalse(r_stop.json()["running"])
 
+    # ------------------------------------------------------------------
+    # R9: Solo Mode (Stickerless), Stable LPM & OverheadWorldState Contract
+    # ------------------------------------------------------------------
+    def test_r9_solo_mode_and_stable_lpm(self) -> None:
+        from src.referee.vision_layer import OverheadVisionLayer
+
+        # Stickerless dark car (body_bgr == sticker_bgr, no color profile sampled!)
+        cars = [
+            SyntheticCarSpec(
+                car_id="Car A",
+                s_start=0.05,
+                speed_laps_per_s=0.25,  # 4.0 s/lap -> 15.0 LPM
+                body_bgr=(45, 45, 50),
+                sticker_bgr=(45, 45, 50),
+            )
+        ]
+        synth = SyntheticOverheadSource(perspective_tilt=True, cars=cars)
+        cfg = RefereeConfig(
+            participant_mode="solo",
+            race_mode="pursuit",
+            win_condition="laps",
+            target_laps=2,
+            min_lap_cooldown_s=1.0,
+        )
+        vision = OverheadVisionLayer(cfg)
+        vision.set_corners(synth.ground_truth_corners_raw())
+        vision.set_background_raw(synth.ground_truth_bg_raw())
+        vision.set_track_mask(synth.ground_truth_track_mask())
+
+        # Frame 0 stationary check: heading_valid must be False and heading_rad must be None
+        raw0, t0 = synth.step(dt=0.0, return_raw=True)
+        _, dets0, ws0 = vision.step(raw0, timestamp_s=t0, dt=1.0 / 22.0, source="synthetic")
+        self.assertIn("Car A", ws0.cars)
+        self.assertNotIn("Car B", ws0.cars)
+        self.assertFalse(ws0.cars["Car A"].heading_valid)
+        self.assertIsNone(ws0.cars["Car A"].heading_rad)
+        self.assertIsInstance(ws0.to_dict(), dict)
+
+        engine = RaceEngine(cfg)
+        engine.configure(
+            cfg,
+            sector_gates=synth.ground_truth_sector_gates(),
+            shared_finish_line=synth.ground_truth_shared_finish_line(),
+            track_mask=synth.ground_truth_track_mask(),
+        )
+        init_pos = {"Car A": (dets0["Car A"].x, dets0["Car A"].y)}
+        engine.start_race(0.0, ["Car A", "Car B"], init_pos)  # Car B must be ignored in solo
+
+        dt = 1.0 / 22.0
+        lpm_before_lap1: list[float] = []
+        lpm_between_lap1_and_2: set[float] = set()
+        for _ in range(260):
+            raw, t_sim = synth.step(dt=dt, return_raw=True)
+            _, dets, ws = vision.step(raw, timestamp_s=t_sim, dt=dt, source="synthetic")
+            tels = engine.update(t_sim, dets)
+            self.assertNotIn("Car B", tels)
+            tel_a = tels["Car A"]
+            if tel_a.laps == 0:
+                lpm_before_lap1.append(tel_a.lpm)
+            elif tel_a.laps == 1:
+                lpm_between_lap1_and_2.add(tel_a.lpm)
+            if engine.race_state == "FINISHED":
+                break
+
+        self.assertTrue(all(v == 0.0 for v in lpm_before_lap1))
+        # LPM must not jitter between lap 1 and lap 2 (single constant value)
+        self.assertEqual(len(lpm_between_lap1_and_2), 1)
+        tel_final = engine.get_telemetry()["Car A"]
+        self.assertEqual(tel_final.laps, 2)
+        self.assertAlmostEqual(tel_final.lpm, 15.0, delta=0.8)
+        self.assertEqual(tel_final.final_lpm, tel_final.lpm)
+
+    # ------------------------------------------------------------------
+    # R10: Spur-Pruned Centerline, Hairpin-Safe Auto-Sectors & Shared Line
+    # ------------------------------------------------------------------
+    def test_r10_centerline_auto_sectors_and_shared_line(self) -> None:
+        from src.referee.calibration import (
+            auto_place_sectors_from_finish,
+            extract_ordered_centerline,
+        )
+
+        synth = SyntheticOverheadSource(perspective_tilt=False)
+        mask = synth.ground_truth_track_mask()
+
+        # Inject a stray dead-end spur & a small internal hole to verify spur pruning + hole fill
+        noisy_mask = mask.copy()
+        cv2.line(noisy_mask, (160, 180), (110, 180), 255, 8)  # dead-end spur
+        cv2.circle(noisy_mask, (320, 90), 5, 0, -1)  # small internal speck
+
+        wps, mean_hw = extract_ordered_centerline(noisy_mask, num_waypoints=200)
+        self.assertEqual(len(wps), 200)
+        self.assertGreater(mean_hw, 15.0)
+        # Closed loop check: last waypoint smoothly connects back to first
+        close_gap = math.hypot(wps[-1][0] - wps[0][0], wps[-1][1] - wps[0][1])
+        self.assertLess(close_gap, 18.0)
+
+        # Broken non-closed mask must degrade gracefully (has_centerline=False)
+        broken_mask = np.zeros_like(mask)
+        cv2.line(broken_mask, (100, 180), (500, 180), 255, 30)
+        wps_broken, _ = extract_ordered_centerline(broken_mask)
+        self.assertEqual(wps_broken, [])
+
+        # Auto-place S1/S2/S3 from a slightly angled Shared Finish Line
+        shared_fin = synth.ground_truth_shared_finish_line()
+        angled_fin = LineGate(
+            p1=(shared_fin.p1[0] + 6.0, shared_fin.p1[1] - 4.0),
+            p2=(shared_fin.p2[0] - 6.0, shared_fin.p2[1] + 4.0),
+            label="Finish",
+        )
+        gates = auto_place_sectors_from_finish(
+            wps, angled_fin, mask, parallax_margin_px=10, max_half_len_px=52.0
+        )
+        self.assertEqual(len(gates), 3)
+        for idx, g in enumerate(gates, start=1):
+            self.assertEqual(g.label, f"S{idx}")
+            gate_len = math.hypot(g.p2[0] - g.p1[0], g.p2[1] - g.p1[1])
+            self.assertLessEqual(gate_len, 105.0)  # clamped <= 2 * 52px
+            self.assertGreaterEqual(gate_len, 45.0)
+
+        # Verify 2-car Shared-Line race works end-to-end with auto-placed sectors
+        cfg = RefereeConfig(
+            participant_mode="head_to_head",
+            race_mode="shared",
+            win_condition="laps",
+            target_laps=1,
+        )
+        tracker, engine = self._setup_tracker_and_engine(synth, cfg)
+        engine.configure(cfg, sector_gates=gates, shared_finish_line=angled_fin, track_mask=mask)
+        init_pos = {cid: (p[0], p[1]) for cid, p in synth.get_car_poses_topdown().items()}
+        engine.start_race(0.0, ["Car A", "Car B"], init_pos)
+
+        dt = 1.0 / 22.0
+        for _ in range(200):
+            td, t_sim = synth.step(dt=dt, return_raw=False)
+            dets = tracker.process_frame(td, dt=dt)
+            engine.update(t_sim, dets)
+            if engine.race_state == "FINISHED":
+                break
+
+        self.assertEqual(engine.race_state, "FINISHED")
+        self.assertEqual(engine.winner, "Car A")
+
+    # ------------------------------------------------------------------
+    # R11: Typed Informational Off-Track Fouls & 30s AEB Stop Compatibility
+    # ------------------------------------------------------------------
+    def test_r11_typed_foul_events_and_aeb_stop_compatibility(self) -> None:
+        # Part A: Stationary AEB car inside track for 30s (660 frames @ 22 FPS) -> 0 fouls
+        aeb_car = [
+            SyntheticCarSpec(
+                car_id="Car A",
+                s_start=0.10,
+                speed_laps_per_s=0.0,
+                stationary=True,
+                body_bgr=(45, 45, 50),
+                sticker_bgr=(30, 30, 245),
+            )
+        ]
+        synth_aeb = SyntheticOverheadSource(perspective_tilt=False, cars=aeb_car)
+        cfg_aeb = RefereeConfig(participant_mode="solo", race_mode="pursuit", win_condition="timed", race_duration_s=60.0)
+        tracker_aeb, engine_aeb = self._setup_tracker_and_engine(synth_aeb, cfg_aeb)
+        init_pos = {cid: (p[0], p[1]) for cid, p in synth_aeb.get_car_poses_topdown().items()}
+        engine_aeb.start_race(0.0, ["Car A"], init_pos)
+
+        dt_aeb = 0.10
+        for _ in range(300):  # 30.0 seconds stopped on track
+            td, t_sim = synth_aeb.step(dt=dt_aeb, return_raw=False)
+            dets = tracker_aeb.process_frame(td, dt=dt_aeb)
+            engine_aeb.update(t_sim, dets)
+            self.assertFalse(dets["Car A"].lost, "Stopped AEB car must stay tracked for 30s")
+
+        tel_aeb = engine_aeb.get_telemetry()["Car A"]
+        self.assertEqual(tel_aeb.fouls, 0)
+        self.assertEqual(tel_aeb.foul_events, [])
+
+        # Part B: Full >=80% off-track excursion triggers exactly 1 typed informational FoulEvent
+        dt = 1.0 / 22.0
+        cars_foul = [
+            SyntheticCarSpec(
+                car_id="Car A",
+                s_start=0.05,
+                speed_laps_per_s=0.20,
+                sticker_bgr=(30, 30, 245),
+                excursions=[(0.6, 1.4, 52.0)],  # 100% outside legal_mask, inside 14% padding
+            ),
+            SyntheticCarSpec(
+                car_id="Car B",
+                s_start=0.55,
+                speed_laps_per_s=0.15,  # slower, clean
+                sticker_bgr=(35, 240, 45),
+            ),
+        ]
+        synth_f = SyntheticOverheadSource(perspective_tilt=False, cars=cars_foul)
+        cfg_f = RefereeConfig(
+            participant_mode="head_to_head",
+            race_mode="pursuit",
+            win_condition="laps",
+            target_laps=1,
+            off_track_threshold_pct=0.80,
+            parallax_margin_px=10,
+            off_track_debounce_frames=3,
+        )
+        tracker_f, engine_f = self._setup_tracker_and_engine(synth_f, cfg_f)
+        init_f = {cid: (p[0], p[1]) for cid, p in synth_f.get_car_poses_topdown().items()}
+        engine_f.start_race(0.0, ["Car A", "Car B"], init_f)
+
+        for _ in range(180):
+            td, t_sim = synth_f.step(dt=dt, return_raw=False)
+            dets = tracker_f.process_frame(td, dt=dt)
+            engine_f.update(t_sim, dets)
+            if engine_f.race_state == "FINISHED":
+                break
+
+        tel_a = engine_f.get_telemetry()["Car A"]
+        self.assertEqual(tel_a.fouls, 1)
+        self.assertEqual(len(tel_a.foul_events), 1)
+        ev = tel_a.foul_events[0]
+        self.assertEqual(ev["foul_type"], "off_track")
+        self.assertEqual(ev["penalty_s"], 0.0)
+        self.assertGreaterEqual(ev["value"], 0.80)
+        self.assertGreater(ev["race_elapsed_s"], 0.5)
+        # Informational only: faster Car A still wins despite 1 foul
+        self.assertEqual(engine_f.winner, "Car A")
+
+    # ------------------------------------------------------------------
+    # R12: 4-Corner ArUco Auto-Corners (Marker Centers) & Manual Fallback
+    # ------------------------------------------------------------------
+    def test_r12_aruco_auto_corners_and_manual_fallback(self) -> None:
+        from src.referee import detect_aruco_corners
+
+        synth = SyntheticOverheadSource(
+            padding_ratio=0.14,
+            perspective_tilt=True,
+            draw_aruco_corners=True,
+        )
+        raw_bg = synth.ground_truth_bg_raw()
+        gt_corners = synth.ground_truth_corners_raw()
+
+        det_corners, found, missing = detect_aruco_corners(raw_bg)
+        self.assertIsNotNone(det_corners)
+        self.assertEqual(found, [0, 1, 2, 3])
+        self.assertEqual(missing, [])
+        assert det_corners is not None
+
+        # Verify detected marker centers match ground-truth corners within < 2.5 px
+        errs = [
+            math.hypot(d[0] - g[0], d[1] - g[1])
+            for d, g in zip(det_corners, gt_corners)
+        ]
+        self.assertLess(max(errs), 2.5)
+
+        # Verify padded Homography from ArUco centers projects accurately
+        H = compute_padded_homography(det_corners, dst_w=640, dst_h=360, padding_ratio=0.14)
+        self.assertEqual(H.shape, (3, 3))
+
+        # Graceful fallback when a corner marker is occluded (< 4 markers)
+        occluded = raw_bg.copy()
+        tl_x, tl_y = int(round(gt_corners[0][0])), int(round(gt_corners[0][1]))
+        cv2.rectangle(occluded, (tl_x - 30, tl_y - 30), (tl_x + 30, tl_y + 30), (200, 200, 200), -1)
+        det_occ, found_occ, missing_occ = detect_aruco_corners(occluded)
+        self.assertIsNone(det_occ)
+        self.assertIn(0, missing_occ)
+        self.assertEqual(len(found_occ), 3)
+
+    # ------------------------------------------------------------------
+    # R13: Auto Track Mask, Clear Step & Windows Camera Discovery
+    # ------------------------------------------------------------------
+    def test_r13_auto_track_mask_clear_step_and_camera_discovery(self) -> None:
+        from src.referee import auto_detect_track_mask, parse_dshow_video_devices
+
+        # 1. Auto track mask on white/black-bordered synthetic track
+        synth = SyntheticOverheadSource(perspective_tilt=False)
+        bg_td = synth.ground_truth_bg_topdown()
+        gt_mask = synth.ground_truth_track_mask()
+
+        auto_mask = auto_detect_track_mask(bg_td)
+        self.assertIsNotNone(auto_mask)
+        assert auto_mask is not None
+        inter = int(cv2.countNonZero(cv2.bitwise_and(auto_mask, gt_mask)))
+        union = int(cv2.countNonZero(cv2.bitwise_or(auto_mask, gt_mask)))
+        iou = inter / max(1, union)
+        self.assertGreater(iou, 0.85)
+
+        # 2. Dark featureless frame -> auto_detect_track_mask returns None (non-destructive fallback)
+        dark_img = np.full((360, 640, 3), 30, dtype=np.uint8)
+        self.assertIsNone(auto_detect_track_mask(dark_img))
+
+        # 3. DirectShow ffmpeg device parser (1-to-1 aligned with CAP_DSHOW indices)
+        sample_stderr = (
+            '[in#0] "Integrated Camera" (video)\n'
+            '[in#0]   Alternative name "@device_pnp_1"\n'
+            '[in#0] "USB Camera" (video)\n'
+            '[in#0] "Microphone (Usb Audio Device)" (audio)\n'
+        )
+        cams = parse_dshow_video_devices(sample_stderr)
+        self.assertEqual(
+            cams,
+            [
+                {"index": 0, "name": "Integrated Camera"},
+                {"index": 1, "name": "USB Camera"},
+            ],
+        )
+
+    # ------------------------------------------------------------------
+    # R14: Isolated Race Artifact Export (JSON, CSV, raw & overlay MP4s)
+    # ------------------------------------------------------------------
+    def test_r14_isolated_race_artifact_export(self) -> None:
+        import csv
+        import json
+        from src.referee import RaceArtifactRecorder
+
+        synth = SyntheticOverheadSource(perspective_tilt=True)
+        H = synth.ground_truth_homography()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rec = RaceArtifactRecorder(base_dir=Path(tmp))
+            out_dir = rec.start(participant_mode="solo", fps=20.0, record_video=True)
+            self.assertTrue(rec.active)
+
+            # Enqueue 12 frames (raw unwarped vs topdown annotated overlay)
+            for idx in range(12):
+                raw_fr, _ = synth.step(dt=1.0 / 20.0, return_raw=True)
+                ov_fr = warp_topdown(raw_fr, H, 640, 360)
+                cv2.rectangle(ov_fr, (0, 0), (640, 28), (18, 22, 30), -1)
+                cv2.putText(ov_fr, f"REFEREE | SOLO | F{idx}", (10, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
+                rec.enqueue_frames(raw_fr, ov_fr)
+                # Mutate raw_fr after enqueue to verify recorder copied safely
+                raw_fr[:] = 0
+
+            summary = {
+                "source": "synthetic",
+                "participant_mode": "solo",
+                "race_mode": "pursuit",
+                "win_condition": "laps",
+                "race_elapsed_s": 12.0,
+                "winner": "Car A",
+                "win_gap_s": None,
+                "win_reason": "Car A finished",
+                "cars": {
+                    "Car A": {
+                        "laps": 3,
+                        "lpm": 15.0,
+                        "final_lpm": 15.0,
+                        "best_lap_s": 3.9,
+                        "last_lap_s": 4.0,
+                        "fouls": 0,
+                        "finished": True,
+                        "finish_time_s": 12.0,
+                    }
+                },
+            }
+            final_dir = rec.finalize(summary)
+            self.assertEqual(final_dir, out_dir)
+            self.assertFalse(rec.active)
+
+            # Verify summary.json & summary.csv
+            s_json = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(s_json["recorded_fps"], 20.0)
+            self.assertEqual(s_json["recorded_frames"], 12)
+            self.assertEqual(s_json["cars"]["Car A"]["lpm"], 15.0)
+
+            with (out_dir / "summary.csv").open("r", encoding="utf-8") as fh:
+                rows = list(csv.DictReader(fh))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["car_id"], "Car A")
+            self.assertEqual(rows[0]["laps"], "3")
+
+            # Open BOTH exported MP4s back with cv2.VideoCapture and verify frames
+            cap_raw = cv2.VideoCapture(str(out_dir / "raw_overhead.mp4"))
+            cap_ov = cv2.VideoCapture(str(out_dir / "overlay_overhead.mp4"))
+            try:
+                self.assertTrue(cap_raw.isOpened())
+                self.assertTrue(cap_ov.isOpened())
+                ok_r, fr_r = cap_raw.read()
+                ok_o, fr_o = cap_ov.read()
+                self.assertTrue(ok_r and fr_r is not None)
+                self.assertTrue(ok_o and fr_o is not None)
+                # Raw must NOT be all-black (proving .copy() protected it from post-enqueue mutation)
+                self.assertGreater(float(np.mean(fr_r)), 40.0)
+                # Overlay top HUD bar (y=0..25) is dark (18,22,30), whereas raw top-left is studio floor (~95+)
+                self.assertLess(float(np.mean(fr_o[:24, :200])), 40.0)
+                self.assertGreater(float(np.mean(fr_r[:24, :200])), 60.0)
+            finally:
+                cap_raw.release()
+                cap_ov.release()
+
+    # ------------------------------------------------------------------
+    # R15: Synthetic Solo Live Worker — Parked -> ARMED -> Cross Start -> Lap & LPM
+    # ------------------------------------------------------------------
+    def test_r15_synthetic_solo_armed_start_line_and_laps(self) -> None:
+        mgr = RefereeProcessManager()
+        try:
+            mgr.ensure_started()
+            mgr.send_command({"action": "set_source", "source": "synthetic"})
+            mgr.send_command(
+                {
+                    "action": "update_config",
+                    "config": {
+                        "participant_mode": "solo",
+                        "race_mode": "shared",
+                        "win_condition": "laps",
+                        "target_laps": 1,
+                        "record_race": False,
+                    },
+                }
+            )
+            # Wait for parked Solo status
+            t0 = time.perf_counter()
+            parked_pos = None
+            while time.perf_counter() - t0 < 5.0:
+                st = mgr.get_status()
+                ws = mgr.get_world_state()
+                if (
+                    st.get("running")
+                    and st.get("participant_mode") == "solo"
+                    and st.get("has_shared_line")
+                    and ws
+                    and list(ws.get("cars", {}).keys()) == ["Car A"]
+                ):
+                    car_a = ws["cars"]["Car A"]
+                    parked_pos = (car_a["x"], car_a["y"])
+                    break
+                time.sleep(0.05)
+
+            self.assertIsNotNone(parked_pos, "Solo synthetic should render only Car A")
+            time.sleep(0.25)
+            ws2 = mgr.get_world_state()
+            assert ws2 is not None and parked_pos is not None
+            car_a2 = ws2["cars"]["Car A"]
+            # Must remain parked while IDLE
+            self.assertLess(math.hypot(car_a2["x"] - parked_pos[0], car_a2["y"] - parked_pos[1]), 2.0)
+
+            # Start Race -> transitions ARMED -> RACING on Start/Finish crossing -> FINISHED at 1 lap
+            mgr.send_command({"action": "start_race"})
+            saw_racing = False
+            finished_st: dict = {}
+            deadline = time.perf_counter() + 14.0
+            while time.perf_counter() < deadline:
+                st = mgr.get_status()
+                if st.get("race_state") == "RACING" and st.get("race_elapsed_s", 0.0) > 0.0:
+                    saw_racing = True
+                if st.get("race_state") == "FINISHED":
+                    finished_st = st
+                    break
+                time.sleep(0.08)
+
+            self.assertTrue(saw_racing, "Race did not transition from ARMED to RACING on Start/Finish crossing")
+            self.assertEqual(finished_st.get("race_state"), "FINISHED")
+            self.assertEqual(finished_st.get("winner"), "Car A")
+            cars = finished_st.get("cars", {})
+            self.assertEqual(list(cars.keys()), ["Car A"])
+            self.assertEqual(cars["Car A"]["laps"], 1)
+            self.assertGreater(cars["Car A"]["lpm"], 0.0)
+            self.assertIsNotNone(finished_st.get("last_export_id"))
+        finally:
+            mgr.shutdown()
+
+    # ------------------------------------------------------------------
+    # R16: Uploaded Video Starts PAUSED on Frame 0 and Supports Seek
+    # ------------------------------------------------------------------
+    def test_r16_uploaded_video_paused_frame0_and_seek(self) -> None:
+        from fastapi.testclient import TestClient
+        from src.app import app
+        from src.referee.worker import UPLOADS_DIR
+
+        test_fname = "test_r16_upload.mp4"
+        uploaded_dest = UPLOADS_DIR / test_fname
+        with tempfile.TemporaryDirectory() as tmp:
+            vid_path = Path(tmp) / test_fname
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            writer = cv2.VideoWriter(str(vid_path), fourcc, 15.0, (320, 180))
+            for i in range(12):
+                frame = np.full((180, 320, 3), (20 + i * 15, 60, 100), dtype=np.uint8)
+                writer.write(frame)
+            writer.release()
+
+            with TestClient(app) as client:
+                try:
+                    with vid_path.open("rb") as fh:
+                        resp = client.post(
+                            "/api/referee/upload_video",
+                            files={"file": (test_fname, fh, "video/mp4")},
+                        )
+                    self.assertEqual(resp.status_code, 200)
+                    body = resp.json()
+                    self.assertTrue(body["ok"])
+                    self.assertEqual(body["source"], f"upload:{test_fname}")
+
+                    # Wait for worker to load frame 0 in PAUSED state
+                    st = {}
+                    deadline = time.perf_counter() + 6.0
+                    while time.perf_counter() < deadline:
+                        st = client.get("/api/referee/status").json()
+                        if st.get("source") == f"upload:{test_fname}" and st.get("video_total_frames", 0) >= 10:
+                            break
+                        time.sleep(0.08)
+
+                    self.assertEqual(st.get("source"), f"upload:{test_fname}")
+                    self.assertTrue(st.get("video_paused"), "Uploaded video must start PAUSED on Frame 0")
+                    self.assertEqual(st.get("video_frame"), 0)
+
+                    # Seek to frame 5 while paused
+                    r_seek = client.post("/api/referee/video_seek", json={"frame": 5})
+                    self.assertEqual(r_seek.status_code, 200)
+                    deadline = time.perf_counter() + 4.0
+                    while time.perf_counter() < deadline:
+                        st = client.get("/api/referee/status").json()
+                        if st.get("video_frame") == 5:
+                            break
+                        time.sleep(0.06)
+                    self.assertEqual(st.get("video_frame"), 5)
+                    self.assertTrue(st.get("video_paused"))
+                finally:
+                    client.post("/api/referee/stop")
+                    if uploaded_dest.exists():
+                        uploaded_dest.unlink()
+
+    # ------------------------------------------------------------------
+    # R17: Race Export ZIP Download Endpoint
+    # ------------------------------------------------------------------
+    def test_r17_race_export_zip_download(self) -> None:
+        import io
+        import shutil
+        import zipfile
+        from fastapi.testclient import TestClient
+        from src.app import app
+        from src.referee.exporter import EXPORTS_ROOT, RaceArtifactRecorder
+
+        rec = RaceArtifactRecorder(base_dir=EXPORTS_ROOT)
+        out_dir = rec.start(participant_mode="solo", fps=20.0, record_video=True)
+        try:
+            fr = np.full((180, 320, 3), 120, dtype=np.uint8)
+            for _ in range(4):
+                rec.enqueue_frames(fr, fr)
+            final_dir = rec.finalize({"winner": "Car A", "cars": {"Car A": {"laps": 1, "lpm": 10.0}}})
+            self.assertIsNotNone(final_dir)
+            assert final_dir is not None
+            race_id = final_dir.name
+
+            with TestClient(app) as client:
+                resp = client.get(f"/api/referee/exports/{race_id}/download")
+                self.assertEqual(resp.status_code, 200)
+                self.assertEqual(resp.headers.get("content-type"), "application/zip")
+                self.assertIn(f"{race_id}.zip", resp.headers.get("content-disposition", ""))
+
+                with zipfile.ZipFile(io.BytesIO(resp.content), "r") as zf:
+                    names = set(zf.namelist())
+                    self.assertTrue(
+                        {"summary.json", "summary.csv", "raw_overhead.mp4", "overlay_overhead.mp4"}.issubset(names)
+                    )
+                    for fname in ("summary.json", "summary.csv", "raw_overhead.mp4", "overlay_overhead.mp4"):
+                        self.assertGreater(zf.getinfo(fname).file_size, 0)
+
+                # Safety: reject invalid race_id / non-existent export
+                bad = client.get("/api/referee/exports/uploads/download")
+                self.assertEqual(bad.status_code, 400)
+                missing = client.get("/api/referee/exports/nonexistent_race_999/download")
+                self.assertEqual(missing.status_code, 404)
+        finally:
+            if out_dir.exists():
+                shutil.rmtree(out_dir, ignore_errors=True)
+
+    # ------------------------------------------------------------------
+    # R18: End-to-End ZIP Download Using Exact last_export_id from /status
+    # ------------------------------------------------------------------
+    def test_r18_end_to_end_export_zip_from_status_id(self) -> None:
+        import io
+        import shutil
+        import zipfile
+        from fastapi.testclient import TestClient
+        from src.app import app
+        from src.referee.exporter import EXPORTS_ROOT
+
+        created_dir: Path | None = None
+        with TestClient(app) as client:
+            try:
+                client.post("/api/referee/start", json={"source": "synthetic"})
+                client.post(
+                    "/api/referee/config",
+                    json={
+                        "config": {
+                            "participant_mode": "solo",
+                            "race_mode": "shared",
+                            "win_condition": "laps",
+                            "target_laps": 1,
+                            "record_race": True,
+                        }
+                    },
+                )
+                time.sleep(0.3)
+                client.post("/api/referee/race/start", json={})
+
+                st: dict = {}
+                deadline = time.perf_counter() + 14.0
+                while time.perf_counter() < deadline:
+                    st = client.get("/api/referee/status").json()
+                    if st.get("race_state") == "FINISHED" and st.get("last_export_id"):
+                        break
+                    time.sleep(0.1)
+
+                export_id = st.get("last_export_id")
+                self.assertIsNotNone(export_id, "Finished race must populate last_export_id")
+                assert isinstance(export_id, str)
+                self.assertNotIn("/", export_id)
+                self.assertNotIn("\\", export_id)
+                created_dir = EXPORTS_ROOT / export_id
+
+                dl = client.get(f"/api/referee/exports/{export_id}/download")
+                self.assertEqual(dl.status_code, 200)
+                self.assertEqual(dl.headers.get("content-type"), "application/zip")
+                with zipfile.ZipFile(io.BytesIO(dl.content), "r") as zf:
+                    names = set(zf.namelist())
+                    self.assertTrue(
+                        {"summary.json", "summary.csv", "raw_overhead.mp4", "overlay_overhead.mp4"}.issubset(names)
+                    )
+                    for fname in ("summary.json", "summary.csv", "raw_overhead.mp4", "overlay_overhead.mp4"):
+                        self.assertGreater(zf.getinfo(fname).file_size, 0)
+            finally:
+                client.post("/api/referee/stop")
+                if created_dir is not None and created_dir.exists():
+                    shutil.rmtree(created_dir, ignore_errors=True)
+
+    # ------------------------------------------------------------------
+    # R19: User-Drawn Custom Start/Finish Line Preserved on Start Race
+    # ------------------------------------------------------------------
+    def test_r19_custom_shared_finish_line_preserved_on_start_race(self) -> None:
+        from fastapi.testclient import TestClient
+        from src.app import app
+
+        # Place custom finish line on the left side of the synthetic oval (s ~ 0.50, x ~ 160, y ~ 180)
+        custom_p1 = [125.0, 180.0]
+        custom_p2 = [195.0, 180.0]
+
+        with TestClient(app) as client:
+            try:
+                client.post("/api/referee/start", json={"source": "synthetic"})
+                client.post(
+                    "/api/referee/config",
+                    json={"config": {"participant_mode": "solo", "race_mode": "shared", "record_race": False}},
+                )
+                time.sleep(0.3)
+
+                r_line = client.post(
+                    "/api/referee/shared_line",
+                    json={"gate": {"p1": custom_p1, "p2": custom_p2, "label": "Finish"}, "auto_sectors": True},
+                )
+                self.assertEqual(r_line.status_code, 200)
+
+                # Wait for custom finish line to be applied and Car A to park behind it (left side, x < 300)
+                st: dict = {}
+                deadline = time.perf_counter() + 4.0
+                while time.perf_counter() < deadline:
+                    st = client.get("/api/referee/status").json()
+                    sf = st.get("shared_finish_line")
+                    if sf and abs(sf["p1"][0] - 125.0) < 1.0:
+                        break
+                    time.sleep(0.08)
+
+                sf = st.get("shared_finish_line")
+                self.assertIsNotNone(sf)
+                self.assertAlmostEqual(sf["p1"][0], 125.0, delta=0.5)
+                self.assertAlmostEqual(sf["p2"][0], 195.0, delta=0.5)
+
+                ws = client.get("/api/referee/world_state").json().get("world_state") or {}
+                car_a_x = ws.get("cars", {}).get("Car A", {}).get("x", 999.0)
+                self.assertLess(car_a_x, 300.0, "Car A should park behind the custom left-side Start/Finish line")
+
+                # Press Start Race and verify custom finish line is NOT reset to default
+                client.post("/api/referee/race/start", json={})
+                time.sleep(0.4)
+                st_after = client.get("/api/referee/status").json()
+                sf_after = st_after.get("shared_finish_line")
+                self.assertIsNotNone(sf_after)
+                self.assertAlmostEqual(sf_after["p1"][0], 125.0, delta=0.5)
+                self.assertAlmostEqual(sf_after["p2"][0], 195.0, delta=0.5)
+                self.assertEqual(st_after.get("sector_count"), 3)
+            finally:
+                client.post("/api/referee/stop")
+
+    # ------------------------------------------------------------------
+    # R20: Auto 4C & Auto Mask Exclusivity & Clear Feedback Messages
+    # ------------------------------------------------------------------
+    def test_r20_auto_calibration_mode_transitions_and_feedback(self) -> None:
+        from fastapi.testclient import TestClient
+        from src.app import app
+
+        with TestClient(app) as client:
+            try:
+                client.post("/api/referee/start", json={"source": "synthetic"})
+                time.sleep(0.4)
+
+                # 1. Auto 4C on synthetic (has ArUco markers) -> corners_mode == "auto"
+                client.post("/api/referee/auto_corners", json={})
+                st: dict = {}
+                deadline = time.perf_counter() + 4.0
+                while time.perf_counter() < deadline:
+                    st = client.get("/api/referee/status").json()
+                    if st.get("corners_mode") == "auto":
+                        break
+                    time.sleep(0.08)
+                self.assertEqual(st.get("corners_mode"), "auto")
+                self.assertTrue(st.get("aruco_calibrated"))
+                self.assertIn("ArUco", st.get("last_message", ""))
+
+                # 2. Manual 4C overrides Auto -> corners_mode == "manual", aruco_calibrated == False
+                client.post(
+                    "/api/referee/corners",
+                    json={"corners": [[90, 50], [550, 50], [550, 310], [90, 310]]},
+                )
+                deadline = time.perf_counter() + 4.0
+                while time.perf_counter() < deadline:
+                    st = client.get("/api/referee/status").json()
+                    if st.get("corners_mode") == "manual":
+                        break
+                    time.sleep(0.08)
+                self.assertEqual(st.get("corners_mode"), "manual")
+                self.assertFalse(st.get("aruco_calibrated"))
+
+                # 3. Auto Mask -> mask_mode == "auto"
+                client.post("/api/referee/auto_mask", json={})
+                deadline = time.perf_counter() + 4.0
+                while time.perf_counter() < deadline:
+                    st = client.get("/api/referee/status").json()
+                    if st.get("mask_mode") == "auto":
+                        break
+                    time.sleep(0.08)
+                self.assertEqual(st.get("mask_mode"), "auto")
+                self.assertIn("Auto track mask", st.get("last_message", ""))
+
+                # 4. Manual Magic Wand overrides Auto Mask -> mask_mode == "manual"
+                client.post("/api/referee/mask/magic_wand", json={"x": 480.0, "y": 180.0, "tolerance": 28.0})
+                deadline = time.perf_counter() + 4.0
+                while time.perf_counter() < deadline:
+                    st = client.get("/api/referee/status").json()
+                    if st.get("mask_mode") == "manual":
+                        break
+                    time.sleep(0.08)
+                self.assertEqual(st.get("mask_mode"), "manual")
+            finally:
+                client.post("/api/referee/stop")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -20,7 +20,7 @@ from typing import Optional, Sequence
 import cv2
 import numpy as np
 
-from src.referee.types import CarColorProfile, TrackProfile
+from src.referee.types import CarColorProfile, LineGate, TrackProfile
 
 
 def compute_padded_homography(
@@ -321,6 +321,379 @@ def sample_sticker_color(
         v_max=255,
         display_bgr=display_bgr,
     )
+
+
+def _zhang_suen_thinning(binary_01: np.ndarray, max_iters: int = 80) -> np.ndarray:
+    """Fast vectorized Zhang-Suen topological thinning on a 0/1 uint8 image."""
+    img = (binary_01 > 0).astype(np.uint8)
+    for _ in range(max_iters):
+        changed = False
+        for step in (0, 1):
+            p2 = img[:-2, 1:-1]
+            p3 = img[:-2, 2:]
+            p4 = img[1:-1, 2:]
+            p5 = img[2:, 2:]
+            p6 = img[2:, 1:-1]
+            p7 = img[2:, :-2]
+            p8 = img[1:-1, :-2]
+            p9 = img[:-2, :-2]
+            p1 = img[1:-1, 1:-1]
+
+            neighbors = p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9
+            transitions = (
+                ((p2 == 0) & (p3 == 1)).astype(np.uint8)
+                + ((p3 == 0) & (p4 == 1)).astype(np.uint8)
+                + ((p4 == 0) & (p5 == 1)).astype(np.uint8)
+                + ((p5 == 0) & (p6 == 1)).astype(np.uint8)
+                + ((p6 == 0) & (p7 == 1)).astype(np.uint8)
+                + ((p7 == 0) & (p8 == 1)).astype(np.uint8)
+                + ((p8 == 0) & (p9 == 1)).astype(np.uint8)
+                + ((p9 == 0) & (p2 == 1)).astype(np.uint8)
+            )
+
+            if step == 0:
+                cond = (p1 == 1) & (neighbors >= 2) & (neighbors <= 6) & (transitions == 1) & ((p2 * p4 * p6) == 0) & ((p4 * p6 * p8) == 0)
+            else:
+                cond = (p1 == 1) & (neighbors >= 2) & (neighbors <= 6) & (transitions == 1) & ((p2 * p4 * p8) == 0) & ((p2 * p6 * p8) == 0)
+
+            if np.any(cond):
+                img[1:-1, 1:-1][cond] = 0
+                changed = True
+        if not changed:
+            break
+    return img
+
+
+def _prune_skeleton_spurs(skel_01: np.ndarray, max_iters: int = 250) -> np.ndarray:
+    """Iteratively remove all dead-end skeleton pixels (degree <= 1) until only closed cycles remain."""
+    img = (skel_01 > 0).astype(np.uint8)
+    kernel = np.array([[1, 1, 1], [1, 0, 1], [1, 1, 1]], dtype=np.uint8)
+    for _ in range(max_iters):
+        deg = cv2.filter2D(img, ddepth=cv2.CV_8U, kernel=kernel, borderType=cv2.BORDER_CONSTANT)
+        endpoints = (img == 1) & (deg <= 1)
+        if not np.any(endpoints):
+            break
+        img[endpoints] = 0
+    return img
+
+
+def extract_ordered_centerline(
+    track_mask: np.ndarray,
+    num_waypoints: int = 200,
+) -> tuple[list[tuple[float, float]], float]:
+    """Extract an ordered, spur-pruned, cyclically smoothed closed-loop centerline.
+
+    Returns (waypoints, mean_road_half_width_px). If the mask does not contain a
+    valid closed loop, degrades gracefully by returning ([], 0.0).
+    """
+    if track_mask is None or int(cv2.countNonZero(track_mask)) < 400:
+        return [], 0.0
+
+    h, w = track_mask.shape[:2]
+    binary = (track_mask > 0).astype(np.uint8) * 255
+
+    # 1. Fill small internal holes / brush specks before thinning so no false mini-cycles form
+    binary = cv2.morphologyEx(
+        binary,
+        cv2.MORPH_CLOSE,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)),
+    )
+    inv = cv2.bitwise_not(binary)
+    n_h, h_lbls, h_stats, _ = cv2.connectedComponentsWithStats(inv, connectivity=8)
+    for lbl in range(1, n_h):
+        area = int(h_stats[lbl, cv2.CC_STAT_AREA])
+        x0, y0 = int(h_stats[lbl, cv2.CC_STAT_LEFT]), int(h_stats[lbl, cv2.CC_STAT_TOP])
+        bw, bh = int(h_stats[lbl, cv2.CC_STAT_WIDTH]), int(h_stats[lbl, cv2.CC_STAT_HEIGHT])
+        touches_edge = (x0 == 0) or (y0 == 0) or (x0 + bw >= w) or (y0 + bh >= h)
+        if not touches_edge and area <= 450:
+            binary[h_lbls == lbl] = 255
+
+    # Distance transform for road half-width estimation
+    dist_full = cv2.distanceTransform(binary, cv2.DIST_L2, 5)
+
+    # 2. Downscale 2x for fast (<15 ms) Zhang-Suen thinning + spur pruning
+    scale = 2.0
+    small_w, small_h = max(32, int(round(w / scale))), max(32, int(round(h / scale)))
+    small = cv2.resize(binary, (small_w, small_h), interpolation=cv2.INTER_NEAREST)
+    skel = _zhang_suen_thinning((small > 0).astype(np.uint8))
+    pruned = _prune_skeleton_spurs(skel)
+
+    # 3. Pick the longest closed cycle component
+    num_cc, cc_lbls, cc_stats, _ = cv2.connectedComponentsWithStats(pruned, connectivity=8)
+    best_lbl = 0
+    best_count = 0
+    for lbl in range(1, num_cc):
+        cnt = int(cc_stats[lbl, cv2.CC_STAT_AREA])
+        if cnt > best_count:
+            best_count = cnt
+            best_lbl = lbl
+
+    if best_lbl == 0 or best_count < 40:
+        return [], 0.0
+
+    ys, xs = np.where(cc_lbls == best_lbl)
+    pts_set = set(zip(xs.tolist(), ys.tolist()))
+
+    # 4. Walk the closed loop in order using 8-neighbor traversal
+    start = min(pts_set)  # deterministic top-left-most pixel
+    ordered: list[tuple[int, int]] = [start]
+    visited = {start}
+    nbr_offsets = [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)]
+
+    curr = start
+    while True:
+        cx, cy = curr
+        next_pt: Optional[tuple[int, int]] = None
+        for dx, dy in nbr_offsets:
+            cand = (cx + dx, cy + dy)
+            if cand in pts_set and cand not in visited:
+                next_pt = cand
+                break
+        if next_pt is None:
+            break
+        ordered.append(next_pt)
+        visited.add(next_pt)
+        curr = next_pt
+
+    if len(ordered) < 35:
+        return [], 0.0
+
+    # Verify it forms a true closed loop (end connects back near start)
+    close_dist = math.hypot(ordered[-1][0] - ordered[0][0], ordered[-1][1] - ordered[0][1])
+    if close_dist > 8.0:
+        return [], 0.0
+
+    # 5. Scale back to full top-down coordinates & resample evenly by arc length
+    pts = np.array(ordered, dtype=np.float32) * float(scale)
+    closed_pts = np.vstack([pts, pts[0:1]])
+    seg_lens = np.linalg.norm(np.diff(closed_pts, axis=0), axis=1)
+    cum_len = np.concatenate([[0.0], np.cumsum(seg_lens)])
+    total_len = float(cum_len[-1])
+    if total_len < 120.0:
+        return [], 0.0
+
+    n_out = max(40, int(num_waypoints))
+    sample_s = np.linspace(0.0, total_len, n_out, endpoint=False)
+    rx = np.interp(sample_s, cum_len, closed_pts[:, 0])
+    ry = np.interp(sample_s, cum_len, closed_pts[:, 1])
+
+    # 6. Cyclic moving-average smoothing (2 passes, window=7) for smooth tangents
+    win = 7
+    half = win // 2
+    for _ in range(2):
+        rx_pad = np.concatenate([rx[-half:], rx, rx[:half]])
+        ry_pad = np.concatenate([ry[-half:], ry, ry[:half]])
+        kernel = np.ones(win, dtype=np.float32) / float(win)
+        rx = np.convolve(rx_pad, kernel, mode="valid")
+        ry = np.convolve(ry_pad, kernel, mode="valid")
+
+    waypoints = [(float(x), float(y)) for x, y in zip(rx, ry)]
+
+    # Estimate mean road half-width from distance transform along centerline
+    sample_xs = np.clip(np.round(rx).astype(int), 0, w - 1)
+    sample_ys = np.clip(np.round(ry).astype(int), 0, h - 1)
+    half_widths = dist_full[sample_ys, sample_xs]
+    valid_hw = half_widths[half_widths > 2.0]
+    mean_hw = float(np.median(valid_hw)) if len(valid_hw) > 0 else 28.0
+
+    return waypoints, mean_hw
+
+
+def auto_place_sectors_from_finish(
+    centerline_waypoints: Sequence[tuple[float, float]],
+    finish_gate: LineGate,
+    track_mask: Optional[np.ndarray],
+    parallax_margin_px: int = 10,
+    min_half_len_px: float = 24.0,
+    max_half_len_px: float = 52.0,
+) -> list[LineGate]:
+    """Auto-place S1, S2, S3 evenly along the closed centerline from a Shared Finish Line.
+
+    Snaps the finish line midpoint to the nearest centerline waypoint, places
+    S1/S2/S3 at 25%/50%/75% of the loop, computes tangents over a smoothed
+    waypoint window, and clamps gate half-lengths to local road width + parallax
+    so gates never protrude into adjacent track lanes on tight hairpins.
+    """
+    n = len(centerline_waypoints)
+    if n < 12:
+        return []
+
+    pts = np.array(centerline_waypoints, dtype=np.float32)
+    mid_x = 0.5 * (finish_gate.p1[0] + finish_gate.p2[0])
+    mid_y = 0.5 * (finish_gate.p1[1] + finish_gate.p2[1])
+    dists = np.hypot(pts[:, 0] - mid_x, pts[:, 1] - mid_y)
+    i0 = int(np.argmin(dists))
+
+    def _probe_side(cx: float, cy: float, nx: float, ny: float, sign: float) -> float:
+        if track_mask is None:
+            return float(np.clip(34.0, min_half_len_px, max_half_len_px))
+        h, w = track_mask.shape[:2]
+        road_dist = 0.0
+        for step in range(1, int(max_half_len_px) + 1):
+            sx = int(round(cx + sign * nx * step))
+            sy = int(round(cy + sign * ny * step))
+            if sx < 0 or sx >= w or sy < 0 or sy >= h:
+                break
+            if track_mask[sy, sx] > 0:
+                road_dist = float(step)
+            elif road_dist > 0.0:
+                break
+        extended = road_dist + float(parallax_margin_px) + 4.0
+        return float(np.clip(extended, min_half_len_px, max_half_len_px))
+
+    gates: list[LineGate] = []
+    win = max(2, min(5, n // 30))
+    for s_idx, frac in enumerate((0.25, 0.50, 0.75), start=1):
+        idx = (i0 + int(round(frac * n))) % n
+        cx, cy = float(pts[idx, 0]), float(pts[idx, 1])
+
+        p_prev = pts[(idx - win) % n]
+        p_next = pts[(idx + win) % n]
+        tx = float(p_next[0] - p_prev[0])
+        ty = float(p_next[1] - p_prev[1])
+        tnorm = max(1e-6, math.hypot(tx, ty))
+        nx, ny = -ty / tnorm, tx / tnorm
+
+        d_neg = _probe_side(cx, cy, nx, ny, -1.0)
+        d_pos = _probe_side(cx, cy, nx, ny, +1.0)
+        p1 = (cx - nx * d_neg, cy - ny * d_neg)
+        p2 = (cx + nx * d_pos, cy + ny * d_pos)
+        gates.append(LineGate(p1=p1, p2=p2, label=f"S{s_idx}"))
+
+    return gates
+
+
+def detect_aruco_corners(
+    frame_bgr: np.ndarray,
+) -> tuple[Optional[list[tuple[float, float]]], list[int], list[int]]:
+    """Detect 4 mat corner ArUco markers (DICT_4X4_50, IDs 0=TL, 1=TR, 2=BR, 3=BL).
+
+    Uses exact marker centers (invariant to paper sticker rotation on the mat).
+    Returns (ordered_corners_or_None, found_ids, missing_ids).
+    """
+    required = [0, 1, 2, 3]
+    aruco_dict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+    params = cv2.aruco.DetectorParameters()
+    detector = cv2.aruco.ArucoDetector(aruco_dict, params)
+
+    gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+    corners_list, ids, _ = detector.detectMarkers(gray)
+
+    centers: dict[int, tuple[float, float]] = {}
+    if ids is not None and len(ids) > 0:
+        for pts, mid_arr in zip(corners_list, ids.flatten()):
+            mid = int(mid_arr)
+            if mid in required:
+                c = pts[0].mean(axis=0)
+                centers[mid] = (float(c[0]), float(c[1]))
+
+    found = [i for i in required if i in centers]
+    missing = [i for i in required if i not in centers]
+    if missing:
+        return None, found, missing
+
+    return [centers[0], centers[1], centers[2], centers[3]], found, []
+
+
+def auto_detect_track_mask(bg_topdown_bgr: np.ndarray) -> Optional[np.ndarray]:
+    """Automatically detect a closed white/light track loop bounded by dark continuous borders.
+
+    Uses Black Top-Hat to separate long continuous border walls from short internal
+    dashed centerline markings, then selects the closed interior region containing
+    the strongest internal dash support. Returns None if no reliable loop is found
+    (so callers can preserve any existing manual mask).
+    """
+    if bg_topdown_bgr is None or bg_topdown_bgr.size == 0:
+        return None
+
+    h, w = bg_topdown_bgr.shape[:2]
+    total_area = float(h * w)
+
+    gray = cv2.cvtColor(bg_topdown_bgr, cv2.COLOR_BGR2GRAY)
+    local_bg = cv2.morphologyEx(
+        gray,
+        cv2.MORPH_CLOSE,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19)),
+    )
+    dark = cv2.subtract(local_bg, gray)
+    raw_dark = (dark >= 14).astype(np.uint8) * 255
+    raw_dark = cv2.morphologyEx(
+        raw_dark,
+        cv2.MORPH_CLOSE,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
+    )
+
+    # Separate long continuous border walls from short centerline dashes
+    n_cc, cc_lbls, cc_stats, _ = cv2.connectedComponentsWithStats(raw_dark, connectivity=8)
+    borders = np.zeros_like(raw_dark)
+    dashes = np.zeros_like(raw_dark)
+    for lbl in range(1, n_cc):
+        bw = int(cc_stats[lbl, cv2.CC_STAT_WIDTH])
+        bh = int(cc_stats[lbl, cv2.CC_STAT_HEIGHT])
+        area = int(cc_stats[lbl, cv2.CC_STAT_AREA])
+        max_dim = max(bw, bh)
+        if max_dim >= 40 or area >= 220:
+            borders[cc_lbls == lbl] = 255
+        elif 4 <= max_dim <= 34 and 6 <= area <= 180:
+            dashes[cc_lbls == lbl] = 255
+
+    if int(cv2.countNonZero(borders)) < 200:
+        return None
+
+    # Seal small glare/fade gaps along continuous borders
+    borders_sealed = cv2.morphologyEx(
+        borders,
+        cv2.MORPH_CLOSE,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)),
+    )
+    free = cv2.bitwise_not(borders_sealed)
+    n_reg, reg_lbls, reg_stats, _ = cv2.connectedComponentsWithStats(free, connectivity=4)
+
+    best_mask: Optional[np.ndarray] = None
+    best_score = 0.0
+
+    for lbl in range(1, n_reg):
+        area = int(reg_stats[lbl, cv2.CC_STAT_AREA])
+        area_frac = area / total_area
+        if area_frac < 0.06 or area_frac > 0.65:
+            continue
+        x0 = int(reg_stats[lbl, cv2.CC_STAT_LEFT])
+        y0 = int(reg_stats[lbl, cv2.CC_STAT_TOP])
+        bw = int(reg_stats[lbl, cv2.CC_STAT_WIDTH])
+        bh = int(reg_stats[lbl, cv2.CC_STAT_HEIGHT])
+        if x0 == 0 or y0 == 0 or (x0 + bw) >= w or (y0 + bh) >= h:
+            continue
+
+        cand = (reg_lbls == lbl).astype(np.uint8) * 255
+        # Verify region is bright/road-like and contains internal dashed markings
+        mean_l = float(cv2.mean(gray, mask=cand)[0])
+        if mean_l < 110.0:
+            continue
+        dash_overlap = cv2.bitwise_and(dashes, cand)
+        n_dash_blobs, _ = cv2.connectedComponents(dash_overlap, connectivity=8)
+        dash_count = max(0, n_dash_blobs - 1)
+        if dash_count < 4:
+            continue
+
+        score = float(dash_count) * 100.0 + float(area) * 0.01
+        if score > best_score:
+            best_score = score
+            best_mask = cand
+
+    if best_mask is None:
+        return None
+
+    # Fill tiny internal dash holes cleanly
+    inv = cv2.bitwise_not(best_mask)
+    n_h, h_lbls, h_stats, _ = cv2.connectedComponentsWithStats(inv, connectivity=8)
+    for lbl in range(1, n_h):
+        h_area = int(h_stats[lbl, cv2.CC_STAT_AREA])
+        x0, y0 = int(h_stats[lbl, cv2.CC_STAT_LEFT]), int(h_stats[lbl, cv2.CC_STAT_TOP])
+        bw, bh = int(h_stats[lbl, cv2.CC_STAT_WIDTH]), int(h_stats[lbl, cv2.CC_STAT_HEIGHT])
+        if h_area <= 500 and x0 > 0 and y0 > 0 and (x0 + bw) < w and (y0 + bh) < h:
+            best_mask[h_lbls == lbl] = 255
+
+    return best_mask
 
 
 def save_profile(

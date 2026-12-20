@@ -20,7 +20,7 @@ from typing import Optional
 
 import numpy as np
 
-from src.referee.types import CarDetection, CarRaceTelemetry, LineGate, RefereeConfig
+from src.referee.types import CarDetection, CarRaceTelemetry, FoulEvent, LineGate, RefereeConfig
 
 
 def _cross2d(ax: float, ay: float, bx: float, by: float) -> float:
@@ -134,7 +134,7 @@ class RaceEngine:
         self.shared_finish_line: Optional[LineGate] = None
         self._track_mask: Optional[np.ndarray] = None
 
-        self.race_state: str = "IDLE"  # "IDLE" | "RACING" | "FINISHED"
+        self.race_state: str = "IDLE"  # "IDLE" | "ARMED" | "RACING" | "FINISHED"
         self.t_race_start: Optional[float] = None
         self.race_elapsed_s: float = 0.0
         self.winner: Optional[str] = None
@@ -171,15 +171,21 @@ class RaceEngine:
         t_now: float,
         car_ids: list[str],
         initial_positions: Optional[dict[str, tuple[float, float]]] = None,
+        armed: bool = False,
     ) -> None:
-        """Start a new race with a unified t_race_start for all participating cars."""
+        """Start a new race (optionally ARMED until first forward Start/Finish crossing)."""
         self.reset()
-        self.race_state = "RACING"
-        self.t_race_start = float(t_now)
+        if armed:
+            self.race_state = "ARMED"
+            self.t_race_start = None
+        else:
+            self.race_state = "RACING"
+            self.t_race_start = float(t_now)
         self.race_elapsed_s = 0.0
 
+        active_ids = ["Car A"] if self.cfg.participant_mode == "solo" else list(car_ids)
         init_pos = initial_positions or {}
-        for cid in car_ids:
+        for cid in active_ids:
             tel = CarRaceTelemetry(car_id=cid, status="TRACKING" if cid in init_pos else "LOST")
             st = _CarRaceState(car_id=cid, telemetry=tel)
             if cid in init_pos:
@@ -313,7 +319,10 @@ class RaceEngine:
         if st.telemetry.best_lap_s is None or lap_time < st.telemetry.best_lap_s:
             st.telemetry.best_lap_s = round(lap_time, 4)
         st.telemetry.last_cross_t = t_cross
-        st.telemetry.total_race_s = round(t_cross - self.t_race_start, 4)
+        completed_elapsed_s = max(0.01, t_cross - self.t_race_start)
+        st.telemetry.total_race_s = round(completed_elapsed_s, 4)
+        # Stable LPM computed from completed laps only (zero inter-lap jitter)
+        st.telemetry.lpm = round(st.telemetry.laps / (completed_elapsed_s / 60.0), 2)
 
         # Consume armed state & reset sectors for next lap
         st.first_sector = None
@@ -342,6 +351,8 @@ class RaceEngine:
                 w = finishers[0]
                 self.winner = w.car_id
                 self.race_state = "FINISHED"
+                for st in self._cars.values():
+                    st.telemetry.final_lpm = st.telemetry.lpm
                 if len(finishers) >= 2:
                     gap = float(finishers[1].finish_time_s) - float(w.finish_time_s)  # type: ignore[arg-type]
                     self.win_gap_s = round(gap, 4)
@@ -361,6 +372,9 @@ class RaceEngine:
                     ),
                 )
                 self.race_state = "FINISHED"
+                dur_min = max(0.01, float(self.cfg.race_duration_s)) / 60.0
+                for st in self._cars.values():
+                    st.telemetry.final_lpm = round(st.telemetry.laps / dur_min, 2)
                 if ranked:
                     w = ranked[0]
                     self.winner = w.car_id
@@ -377,8 +391,16 @@ class RaceEngine:
         """Advance race logic for one frame and return updated per-car telemetry."""
         if self.race_state == "RACING" and self.t_race_start is not None:
             self.race_elapsed_s = max(0.0, float(t_now) - self.t_race_start)
+        elif self.race_state == "ARMED":
+            self.race_elapsed_s = 0.0
+
+        # Prune Car B if switched to solo mode
+        if self.cfg.participant_mode == "solo" and len(self._cars) > 1:
+            self._cars = {k: v for k, v in self._cars.items() if k == "Car A"}
 
         for cid, det in detections.items():
+            if self.cfg.participant_mode == "solo" and cid != "Car A":
+                continue
             st = self._ensure_car(cid)
             tel = st.telemetry
 
@@ -393,14 +415,100 @@ class RaceEngine:
             else:
                 tel.status = "COASTING"
 
-            if self.race_state != "RACING":
+            if self.race_state not in ("ARMED", "RACING"):
                 if not det.lost:
                     st.prev_xy = (det.x, det.y)
                     st.prev_t = float(t_now)
                 continue
 
+            if self.race_state == "ARMED":
+                if det.lost:
+                    continue
+                curr_xy = (det.x, det.y)
+                if self.cfg.race_mode == "shared" and self.shared_finish_line is not None:
+                    st.finish_gate = self.shared_finish_line
+                    if st.prev_xy is not None and st.prev_t is not None:
+                        gate = st.finish_gate
+                        alpha = segment_intersection_alpha(st.prev_xy, curr_xy, gate.p1, gate.p2)
+                        if alpha is not None:
+                            dx = curr_xy[0] - st.prev_xy[0]
+                            dy = curr_xy[1] - st.prev_xy[1]
+                            gx = gate.p2[0] - gate.p1[0]
+                            gy = gate.p2[1] - gate.p1[1]
+                            glen = math.hypot(gx, gy)
+                            if glen >= 1e-6 and math.hypot(dx, dy) > 1e-6:
+                                nx, ny = -gy / glen, gx / glen
+                                if dx * nx + dy * ny < 0.0:
+                                    nx, ny = -nx, -ny
+                                st.finish_normal = (nx, ny)
+                                for other in self._cars.values():
+                                    if other.finish_normal is None:
+                                        other.finish_normal = (nx, ny)
+                                d_prev = (st.prev_xy[0] - gate.p1[0]) * nx + (st.prev_xy[1] - gate.p1[1]) * ny
+                                d_curr = (curr_xy[0] - gate.p1[0]) * nx + (curr_xy[1] - gate.p1[1]) * ny
+                                denom = d_curr - d_prev
+                                sub_alpha = (
+                                    float(np.clip(-d_prev / denom, 0.0, 1.0)) if abs(denom) > 1e-9 else alpha
+                                )
+                                t_cross = st.prev_t + sub_alpha * (float(t_now) - st.prev_t)
+                                self.race_state = "RACING"
+                                self.t_race_start = t_cross
+                                self.race_elapsed_s = max(0.0, float(t_now) - t_cross)
+                                tel.last_cross_t = t_cross
+                                tel.total_race_s = round(self.race_elapsed_s, 3)
+                                st.first_sector = None
+                                st.last_sector = None
+                                st.cyclic_dir = None
+                                st.sectors_visited = 0
+                                st.lap_armed = False
+                                tel.sectors_visited = 0
+                                tel.lap_armed = False
+                elif self.cfg.race_mode == "pursuit":
+                    if st.start_p0 is None:
+                        st.start_p0 = curr_xy
+                    else:
+                        v_init = (curr_xy[0] - st.start_p0[0], curr_xy[1] - st.start_p0[1])
+                        if math.hypot(v_init[0], v_init[1]) >= self.cfg.per_car_init_move_px:
+                            gate, normal = build_personal_finish_line(
+                                p0=curr_xy,
+                                v_init=v_init,
+                                track_mask=self._track_mask,
+                                parallax_margin_px=self.cfg.parallax_margin_px,
+                                min_half_len_px=self.cfg.personal_line_min_half_len_px,
+                                max_half_len_px=self.cfg.personal_line_max_half_len_px,
+                                label=f"{cid} Finish",
+                            )
+                            st.finish_gate = gate
+                            st.finish_normal = normal
+                            tel.personal_line = [
+                                [round(gate.p1[0], 1), round(gate.p1[1], 1)],
+                                [round(gate.p2[0], 1), round(gate.p2[1], 1)],
+                            ]
+                            self.race_state = "RACING"
+                            self.t_race_start = float(t_now)
+                            self.race_elapsed_s = 0.0
+                            tel.last_cross_t = float(t_now)
+                            tel.total_race_s = 0.0
+                st.prev_xy = curr_xy
+                st.prev_t = float(t_now)
+                continue
+
             if det.off_track_event:
                 tel.fouls += 1
+                tel.foul_events.append(
+                    FoulEvent(
+                        car_id=cid,
+                        foul_type="off_track",
+                        race_elapsed_s=self.race_elapsed_s,
+                        value=det.off_track_pct,
+                        penalty_s=0.0,
+                    ).to_dict()
+                )
+            elif det.is_off_track and tel.foul_events:
+                # Track peak off_track_pct during the active excursion
+                last_ev = tel.foul_events[-1]
+                if last_ev.get("foul_type") == "off_track":
+                    last_ev["value"] = round(max(float(last_ev.get("value", 0.0)), det.off_track_pct), 3)
 
             if det.lost:
                 continue

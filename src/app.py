@@ -1192,7 +1192,25 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       aspect-ratio: 16 / 9;
       cursor: crosshair;
     }
-    .ref-stage img { width: 100%; height: 100%; object-fit: contain; display: block; user-select: none; }
+    .ref-stage img { width: 100%; height: 100%; object-fit: contain; display: none; user-select: none; }
+    .ref-stage img.live { display: block; }
+    .ref-offline {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      background: radial-gradient(circle at center, #141b27 0%, #0a0e16 100%);
+      color: var(--muted);
+      font-size: 0.84rem;
+      text-align: center;
+      padding: 16px;
+      pointer-events: none;
+    }
+    .ref-offline.hidden { display: none; }
+    .ref-offline strong { color: var(--text); font-size: 0.94rem; }
     .ref-hint {
       position: absolute;
       bottom: 6px;
@@ -1257,7 +1275,23 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     .ref-btn.primary { background: var(--primary); border-color: var(--primary); color: #fff; }
     .ref-btn.accent { background: var(--accent); border-color: var(--accent); color: #08120e; }
     .ref-btn.danger { background: var(--danger); border-color: var(--danger); color: #fff; }
+    .ref-btn.mode-applied { background: rgba(59, 130, 246, 0.28); border-color: var(--primary); color: #bfdbfe; box-shadow: 0 0 0 1px rgba(59,130,246,0.45); }
+    .ref-btn.mode-running { background: rgba(245, 158, 11, 0.22); border-color: var(--warn); color: #fde68a; }
+    .ref-btn.mode-warn { background: rgba(239, 68, 68, 0.22); border-color: var(--danger); color: #fecaca; }
     .ref-btn.active-tool { outline: 2px solid var(--warn); background: #2d2616; color: #fde68a; }
+    .ref-cal-feedback {
+      font-size: 0.71rem;
+      padding: 4px 7px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: #101622;
+      color: var(--muted);
+      line-height: 1.25;
+      min-height: 22px;
+    }
+    .ref-cal-feedback.ok { border-color: var(--accent); color: #a7f3d0; background: rgba(16, 185, 129, 0.12); }
+    .ref-cal-feedback.warn { border-color: var(--warn); color: #fde68a; background: rgba(245, 158, 11, 0.14); }
+    .ref-cal-feedback.info { border-color: var(--primary); color: #bfdbfe; background: rgba(59, 130, 246, 0.14); }
     .ref-car-card {
       background: #111722;
       border: 1px solid var(--border);
@@ -1462,9 +1496,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <div id="tab-referee" class="panel">
     <div class="ref-grid">
       <div class="ref-stage" id="refStage" onclick="onRefCanvasClick(event)" onmousedown="onRefMouseDown(event)" onmousemove="onRefMouseMove(event)" onmouseup="onRefMouseUp()" onmouseleave="onRefMouseUp()">
-        <img id="refVideo" alt="Overhead Referee Stream" />
+        <div id="refOfflineOverlay" class="ref-offline">
+          <strong>Overhead Smart Referee — Offline</strong>
+          <span>Select Synthetic Sim, USB Webcam, or click ⬆ Video to begin</span>
+        </div>
+        <img id="refVideo" alt="" />
         <div class="ref-hint">
-          <span id="refToolHint">Mode: Passive Monitor (Click Start Worker to begin)</span>
+          <span id="refToolHint">Mode: Passive Monitor (Click Start to begin)</span>
           <span id="refPerfMeta">OFFLINE</span>
         </div>
       </div>
@@ -1482,14 +1520,20 @@ DASHBOARD_HTML = """<!DOCTYPE html>
               <option value="usb:0">USB Webcam 0</option>
               <option value="usb:1">USB Webcam 1</option>
             </select>
-            <button class="ref-btn primary" onclick="refStartWorker()">Start</button>
-            <button class="ref-btn danger" onclick="refStopWorker()">Stop</button>
+            <button class="ref-btn primary" style="flex:0 0 auto;" onclick="refStartWorker()">Start</button>
+            <button class="ref-btn danger" style="flex:0 0 auto;" onclick="refStopWorker()">Stop</button>
+            <button class="ref-btn" style="flex:0 0 auto;" onclick="document.getElementById('refVideoUploadInput').click()" title="Upload overhead video (starts PAUSED on Frame 0)">⬆ Video</button>
+            <input id="refVideoUploadInput" type="file" accept=".mp4,.avi,.mov,.mkv,video/*" style="display:none;" onchange="refUploadVideo(this)" />
           </div>
 
           <div class="ref-row">
+            <select id="refParticipantMode" class="ref-select" onchange="refApplyConfig()">
+              <option value="head_to_head">H2H (2 Cars)</option>
+              <option value="solo">Solo (1 Car)</option>
+            </select>
             <select id="refRaceMode" class="ref-select" onchange="refApplyConfig()">
-              <option value="pursuit">Pursuit (Per-Car Start)</option>
-              <option value="shared">Shared Finish Line</option>
+              <option value="shared">Shared Line</option>
+              <option value="pursuit">Pursuit</option>
             </select>
             <select id="refWinRule" class="ref-select" onchange="refApplyConfig()">
               <option value="laps:3">3 Laps</option>
@@ -1499,41 +1543,67 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           </div>
 
           <div class="ref-row">
-            <button class="ref-btn accent" onclick="refPost('/api/referee/race/start', {})">Start Race</button>
+            <button class="ref-btn accent" onclick="refStartRace()">Start Race</button>
             <button class="ref-btn" onclick="refPost('/api/referee/race/reset', {})">Reset</button>
+            <label style="flex:0 0 auto; display:flex; align-items:center; gap:4px; font-size:0.73rem; color:var(--muted); cursor:pointer;">
+              <input id="chkRecordRace" type="checkbox" checked onchange="refApplyConfig()" />
+              Rec MP4
+            </label>
           </div>
 
-          <div id="refVideoCtrls" class="ref-row" style="display:none;">
-            <button id="btnRefPause" class="ref-btn" onclick="refPost('/api/referee/video_control', {command:'toggle_pause'})">⏸ Pause Video</button>
-            <button class="ref-btn" onclick="refPost('/api/referee/video_control', {command:'restart'})">⏮ Restart 0s</button>
+          <div id="refVideoCtrls" style="display:none; flex-direction:column; gap:4px; background:#101622; border:1px solid var(--border); border-radius:6px; padding:5px 7px;">
+            <div class="ref-row">
+              <button id="btnRefPause" class="ref-btn" onclick="refPost('/api/referee/video_control', {command:'toggle_pause'})">▶ Play</button>
+              <button class="ref-btn" style="flex:0 0 auto;" onclick="refPost('/api/referee/video_control', {command:'restart'})">⏮ 0s</button>
+              <span id="refVideoFrameLbl" style="flex:0 0 auto; font-size:0.71rem; color:var(--muted); font-variant-numeric:tabular-nums;">0/0</span>
+            </div>
+            <input id="refVideoSeek" type="range" min="0" max="1" value="0" style="width:100%; accent-color:var(--primary);" oninput="refOnVideoSeekInput(this.value)" onchange="refOnVideoSeekCommit(this.value)" />
           </div>
 
           <div id="refWinnerBanner" class="ref-winner"></div>
           <div id="refScoreboard" style="display:flex; flex-direction:column; gap:6px;">
             <div class="ref-car-card"><div class="ref-car-title">Waiting for Referee...</div><div class="ref-car-meta">IDLE</div></div>
           </div>
-          <div id="refStatusMsg" style="font-size:0.72rem; color:var(--muted);"></div>
+          <div id="refExportBadge" style="display:none; align-items:center; justify-content:space-between; gap:6px; background:rgba(16,185,129,0.12); border:1px solid var(--accent); border-radius:6px; padding:5px 7px; font-size:0.71rem; color:var(--accent);"></div>
+          <div id="refStatusMsg" style="font-size:0.73rem; color:#cbd5e1; background:#101622; border:1px solid var(--border); border-radius:6px; padding:4px 7px; min-height:24px;"></div>
         </div>
 
         <div id="ref-sub-cal" class="ref-subpanel">
+          <div id="refReadinessBar" style="display:flex; flex-wrap:wrap; gap:4px; font-size:0.69rem; color:var(--muted);">
+            <span id="rdBg">● BG</span><span id="rd4c">● 4C</span><span id="rdMask">● Mask</span><span id="rdCl">● CL</span><span id="rdSec">● S1-3</span><span id="rdCol">● Col</span>
+          </div>
+          <div id="refCalFeedback" class="ref-cal-feedback">Calibration ready</div>
           <div class="ref-row">
-            <button class="ref-btn" onclick="refPost('/api/referee/capture_bg', {})">1. Capture BG</button>
-            <button id="toolCorners" class="ref-btn" onclick="setRefTool('corners')">2. 4 Corners</button>
+            <button class="ref-btn" onclick="refPost('/api/referee/capture_bg', {})">1. BG</button>
+            <button id="btnAutoCorners" class="ref-btn" onclick="refRunAuto('corners')">Auto 4C</button>
+            <button id="toolCorners" class="ref-btn" onclick="setRefTool('corners')">2. 4C</button>
           </div>
           <div class="ref-row">
-            <button id="toolWand" class="ref-btn" onclick="setRefTool('wand')">3. Magic Wand</button>
-            <button id="toolErase" class="ref-btn" onclick="setRefTool('erase')">🧹 Erase Mask</button>
-            <button id="toolPaint" class="ref-btn" onclick="setRefTool('paint')">🖌 Add Mask</button>
+            <button id="btnAutoMask" class="ref-btn" onclick="refRunAuto('mask')">Auto Mask</button>
+            <button id="toolWand" class="ref-btn" onclick="setRefTool('wand')">3. Wand</button>
+            <button id="toolErase" class="ref-btn" onclick="setRefTool('erase')">🧹</button>
+            <button id="toolPaint" class="ref-btn" onclick="setRefTool('paint')">🖌</button>
           </div>
           <div class="ref-row">
-            <button id="toolSectors" class="ref-btn" onclick="setRefTool('sectors')">4. 3 Sectors</button>
-            <button id="toolSampleA" class="ref-btn" onclick="setRefTool('sampleA')">5a. Sample A</button>
-            <button id="toolSampleB" class="ref-btn" onclick="setRefTool('sampleB')">5b. Sample B</button>
+            <button id="toolFinish" class="ref-btn" onclick="setRefTool('finish')">4a. Finish</button>
+            <button id="toolSectors" class="ref-btn" onclick="setRefTool('sectors')">4b. S1-3</button>
+            <button id="toolSampleA" class="ref-btn" onclick="setRefTool('sampleA')">5a. A</button>
+            <button id="toolSampleB" class="ref-btn" onclick="setRefTool('sampleB')">5b. B</button>
+          </div>
+          <div class="ref-row">
+            <select id="refClearStepSel" class="ref-select">
+              <option value="corners">Clear: 4 Corners</option>
+              <option value="mask">Clear: Track Mask</option>
+              <option value="sectors">Clear: Sectors</option>
+              <option value="shared_line">Clear: Finish Line</option>
+              <option value="colors">Clear: Car Colors</option>
+            </select>
+            <button class="ref-btn danger" style="flex:0 0 auto;" onclick="refClearStep()">Clear</button>
           </div>
 
-          <label style="display:flex; align-items:center; gap:6px; font-size:0.75rem; color:var(--muted); cursor:pointer;">
+          <label style="display:flex; align-items:center; gap:6px; font-size:0.73rem; color:var(--muted); cursor:pointer;">
             <input id="chkFgOnly" type="checkbox" onchange="refApplyConfig()" />
-            1-Car FG-Only Mode (for videos without roof stickers)
+            FG-Only Mode (no roof stickers)
           </label>
 
           <div class="ref-slider-row">
@@ -1684,6 +1754,148 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     let refBrushDown = false;
     let refLastBrushTs = 0;
     let refIsRunning = false;
+    let refDiscoveredCams = null;
+    let refSeekDragging = false;
+    let refLastExportId = null;
+    let refAutoBusy = { corners: false, mask: false };
+    let refAutoWarnTimer = { corners: null, mask: null };
+
+    function _setCalFeedback(text, level = '') {
+      const el = document.getElementById('refCalFeedback');
+      if (!el) return;
+      el.textContent = text;
+      el.className = 'ref-cal-feedback' + (level ? ' ' + level : '');
+    }
+
+    async function refDownloadExport() {
+      if (!refLastExportId) return;
+      const safeId = String(refLastExportId).split(/[\\/]/).pop();
+      const btn = document.getElementById('btnRefDownloadZip');
+      const msgEl = document.getElementById('refStatusMsg');
+      if (btn) btn.disabled = true;
+      try {
+        const res = await fetch(`/api/referee/exports/${encodeURIComponent(safeId)}/download`);
+        if (!res.ok) {
+          let detail = `HTTP ${res.status}`;
+          try {
+            const j = await res.json();
+            if (j && j.detail) detail += `: ${j.detail}`;
+          } catch (_) {}
+          if (msgEl) msgEl.textContent = `Download ZIP failed (${detail})`;
+          return;
+        }
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `${safeId}.zip`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1500);
+        if (msgEl) msgEl.textContent = `Downloaded ${safeId}.zip`;
+      } catch (e) {
+        if (msgEl) msgEl.textContent = `Download ZIP failed: ${e}`;
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    async function refRunAuto(kind) {
+      if (refAutoBusy[kind]) return;
+      // Clear any active manual tool highlight immediately
+      if (refTool !== 'none') setRefTool('none');
+      const isCorners = kind === 'corners';
+      const btn = document.getElementById(isCorners ? 'btnAutoCorners' : 'btnAutoMask');
+      const origLabel = isCorners ? 'Auto 4C' : 'Auto Mask';
+      refAutoBusy[kind] = true;
+      if (refAutoWarnTimer[kind]) {
+        clearTimeout(refAutoWarnTimer[kind]);
+        refAutoWarnTimer[kind] = null;
+      }
+      if (btn) {
+        btn.classList.remove('mode-warn', 'mode-applied');
+        btn.classList.add('mode-running');
+        btn.textContent = isCorners ? 'Auto 4C...' : 'Auto Mask...';
+      }
+      _setCalFeedback(isCorners ? 'Running Auto 4C (ArUco 0-3)...' : 'Running Auto Track Mask...', 'info');
+
+      try {
+        await refPost(isCorners ? '/api/referee/auto_corners' : '/api/referee/auto_mask', {});
+        // Give worker one loop tick (~350ms) to process and push updated status
+        await new Promise(r => setTimeout(r, 380));
+        const res = await fetch('/api/referee/status');
+        const st = await res.json();
+        const ok = isCorners ? (st.corners_mode === 'auto') : (st.mask_mode === 'auto');
+        if (btn) {
+          btn.classList.remove('mode-running');
+          btn.textContent = origLabel;
+          if (ok) {
+            btn.classList.add('mode-applied');
+          } else {
+            btn.classList.add('mode-warn');
+            refAutoWarnTimer[kind] = setTimeout(() => {
+              btn.classList.remove('mode-warn');
+            }, 3500);
+          }
+        }
+        if (ok) {
+          _setCalFeedback(
+            st.last_message || (isCorners ? 'Auto 4C active (ArUco 0-3)' : 'Auto Mask active'),
+            'ok'
+          );
+        } else {
+          _setCalFeedback(
+            st.last_message || (isCorners ? 'Auto 4C failed — use manual 2. 4C' : 'Auto Mask failed — use manual 3. Wand'),
+            'warn'
+          );
+        }
+      } catch (e) {
+        if (btn) {
+          btn.classList.remove('mode-running');
+          btn.textContent = origLabel;
+        }
+        _setCalFeedback(`${origLabel} request failed`, 'warn');
+      } finally {
+        refAutoBusy[kind] = false;
+        setTimeout(refreshRefereeStatus, 100);
+      }
+    }
+
+    function _setRefStreamVisible(live) {
+      const img = document.getElementById('refVideo');
+      const ov = document.getElementById('refOfflineOverlay');
+      if (img) {
+        img.classList.toggle('live', !!live);
+        if (live) {
+          if (activeTab === 'referee' && !img.src.includes('/referee/video_feed')) {
+            img.src = '/referee/video_feed?t=' + Date.now();
+          }
+        } else {
+          img.removeAttribute('src');
+        }
+      }
+      if (ov) ov.classList.toggle('hidden', !!live);
+    }
+
+    async function loadRefereeCameras() {
+      if (refDiscoveredCams !== null) return;
+      try {
+        const res = await fetch('/api/referee/cameras');
+        const data = await res.json();
+        refDiscoveredCams = data.cameras || [];
+      } catch (e) {
+        refDiscoveredCams = [
+          { index: 0, name: 'USB Webcam 0' },
+          { index: 1, name: 'USB Webcam 1' },
+        ];
+      }
+    }
+
+    function refClearStep() {
+      const step = document.getElementById('refClearStepSel').value;
+      if (step) refPost('/api/referee/clear_step', { step });
+    }
 
     function showTab(name, btn) {
       activeTab = name;
@@ -1692,18 +1904,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       document.getElementById('tab-' + name).classList.add('active');
       btn.classList.add('active');
       document.body.classList.toggle('referee-wide', name === 'referee');
-      const refImg = document.getElementById('refVideo');
-      if (refImg) {
-        if (name === 'referee') {
-          if (refIsRunning && !refImg.src.includes('/referee/video_feed')) {
-            refImg.src = '/referee/video_feed?t=' + Date.now();
-          }
-        } else {
-          refImg.removeAttribute('src');
-        }
-      }
       if (name === 'referee') {
-        refreshRefereeStatus();
+        _setRefStreamVisible(refIsRunning);
+        loadRefereeCameras().then(() => refreshRefereeStatus());
+      } else {
+        const refImg = document.getElementById('refVideo');
+        if (refImg) refImg.removeAttribute('src');
       }
     }
 
@@ -1735,28 +1941,75 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
     }
 
-    function refStartWorker() {
+    async function refStartWorker() {
       const src = document.getElementById('refSource').value;
-      const img = document.getElementById('refVideo');
       document.getElementById('refPerfMeta').textContent = 'CONNECTING...';
-      refPost('/api/referee/start', { source: src }).then(() => {
-        if (img && activeTab === 'referee' && !img.src.includes('/referee/video_feed')) {
-          img.src = '/referee/video_feed?t=' + Date.now();
-        }
-      });
+      await refPost('/api/referee/start', { source: src });
+      await refApplyConfig();
+      refIsRunning = true;
+      _setRefStreamVisible(true);
     }
 
     function refStopWorker() {
-      const img = document.getElementById('refVideo');
-      if (img) img.removeAttribute('src');
+      refIsRunning = false;
+      _setRefStreamVisible(false);
       refPost('/api/referee/stop', {});
+    }
+
+    async function refStartRace() {
+      if (!refIsRunning) {
+        await refStartWorker();
+      } else {
+        await refApplyConfig();
+      }
+      await refPost('/api/referee/race/start', {});
+    }
+
+    async function refUploadVideo(input) {
+      const file = input && input.files && input.files[0];
+      if (!file) return;
+      const msgEl = document.getElementById('refStatusMsg');
+      if (msgEl) msgEl.textContent = `Uploading ${file.name}...`;
+      const fd = new FormData();
+      fd.append('file', file);
+      try {
+        const res = await fetch('/api/referee/upload_video', { method: 'POST', body: fd });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          if (msgEl) msgEl.textContent = `Upload failed: ${data.detail || 'error'}`;
+        } else {
+          refIsRunning = true;
+          _setRefStreamVisible(true);
+          const srcSel = document.getElementById('refSource');
+          if (srcSel) {
+            srcSel.dataset.vids = '';
+          }
+          setTimeout(refreshRefereeStatus, 180);
+        }
+      } catch (e) {
+        if (msgEl) msgEl.textContent = 'Upload failed: network error';
+      } finally {
+        input.value = '';
+      }
+    }
+
+    function refOnVideoSeekInput(val) {
+      refSeekDragging = true;
+      const lbl = document.getElementById('refVideoFrameLbl');
+      const sl = document.getElementById('refVideoSeek');
+      if (lbl && sl) lbl.textContent = `${val}/${sl.max}`;
+    }
+
+    function refOnVideoSeekCommit(val) {
+      refSeekDragging = false;
+      refPost('/api/referee/video_seek', { frame: Number(val) });
     }
 
     function setRefTool(tool) {
       refTool = (refTool === tool) ? 'none' : tool;
       refPickedPts = [];
       refPickedGates = [];
-      ['toolCorners', 'toolWand', 'toolErase', 'toolPaint', 'toolSectors', 'toolSampleA', 'toolSampleB'].forEach(id => {
+      ['toolCorners', 'toolWand', 'toolErase', 'toolPaint', 'toolFinish', 'toolSectors', 'toolSampleA', 'toolSampleB'].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.classList.remove('active-tool');
       });
@@ -1765,6 +2018,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         wand: ['toolWand', 'Click inside the road surface to build Track Mask'],
         erase: ['toolErase', 'Click & drag to ERASE unwanted areas from Track Mask (click button again when done)'],
         paint: ['toolPaint', 'Click & drag to ADD areas to Track Mask (click button again when done)'],
+        finish: ['toolFinish', 'Click 2 points across the track to set Shared Finish Line (auto-places S1-S3)'],
         sectors: ['toolSectors', 'Click 2 points per sector gate (S1, S2, S3 = 6 clicks)'],
         sampleA: ['toolSampleA', 'Click directly on Car A roof sticker'],
         sampleB: ['toolSampleB', 'Click directly on Car B roof sticker'],
@@ -1773,9 +2027,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const el = document.getElementById(map[refTool][0]);
         if (el) el.classList.add('active-tool');
         document.getElementById('refToolHint').textContent = map[refTool][1];
+        _setCalFeedback(map[refTool][1], 'info');
         if (refTool === 'corners') {
+          const bAuto = document.getElementById('btnAutoCorners');
+          if (bAuto) bAuto.classList.remove('mode-applied', 'mode-warn');
           refPost('/api/referee/view_mode', { view_mode: 'raw' });
         } else {
+          if (refTool === 'wand' || refTool === 'erase' || refTool === 'paint') {
+            const bMask = document.getElementById('btnAutoMask');
+            if (bMask) bMask.classList.remove('mode-applied', 'mode-warn');
+          }
           refPost('/api/referee/view_mode', { view_mode: 'topdown' });
         }
       } else {
@@ -1816,7 +2077,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     function onRefMouseUp() {
-      refBrushDown = false;
+      if (refBrushDown) {
+        refBrushDown = false;
+        refPost('/api/referee/recompute_centerline', {});
+      }
     }
 
     function onRefCanvasClick(ev) {
@@ -1836,6 +2100,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       } else if (refTool === 'wand') {
         refPost('/api/referee/mask/magic_wand', { x, y, tolerance: 28.0 });
         setRefTool('none');
+      } else if (refTool === 'finish') {
+        refPickedPts.push([x, y]);
+        document.getElementById('refToolHint').textContent = `Finish line points: ${refPickedPts.length}/2`;
+        if (refPickedPts.length === 2) {
+          refPost('/api/referee/shared_line', {
+            gate: { p1: refPickedPts[0], p2: refPickedPts[1], label: 'Finish' },
+            auto_sectors: true,
+          });
+          setRefTool('none');
+        }
       } else if (refTool === 'sectors') {
         refPickedPts.push([x, y]);
         if (refPickedPts.length === 2) {
@@ -1867,10 +2141,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       document.getElementById('valDebounce').textContent = String(debounce);
       document.getElementById('valHueTol').textContent = String(hTol);
 
+      const participantMode = document.getElementById('refParticipantMode').value;
       const raceMode = document.getElementById('refRaceMode').value;
       const [winCond, winVal] = document.getElementById('refWinRule').value.split(':');
       const fgOnlyEl = document.getElementById('chkFgOnly');
+      const recEl = document.getElementById('chkRecordRace');
+      const toolB = document.getElementById('toolSampleB');
+      if (toolB) toolB.style.display = participantMode === 'solo' ? 'none' : '';
       const cfg = {
+        participant_mode: participantMode,
         race_mode: raceMode,
         win_condition: winCond,
         target_laps: winCond === 'laps' ? Number(winVal) : 3,
@@ -1879,9 +2158,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         parallax_margin_px: parallax,
         off_track_debounce_frames: debounce,
         fg_only_single_car: fgOnlyEl ? fgOnlyEl.checked : false,
+        record_race: recEl ? recEl.checked : true,
         h_tol: hTol,
       };
-      refPost('/api/referee/config', { config: cfg });
+      return refPost('/api/referee/config', { config: cfg });
     }
 
     function refSaveProfile() {
@@ -1901,13 +2181,57 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const res = await fetch('/api/referee/status');
         const st = await res.json();
         refIsRunning = !!st.running;
+        _setRefStreamVisible(refIsRunning);
         const meta = document.getElementById('refPerfMeta');
+        const stateTag = st.race_state && st.race_state !== 'IDLE' ? ` | ${st.race_state}` : '';
         meta.textContent = st.running
-          ? `${st.source} | ${st.fps} FPS (${st.proc_ms}ms) | ${st.race_elapsed_s.toFixed(1)}s`
+          ? `${st.source} | ${st.fps} FPS (${st.proc_ms}ms) | ${st.race_elapsed_s.toFixed(1)}s${stateTag}`
           : 'OFFLINE';
 
         const msgEl = document.getElementById('refStatusMsg');
-        if (msgEl) msgEl.textContent = st.last_message || '';
+        if (msgEl) msgEl.textContent = st.last_message || 'Ready';
+
+        const expEl = document.getElementById('refExportBadge');
+        const cleanExportId = st.last_export_id
+          ? String(st.last_export_id).split(/[\\/]/).pop()
+          : null;
+        if (expEl && cleanExportId !== refLastExportId) {
+          refLastExportId = cleanExportId;
+          if (cleanExportId) {
+            expEl.innerHTML = `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">📁 ${cleanExportId}</span>` +
+              `<button id="btnRefDownloadZip" class="ref-btn accent" style="flex:0 0 auto;padding:4px 8px;" onclick="refDownloadExport()">⬇ Download ZIP</button>`;
+            expEl.style.display = 'flex';
+          } else {
+            expEl.innerHTML = '';
+            expEl.style.display = 'none';
+          }
+        }
+
+        // Mutually exclusive Auto vs Manual mode highlights (skip while Auto request is in-flight)
+        const btnAuto4c = document.getElementById('btnAutoCorners');
+        const btnMan4c = document.getElementById('toolCorners');
+        const btnAutoM = document.getElementById('btnAutoMask');
+        const btnManM = document.getElementById('toolWand');
+        if (!refAutoBusy.corners) {
+          if (btnAuto4c) btnAuto4c.classList.toggle('mode-applied', st.corners_mode === 'auto');
+          if (btnMan4c) btnMan4c.classList.toggle('mode-applied', st.corners_mode === 'manual');
+        }
+        if (!refAutoBusy.mask) {
+          if (btnAutoM) btnAutoM.classList.toggle('mode-applied', st.mask_mode === 'auto');
+          if (btnManM) btnManM.classList.toggle('mode-applied', st.mask_mode === 'manual');
+        }
+
+        // Update compact calibration readiness dots
+        const setDot = (id, ok) => {
+          const el = document.getElementById(id);
+          if (el) el.style.color = ok ? 'var(--accent)' : 'var(--muted)';
+        };
+        setDot('rdBg', !!st.has_bg);
+        setDot('rd4c', !!st.has_homography);
+        setDot('rdMask', !!st.has_mask);
+        setDot('rdCl', !!st.has_centerline);
+        setDot('rdSec', (st.sector_count || 0) >= 3);
+        setDot('rdCol', (st.sampled_cars || []).length > 0 || st.participant_mode === 'solo');
 
         const winEl = document.getElementById('refWinnerBanner');
         if (st.winner) {
@@ -1919,21 +2243,31 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
         const board = document.getElementById('refScoreboard');
         const cars = st.cars || {};
-        const ids = Object.keys(cars).sort();
+        const isSolo = (st.participant_mode || 'head_to_head') === 'solo';
+        const toolB = document.getElementById('toolSampleB');
+        if (toolB) toolB.style.display = isSolo ? 'none' : '';
+        const ids = Object.keys(cars).sort().filter(cid => !isSolo || cid === 'Car A');
         if (ids.length > 0) {
           board.innerHTML = ids.map(cid => {
             const c = cars[cid];
             const best = c.best_lap_s != null ? c.best_lap_s.toFixed(2) + 's' : '--';
             const last = c.last_lap_s != null ? c.last_lap_s.toFixed(2) + 's' : '--';
+            const lpmVal = c.final_lpm != null ? c.final_lpm : (c.lpm || 0);
+            const lpmTxt = Number(lpmVal).toFixed(2);
             const offPct = Math.round((c.off_track_pct || 0) * 100);
+            const evs = c.foul_events || [];
+            const lastFoul = evs.length ? evs[evs.length - 1] : null;
+            const foulSub = lastFoul
+              ? `Last: ${lastFoul.foul_type} @${Number(lastFoul.race_elapsed_s).toFixed(1)}s`
+              : `${c.status} (${offPct}% out)`;
             return `<div class="ref-car-card ${c.is_off_track ? 'offtrack' : ''}">
               <div>
-                <div class="ref-car-title">${cid} · Laps: ${c.laps}</div>
+                <div class="ref-car-title">${cid} · L${c.laps} · ${lpmTxt} LPM</div>
                 <div class="ref-car-meta">Last: ${last} | Best: ${best} | S:${c.sectors_visited}/3</div>
               </div>
               <div style="text-align:right">
                 <div style="font-weight:700; color:${c.fouls > 0 ? 'var(--danger)' : 'var(--accent)'}">Fouls: ${c.fouls}</div>
-                <div class="ref-car-meta">${c.status} (${offPct}% out)</div>
+                <div class="ref-car-meta">${foulSub}</div>
               </div>
             </div>`;
           }).join('');
@@ -1947,28 +2281,49 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             : '<option value="">(no saved profiles)</option>';
         }
 
-        // Populate recorded overhead videos in source dropdown
+        // Populate Synthetic, discovered USB cameras, and user-uploaded videos (no pre-loaded samples)
         const srcSel = document.getElementById('refSource');
         const vids = st.videos || [];
-        if (srcSel && srcSel.dataset.vids !== vids.join('|')) {
+        const cams = refDiscoveredCams || [
+          { index: 0, name: 'USB Webcam 0' },
+          { index: 1, name: 'USB Webcam 1' },
+        ];
+        const sig = cams.map(c => `${c.index}:${c.name}`).join(',') + '||' + vids.join('|');
+        if (srcSel && srcSel.dataset.vids !== sig) {
           const prevVal = srcSel.value;
-          srcSel.dataset.vids = vids.join('|');
-          let opts = '<option value="synthetic">Synthetic Overhead Sim</option>'
-            + '<option value="usb:0">USB Webcam 0</option>'
-            + '<option value="usb:1">USB Webcam 1</option>';
+          srcSel.dataset.vids = sig;
+          let opts = '<option value="synthetic">Synthetic Overhead Sim</option>';
+          cams.forEach(c => {
+            opts += `<option value="usb:${c.index}">${c.name} (${c.index})</option>`;
+          });
           vids.forEach(v => {
-            opts += `<option value="video:${v}">Video: ${v}</option>`;
+            opts += `<option value="upload:${v}">Uploaded: ${v}</option>`;
           });
           srcSel.innerHTML = opts;
-          if (prevVal) srcSel.value = prevVal;
+          if (st.running && st.source && Array.from(srcSel.options).some(o => o.value === st.source)) {
+            srcSel.value = st.source;
+          } else if (prevVal && Array.from(srcSel.options).some(o => o.value === prevVal)) {
+            srcSel.value = prevVal;
+          }
         }
 
         const vidCtrls = document.getElementById('refVideoCtrls');
         if (vidCtrls) {
-          const isVid = !!(st.running && st.source && st.source.startsWith('video:'));
+          const isVid = !!(st.running && st.source && (st.source.startsWith('upload:') || st.source.startsWith('video:')));
           vidCtrls.style.display = isVid ? 'flex' : 'none';
           const pBtn = document.getElementById('btnRefPause');
-          if (pBtn) pBtn.textContent = st.video_paused ? '▶ Resume Video' : '⏸ Pause Video';
+          if (pBtn) pBtn.textContent = st.video_paused ? '▶ Play' : '⏸ Pause';
+          const seekEl = document.getElementById('refVideoSeek');
+          const lblEl = document.getElementById('refVideoFrameLbl');
+          const tot = Math.max(1, Number(st.video_total_frames || 0));
+          const cur = Math.max(0, Number(st.video_frame || 0));
+          if (seekEl && !refSeekDragging) {
+            seekEl.max = String(Math.max(0, tot - 1));
+            seekEl.value = String(Math.min(cur, Math.max(0, tot - 1)));
+          }
+          if (lblEl && !refSeekDragging) {
+            lblEl.textContent = `${cur}/${tot}`;
+          }
         }
       } catch (e) {} finally {
         refStatusInFlight = false;

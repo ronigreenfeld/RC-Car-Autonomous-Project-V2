@@ -95,7 +95,7 @@ class CalibrationProfile:
     slip_test_throttle_pct: Optional[float] = None
 
     # Module 3: Minimum cornering throttle floor (%)
-    live_corner_floor: float = 14.5
+    live_corner_floor: float = 15.0
 
     # Module 4: Optional A4 camera IPM alignment
     use_custom_ipm: bool = False

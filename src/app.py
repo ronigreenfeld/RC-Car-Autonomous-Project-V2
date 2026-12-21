@@ -140,6 +140,8 @@ _state: dict = {
     "off_track": 0,
     "elapsed_s": 0.0,
     "fps": 0.0,
+    "ctrl_fps": 0.0,
+    "stream_fps": 0.0,
     "dt_ms": 0.0,
     "frame": 0,
     "show_overlay": True,
@@ -406,7 +408,9 @@ def _run_live_car_loop(
                         with _state_lock:
                             _state["wheel"] = 50.0
                             _state["speed"] = 0.0
-                            _state["fps"] = round(st.fps, 1)
+                            _state["fps"] = 0.0
+                            _state["ctrl_fps"] = 0.0
+                            _state["stream_fps"] = round(st.fps, 1)
                             _state["dt_ms"] = round((now - last_frame_t) * 1000.0, 1)
                             _state["rtsp_status"] = "TIMEOUT - STOPPED"
                             _state["rtsp_transport"] = st.transport
@@ -421,7 +425,9 @@ def _run_live_car_loop(
                         with _state_lock:
                             _state["wheel"] = 50.0
                             _state["speed"] = 0.0
-                            _state["fps"] = round(st.fps, 1)
+                            _state["fps"] = 0.0
+                            _state["ctrl_fps"] = 0.0
+                            _state["stream_fps"] = round(st.fps, 1)
                             _state["dt_ms"] = round((now - last_frame_t) * 1000.0, 1)
                             _state["rtsp_status"] = f"STALE ({pkt.age_ms:.0f}ms)"
                             _state["rtsp_transport"] = st.transport
@@ -515,13 +521,16 @@ def _run_live_car_loop(
                     fps_frames = 0
 
                 st = stream.get_stats()
-                live_fps = st.fps if st.fps > 0.0 else measured_fps
+                ctrl_fps_val = round(measured_fps, 1)
+                stream_fps_val = round(st.fps, 1)
                 with _state_lock:
                     _state["wheel"] = round(cmd_wheel, 1)
                     _state["speed"] = round(cmd_speed, 1)
                     _state["algo_speed"] = round(algo_speed, 1)
                     _state["elapsed_s"] = round(now - t_start, 1)
-                    _state["fps"] = round(live_fps, 1)
+                    _state["fps"] = ctrl_fps_val
+                    _state["ctrl_fps"] = ctrl_fps_val
+                    _state["stream_fps"] = stream_fps_val
                     _state["dt_ms"] = round(raw_dt_ms, 1)
                     _state["frame"] = step
                     _state["rtsp_status"] = f"LIVE ({pkt.age_ms:.0f}ms)"
@@ -2071,13 +2080,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           badge.className = 'badge paused';
           fpsBadge.style.display = 'none';
         } else if (data.running) {
+          const ctrlFps = (typeof data.ctrl_fps === 'number') ? data.ctrl_fps : data.fps;
+          const camFps = (typeof data.stream_fps === 'number') ? data.stream_fps : data.fps;
           const extra = data.rtsp_status ? (' | ' + data.rtsp_status) : '';
-          badge.textContent = 'LIVE ' + data.fps.toFixed(0) + ' FPS' + extra;
+          badge.textContent = 'LIVE ' + ctrlFps.toFixed(0) + ' Hz' + extra;
           badge.className = 'badge live';
           const dtMs = Math.round(data.dt_ms || 0);
-          const lowFps = (data.fps < 16) || (dtMs > 100);
+          const lowFps = (data.frame > 10) && ((ctrlFps < 18) || (dtMs > 60));
           fpsBadge.style.display = 'inline-block';
-          fpsBadge.textContent = (lowFps ? '⚠ ' : '') + data.fps.toFixed(1) + ' FPS | ' + dtMs + 'ms';
+          fpsBadge.textContent = (lowFps ? '⚠ ' : '') + 'Ctrl ' + ctrlFps.toFixed(1) + ' Hz | Cam ' + camFps.toFixed(1) + ' | ' + dtMs + 'ms';
           fpsBadge.className = lowFps ? 'badge warn' : 'badge live';
           if (data.rtsp_last_error) fpsBadge.title = 'RTSP (' + (data.rtsp_transport || 'udp') + '): ' + data.rtsp_last_error;
         } else {
@@ -2311,12 +2322,20 @@ def _apply_manual_command(throttle: float, steering: float) -> tuple[float, floa
             _manual_steering = steer
             _manual_cmd_ts = time.perf_counter()
             if _active_car is not None and _state["mode"] == "live:manual" and not _stop_event.is_set():
-                if (thr, steer) != _last_dispatched_manual:
+                car = _active_car
+                watchdog_tripped = (
+                    thr != 0.0
+                    and car.get_state().throttle_pct == 0.0
+                    and not car.estop_latched
+                )
+                if (thr, steer) != _last_dispatched_manual or watchdog_tripped:
                     _last_dispatched_manual = (thr, steer)
-                    car = _active_car
                     should_dispatch = True
-        if should_dispatch and car is not None:
-            car.drive(throttle_pct=thr, steering_pct=steer)
+        if car is not None:
+            if should_dispatch:
+                car.drive(throttle_pct=thr, steering_pct=steer)
+            else:
+                car.touch_watchdog()
     return thr, steer
 
 
@@ -2389,6 +2408,8 @@ async def api_start() -> dict:
         _state["speed"] = 0.0
         _state["algo_speed"] = 0.0
         _state["fps"] = 0.0
+        _state["ctrl_fps"] = 0.0
+        _state["stream_fps"] = 0.0
         _state["dt_ms"] = 0.0
         _state["rtsp_status"] = ""
         _state["rtsp_transport"] = ""

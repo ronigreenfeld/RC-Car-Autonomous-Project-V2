@@ -353,6 +353,11 @@ class CarController:
         """Stop the motor (0% throttle) immediately while keeping steering unchanged."""
         return self.set_throttle(0.0)
 
+    def touch_watchdog(self) -> None:
+        """Refresh the command-age watchdog timestamp without sending UDP or clearing E-STOP."""
+        with self._lock:
+            self._last_cmd_ts = time.monotonic()
+
     def clear_estop(self) -> None:
         """Explicitly release the E-STOP latch when intentionally starting a new driving session."""
         with self._lock:

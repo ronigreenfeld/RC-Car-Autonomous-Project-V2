@@ -2105,6 +2105,41 @@ class TestWebAPI(unittest.TestCase):
         self.assertEqual(st_stale.fps, 0.0)
         self.assertGreater(st_stale.frame_age_ms, 500.0)
 
+    def test_touch_watchdog_keeps_throttle_alive_and_stops_after_touches_cease(self) -> None:
+        """touch_watchdog() keeps throttle alive across >0.5s without re-calling drive(), stops 0.5s after touches cease, and never clears E-STOP."""
+        import time as _time
+        from src.hardware.car_config import CarConfig
+        from src.hardware.car_control import CarController
+
+        class DummySock:
+            def sendto(self, data: bytes, addr: tuple) -> int:
+                return len(data)
+            def close(self) -> None:
+                pass
+
+        cfg = CarConfig(emergency_stop_repeats=1, emergency_stop_interval_s=0.001, heartbeat_hz=40.0)
+        car = CarController(config=cfg, sock=DummySock())
+        car.start()
+        try:
+            car.drive(16.0, 50.0)
+            # Keep touching watchdog every 0.10s for 0.70s (> 0.50s default timeout)
+            for _ in range(7):
+                _time.sleep(0.10)
+                car.touch_watchdog()
+                self.assertAlmostEqual(car.get_state().throttle_pct, 16.0, places=2)
+
+            # Cease touches -> watchdog must stop throttle after >0.50s
+            _time.sleep(0.65)
+            self.assertEqual(car.get_state().throttle_pct, 0.0)
+            self.assertEqual(car.get_state().steering_pct, 50.0)
+
+            # touch_watchdog() must never clear an active E-STOP latch
+            car.emergency_stop()
+            car.touch_watchdog()
+            self.assertTrue(car.estop_latched)
+        finally:
+            car.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

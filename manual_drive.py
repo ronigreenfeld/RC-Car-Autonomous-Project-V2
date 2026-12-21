@@ -342,9 +342,11 @@ def run_manual_drive(
                     w_down = s_down = a_down = d_down = False
 
                 cmd = compute_drive_command(w_down, s_down, a_down, d_down, speed_pct)
-                if cmd != last_cmd:
+                if cmd != last_cmd or (cmd[0] != 0.0 and car.get_state().throttle_pct == 0.0 and not car.estop_latched):
                     car.drive(cmd[0], cmd[1])
                     last_cmd = cmd
+                elif cmd[0] != 0.0:
+                    car.touch_watchdog()
 
                 # Fetch latest frame without blocking; redraw ONLY on a new frame
                 # or HUD state change so we don't flood Win32 cv2.imshow at 200 Hz.

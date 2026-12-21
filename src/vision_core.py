@@ -332,6 +332,8 @@ class LaneController:
         self._fallback_lock_frames: int = 0
         self._wall_fallback_hold_frames: int = 0
         self._low_walls_streak: int = 0
+        self._d0_dual_streak: int = 0
+        self._has_dash_anchor: bool = False
         self._sharpness_ema: Optional[float] = None
         self._last_blur_d_scale: float = 1.0
         self._last_overlay_ctx: Optional[dict] = None
@@ -360,6 +362,8 @@ class LaneController:
         self._fallback_lock_frames = 0
         self._wall_fallback_hold_frames = 0
         self._low_walls_streak = 0
+        self._d0_dual_streak = 0
+        self._has_dash_anchor = False
         self._sharpness_ema = None
         self._last_blur_d_scale = 1.0
         self._last_valid_wheel_age = 999
@@ -617,6 +621,22 @@ class LaneController:
             and len(right_curve_bev) >= 2
             and edge_conf >= 0.72
         )
+        # V3 Dual-Edge Dash Anchor Guard: reject dual-edge (L+R) with dashes == 0
+        # immediately on cold entry or when breaking Wall-Hold (prevents empty pink
+        # islands from forming CONF 75% live lanes). While actively tracking a
+        # dash-anchored lane, tolerate up to 2 consecutive dash-dropout blink frames
+        # and reject from the 3rd consecutive frame onward.
+        if dash_count == 0 and has_dual_border_lock:
+            if self._wall_fallback_hold_frames > 0 or not self._has_dash_anchor:
+                has_dual_border_lock = False
+                edge_center_pts = []
+            else:
+                self._d0_dual_streak += 1
+                if self._d0_dual_streak >= 3:
+                    has_dual_border_lock = False
+                    edge_center_pts = []
+        elif dash_count >= 1:
+            self._d0_dual_streak = 0
         # Unified Wall-Hold cap: 40 frames (1.60s) when on-surface with a clear outer wall
         # (len(edge_center_pts) >= 2 or walls_px >= 800), dropping to 20 frames (0.80s) only
         # after 3 consecutive low-wall frames (0.12s debounce against 1-2 frame glare/lighting blips).
@@ -1021,6 +1041,13 @@ class LaneController:
                 else:
                     self._smooth_speed = 0.22 * raw_speed + 0.78 * self._smooth_speed
                 speed = self._smooth_speed
+
+        if not track_lost and not use_wall_turn_hold and not using_asphalt_fallback and dash_count >= 1:
+            self._has_dash_anchor = True
+            self._d0_dual_streak = 0
+        elif track_lost or use_wall_turn_hold or using_asphalt_fallback:
+            self._has_dash_anchor = False
+            self._d0_dual_streak = 0
 
         prev_wheel = self._smooth_wheel
         alpha_w = self.cfg.wheel_ema_alpha

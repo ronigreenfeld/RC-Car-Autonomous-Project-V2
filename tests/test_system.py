@@ -1558,7 +1558,7 @@ class TestWebAPI(unittest.TestCase):
         r_pts = [(260.0 + 0.004 * (220.0 - y) ** 2, float(y)) for y in ys]
         ec_pts = [(0.5 * (lp[0] + rp[0]), lp[1]) for lp, rp in zip(l_pts, r_pts)]
         ctrl._extract_corridor_edges = lambda *a, **kw: (ec_pts, l_pts, r_pts, 0.85, 120.0)
-        ctrl._chain_bev_dashes = lambda *a, **kw: []
+        ctrl._chain_bev_dashes = lambda *a, **kw: [(225.0, 180.0)]
 
         res = ctrl.process_frame(pink, dt=0.04, draw_overlay=False)
         self.assertEqual(ctrl._wall_fallback_hold_frames, 0)
@@ -1585,25 +1585,33 @@ class TestWebAPI(unittest.TestCase):
         r_ang = [(200.0 + 130.0 * ((210.0 - y) / 90.0), float(y)) for y in ys]
         ec_ang = [(0.5 * (lp[0] + rp[0]), lp[1]) for lp, rp in zip(l_ang, r_ang)]
         ctrl._extract_corridor_edges = lambda *a, **kw: (ec_ang, l_ang, r_ang, 0.85, 120.0)
+        ctrl._asphalt_mass_center = lambda *a, **kw: 200.0
 
         res_hold = ctrl.process_frame(pink, dt=0.04, draw_overlay=False)
         self.assertFalse(res_hold.track_lost)
-        self.assertEqual(ctrl._wall_fallback_hold_frames, 19)  # capped at wall_hold_max_frames - 1
+        self.assertEqual(ctrl._wall_fallback_hold_frames, 20)
         self.assertAlmostEqual(res_hold.wheel, 99.6, places=1)
 
-        # 2. Subsequent low-wall frame (ec_n=0, walls_px<800) must NOT false-trip hold_expired_stop on frame 1 (h=19 -> 20, still running)
+        # 2. Subsequent low-wall frame (ec_n=0, walls_px<800) with h=19 must NOT false-trip hold_expired_stop on frame 1
+        ctrl._wall_fallback_hold_frames = 19
         ctrl._extract_corridor_edges = lambda *a, **kw: ([], [], [], 0.0, None)
         ctrl._asphalt_mass_center = lambda *a, **kw: 200.0
         res_low_wall = ctrl.process_frame(pink, dt=0.04, draw_overlay=False)
         self.assertFalse(res_low_wall.track_lost)
         self.assertEqual(ctrl._wall_fallback_hold_frames, 20)
 
-        # 3. Straightened dual borders (~0 deg) release Hold immediately
+        # 3. Under V3, straightened dual borders (~0 deg) with d == 0 do NOT break Hold
+        #    (prevents empty pink islands from breaking Wall-Hold); d >= 1 releases cleanly.
         ctrl._wall_fallback_hold_frames = 15
         l_str = [(140.0, float(y)) for y in ys]
         r_str = [(260.0, float(y)) for y in ys]
         ec_str = [(200.0, float(y)) for y in ys]
         ctrl._extract_corridor_edges = lambda *a, **kw: (ec_str, l_str, r_str, 0.85, 120.0)
+        res_d0 = ctrl.process_frame(pink, dt=0.04, draw_overlay=False)
+        self.assertFalse(res_d0.track_lost)
+        self.assertEqual(ctrl._wall_fallback_hold_frames, 16)
+
+        ctrl._chain_bev_dashes = lambda *a, **kw: [(200.0, 180.0)]
         res_rel = ctrl.process_frame(pink, dt=0.04, draw_overlay=False)
         self.assertFalse(res_rel.track_lost)
         self.assertEqual(ctrl._wall_fallback_hold_frames, 0)
@@ -1714,6 +1722,7 @@ class TestWebAPI(unittest.TestCase):
         r_ang = [(200.0 + 130.0 * ((210.0 - y) / 90.0), float(y)) for y in ys]
         ec_ang = [(0.5 * (lp[0] + rp[0]), lp[1]) for lp, rp in zip(l_ang, r_ang)]
         ctrl._extract_corridor_edges = lambda *a, **kw: (ec_ang, l_ang, r_ang, 0.85, 120.0)
+        ctrl._asphalt_mass_center = lambda *a, **kw: 200.0
 
         res_hold = ctrl.process_frame(pink, dt=0.04, draw_overlay=False)
         self.assertFalse(res_hold.track_lost)
@@ -1929,7 +1938,8 @@ class TestWebAPI(unittest.TestCase):
         self.assertEqual(ctrl._wall_fallback_hold_frames, 9)
         self.assertAlmostEqual(res_blur.wheel, 96.0, places=1)
 
-        # Once sharp returns, straightened L/R=1/1 releases Hold cleanly
+        # Once sharp returns with d == 1 (V3 requires dash anchor to break Hold), straightened L/R=1/1 releases Hold cleanly
+        ctrl._chain_bev_dashes = lambda *a, **kw: [(200.0, 180.0)]
         res_sharp = ctrl.process_frame(sharp, dt=0.04, draw_overlay=False)
         self.assertFalse(res_sharp.track_lost)
         self.assertEqual(ctrl._wall_fallback_hold_frames, 0)
@@ -2139,6 +2149,88 @@ class TestWebAPI(unittest.TestCase):
             self.assertTrue(car.estop_latched)
         finally:
             car.stop()
+
+    def test_v3_dual_edge_d0_rejects_cold_entry_and_wall_hold_break(self) -> None:
+        """V3: Dual-edge (L+R) with dashes == 0 is rejected on cold entry and cannot break Wall-Hold."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+        ctrl._active_polarity = "black_on_pink"
+        ctrl._detected_polarity = "black_on_pink"
+        pink = np.full((360, 640, 3), (140, 100, 195), dtype=np.uint8)
+        ys = np.linspace(210.0, 120.0, 8)
+        l_str = [(140.0, float(y)) for y in ys]
+        r_str = [(260.0, float(y)) for y in ys]
+        ec_str = [(200.0, float(y)) for y in ys]
+        ctrl._extract_corridor_edges = lambda *a, **kw: (ec_str, l_str, r_str, 0.90, 120.0)
+        ctrl._asphalt_mass_center = lambda *a, **kw: 200.0
+        ctrl._chain_bev_dashes = lambda *a, **kw: []
+
+        # 1. Cold entry (no prior dash anchor): L+R with d == 0 must NOT form a CONF 75% live lane
+        res_cold = ctrl.process_frame(pink, dt=0.04, draw_overlay=False)
+        self.assertLess(res_cold.confidence, 0.50)
+        self.assertTrue(ctrl._last_overlay_ctx["using_fallback"])
+        self.assertFalse(ctrl._has_dash_anchor)
+
+        # 2. Breaking Wall-Hold: L+R with d == 0 must NOT release active Wall-Hold
+        ctrl._last_valid_wheel = 96.0
+        ctrl._smooth_wheel = 96.0
+        ctrl._wall_fallback_hold_frames = 6
+        res_hold = ctrl.process_frame(pink, dt=0.04, draw_overlay=False)
+        self.assertFalse(res_hold.track_lost)
+        self.assertEqual(ctrl._wall_fallback_hold_frames, 7)
+        self.assertAlmostEqual(res_hold.wheel, 96.0, places=1)
+
+    def test_v3_dual_edge_d0_tolerates_two_blinks_rejects_third_and_resets_on_dash(self) -> None:
+        """V3: Active dash-anchored lane tolerates 1-2 consecutive d==0 blinks, rejects on the 3rd, and resets on d>=1."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+        ctrl._active_polarity = "black_on_pink"
+        ctrl._detected_polarity = "black_on_pink"
+        pink = np.full((360, 640, 3), (140, 100, 195), dtype=np.uint8)
+        ys = np.linspace(210.0, 120.0, 8)
+        l_str = [(140.0, float(y)) for y in ys]
+        r_str = [(260.0, float(y)) for y in ys]
+        ec_str = [(200.0, float(y)) for y in ys]
+        ctrl._extract_corridor_edges = lambda *a, **kw: (ec_str, l_str, r_str, 0.90, 120.0)
+        ctrl._asphalt_mass_center = lambda *a, **kw: 200.0
+
+        # Anchor on a confirmed lane with dashes >= 2
+        ctrl._chain_bev_dashes = lambda *a, **kw: [(200.0, 210.0), (200.0, 170.0), (200.0, 130.0)]
+        res_anchor = ctrl.process_frame(pink, dt=0.04, draw_overlay=False)
+        self.assertFalse(res_anchor.track_lost)
+        self.assertTrue(ctrl._has_dash_anchor)
+        self.assertEqual(ctrl._d0_dual_streak, 0)
+
+        # Blink 1 & Blink 2 with d == 0: tolerated (still live dual-edge lane, not fallback)
+        ctrl._chain_bev_dashes = lambda *a, **kw: []
+        res_b1 = ctrl.process_frame(pink, dt=0.04, draw_overlay=False)
+        self.assertFalse(ctrl._last_overlay_ctx["using_fallback"])
+        self.assertGreaterEqual(res_b1.confidence, 0.65)
+        self.assertEqual(ctrl._d0_dual_streak, 1)
+
+        res_b2 = ctrl.process_frame(pink, dt=0.04, draw_overlay=False)
+        self.assertFalse(ctrl._last_overlay_ctx["using_fallback"])
+        self.assertGreaterEqual(res_b2.confidence, 0.65)
+        self.assertEqual(ctrl._d0_dual_streak, 2)
+
+        # Frame 3 consecutive d == 0: rejected -> drops to fallback and clears dash anchor
+        res_b3 = ctrl.process_frame(pink, dt=0.04, draw_overlay=False)
+        self.assertTrue(ctrl._last_overlay_ctx["using_fallback"])
+        self.assertLess(res_b3.confidence, 0.50)
+        self.assertFalse(ctrl._has_dash_anchor)
+        self.assertEqual(ctrl._d0_dual_streak, 0)
+
+        # Re-acquiring d >= 1 resets streak and re-anchors cleanly
+        ctrl._chain_bev_dashes = lambda *a, **kw: [(200.0, 180.0)]
+        res_rec = ctrl.process_frame(pink, dt=0.04, draw_overlay=False)
+        self.assertFalse(ctrl._last_overlay_ctx["using_fallback"])
+        self.assertTrue(ctrl._has_dash_anchor)
+        self.assertEqual(ctrl._d0_dual_streak, 0)
+
+        # reset() clears both fields cleanly
+        ctrl.reset()
+        self.assertFalse(ctrl._has_dash_anchor)
+        self.assertEqual(ctrl._d0_dual_streak, 0)
 
 
 if __name__ == "__main__":

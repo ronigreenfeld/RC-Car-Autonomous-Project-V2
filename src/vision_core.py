@@ -469,27 +469,57 @@ class LaneController:
         using_fallback: bool,
         far_dx: float = 999.0,
         has_straight_horizon: bool = True,
+        dash_count: int = 0,
     ) -> float:
         """Smoothly blend lookahead: longer on fast straights (anti-zigzag), shorter in sharp turns."""
         if using_fallback:
             raw_ratio = self.cfg.sharp_turn_lookahead_ratio
-        elif (
-            has_straight_horizon
-            and abs(curvature_a) < self.cfg.curvature_deadzone_a
-            and far_dx < self.cfg.far_offset_deadzone_px
-        ):
-            raw_ratio = self.cfg.straight_lookahead_ratio
         else:
             low_a = self.cfg.sharp_curvature_thresh * 0.65
             high_a = self.cfg.sharp_curvature_thresh * 1.45
-            t = float(np.clip((abs(curvature_a) - low_a) / max(high_a - low_a, 1e-6), 0.0, 1.0))
-            raw_ratio = (
-                self.cfg.lookahead_from_bottom_ratio * (1.0 - t)
-                + self.cfg.sharp_turn_lookahead_ratio * t
+            t_curv = float(np.clip((abs(curvature_a) - low_a) / max(high_a - low_a, 1e-6), 0.0, 1.0))
+            corner_ratio = (
+                self.cfg.lookahead_from_bottom_ratio * (1.0 - t_curv)
+                + self.cfg.sharp_turn_lookahead_ratio * t_curv
             )
-        # Asymmetric EMA: fast attack (0.80) when shrinking lookahead into a corner
-        # (1-2 frames instead of 6), slow release (0.22) when expanding onto straights.
-        alpha_la = 0.80 if raw_ratio < self._smooth_la_ratio else 0.22
+            if (
+                has_straight_horizon
+                and abs(curvature_a) < self.cfg.curvature_deadzone_a
+                and far_dx < self.cfg.far_offset_deadzone_px
+            ):
+                raw_ratio = self.cfg.straight_lookahead_ratio
+            elif has_straight_horizon and dash_count >= 2:
+                # Continuous, cliff-free straightaway ramp in both far_dx and curvature_a:
+                # keeps straightaway la >= 0.45 for mild heading angles (far_dx <= 35 px)
+                # and tapers smoothly into corner_ratio without any abrupt step cliff.
+                curv_w = float(
+                    np.clip(
+                        (self.cfg.sharp_curvature_thresh - abs(curvature_a))
+                        / max(self.cfg.sharp_curvature_thresh - self.cfg.curvature_deadzone_a, 1e-6),
+                        0.0,
+                        1.0,
+                    )
+                )
+                str_floor = max(corner_ratio, 0.45)
+                if far_dx <= 35.0:
+                    t1 = float(
+                        np.clip(
+                            (far_dx - self.cfg.far_offset_deadzone_px)
+                            / max(35.0 - self.cfg.far_offset_deadzone_px, 1.0),
+                            0.0,
+                            1.0,
+                        )
+                    )
+                    dx_ratio = self.cfg.straight_lookahead_ratio * (1.0 - t1) + str_floor * t1
+                else:
+                    t2 = float(np.clip((far_dx - 35.0) / 35.0, 0.0, 1.0))
+                    dx_ratio = str_floor * (1.0 - t2) + corner_ratio * t2
+                raw_ratio = corner_ratio + curv_w * (dx_ratio - corner_ratio)
+            else:
+                raw_ratio = corner_ratio
+        # Asymmetric EMA: fast attack (0.80) when shrinking lookahead into a corner,
+        # responsive release (0.30) when expanding back onto straights.
+        alpha_la = 0.80 if raw_ratio < self._smooth_la_ratio else 0.30
         self._smooth_la_ratio = alpha_la * raw_ratio + (1.0 - alpha_la) * self._smooth_la_ratio
         return self._smooth_la_ratio
 
@@ -901,12 +931,13 @@ class LaneController:
                 raw_far_pt = max(extra_far_dashes, key=lambda p: abs(p[0] - est_near_x))
                 pre_far_dx = max(pre_far_dx, abs(raw_far_pt[0] - est_near_x))
 
-            has_pre_horizon = (pre_far_dy >= 35.0) or (dash_count >= 4 and chain_y_span >= 85.0)
+            has_pre_horizon = (pre_far_dy >= 35.0) or (dash_count >= 3 and chain_y_span >= 55.0)
             la_ratio = self._compute_lookahead_ratio(
                 a,
                 using_asphalt_fallback,
                 far_dx=pre_far_dx,
                 has_straight_horizon=has_pre_horizon,
+                dash_count=dash_count,
             )
             la_y = bh * (1.0 - la_ratio)
             # Hard clamp: never extrapolate >40 px above highest observed dash/edge
@@ -963,26 +994,69 @@ class LaneController:
             self._last_cte = cte
             self._has_prev_cte = True
 
-            # Phase 2: Far-Lookahead braking point (clamped to 5th fit dash; augmented by raw dashes 6+)
-            y_far = float(np.clip(y_far_pre, 0.0, la_y))
-            x_far = self._eval_poly(poly_coeffs, y_far)
+            # Phase 2: Far-Lookahead braking point (clamped to supported observed vertical span
+            # so deg=2 parabola never extrapolates wildly above top dash; augmented by raw dashes 6+)
+            y_far_min = float(min_obs_y) if min_obs_y is not None else 0.0
+            y_far = float(np.clip(max(y_far_pre, y_far_min), 0.0, la_y))
+            x_far = float(np.clip(self._eval_poly(poly_coeffs, y_far), -40.0, bw + 40.0))
             if extra_far_dashes:
                 raw_brake_pt = max(extra_far_dashes, key=lambda p: abs(p[0] - target_x))
                 if abs(raw_brake_pt[0] - target_x) > abs(x_far - target_x):
-                    x_far, y_far = raw_brake_pt[0], min(la_y, raw_brake_pt[1])
+                    x_far = float(np.clip(raw_brake_pt[0], -40.0, bw + 40.0))
+                    y_far = min(la_y, raw_brake_pt[1])
             far_target_bev = (x_far, y_far)
 
             # Strictly 3 clean active steering layers: Pure Pursuit + D-term + gentle Virtual Bumper
+            is_bend_guard = False
             if use_wall_turn_hold:
                 bumper_offset = 0.0
                 self._last_bumper_offset = 0.0
                 raw_wheel = float(np.clip(self._last_valid_wheel, 0.0, 100.0))
             else:
-                pp_wheel = self._apply_pp_center_softening(
-                    self._compute_pure_pursuit_wheel(target_x, la_y)
+                # Symmetric Heading-Invariant Bend / Cross-Center Entry Guard (PP mode, d >= 3):
+                # when low lookahead target_x is on one side of center while the upper confirmed
+                # centerline either crosses center OR bends strongly (>=35 px) toward the opposite
+                # direction (e.g. run60 f=156..165), blend lookahead upward, zero opposing bumper,
+                # and lock speed to corner floor.
+                near_err = target_x - bev_center_x
+                far_err = x_far - bev_center_x
+                bend_dx = x_far - target_x
+                is_cross_center = abs(far_err) >= 14.0 and (near_err * far_err) < 0.0
+                is_heading_inv_bend = abs(bend_dx) >= 35.0 and (bend_dx * near_err) < 0.0
+                is_bend_guard = (
+                    not using_asphalt_fallback
+                    and dash_count >= 3
+                    and abs(near_err) >= 8.0
+                    and (is_cross_center or is_heading_inv_bend)
                 )
+                if is_bend_guard:
+                    bend_mag = max(
+                        abs(far_err) if is_cross_center else 0.0,
+                        max(0.0, abs(bend_dx) - 20.0) if is_heading_inv_bend else 0.0,
+                    )
+                    cross_w = float(np.clip((bend_mag - 14.0) / 36.0, 0.35, 0.80))
+                    eff_tx = (1.0 - cross_w) * target_x + cross_w * x_far
+                    eff_y = (1.0 - cross_w) * la_y + cross_w * y_far
+                    pp_wheel = self._apply_pp_center_softening(
+                        self._compute_pure_pursuit_wheel(eff_tx, eff_y)
+                    )
+                else:
+                    pp_wheel = self._apply_pp_center_softening(
+                        self._compute_pure_pursuit_wheel(target_x, la_y)
+                    )
                 d_term = float(np.clip(self.cfg.kd_cte * d_cte, -14.0, 14.0)) * d_scale
                 bumper_offset = self._compute_virtual_bumper_offset(bw, bh, edge_conf)
+                # Return-aware Virtual Bumper: keep full wall repulsion while drifting
+                # toward a border, but smoothly suppress it when d_cte shows the car is
+                # already returning toward the centerline (prevents 0%/100% over-pinning
+                # and straightaway limit-cycle throws under RTSP latency).
+                if bumper_offset != 0.0 and (bumper_offset * d_cte) < 0.0:
+                    ret_rate = abs(d_cte)
+                    if ret_rate > 0.15:
+                        bmp_scale = float(np.clip((0.55 - ret_rate) / 0.40, 0.0, 1.0))
+                        bumper_offset *= bmp_scale
+                if is_bend_guard and (bumper_offset * near_err) > 0.0:
+                    bumper_offset = 0.0
                 self._last_bumper_offset = bumper_offset
 
                 raw_wheel = float(
@@ -1024,14 +1098,30 @@ class LaneController:
                 self._smooth_speed = self.cfg.min_speed
                 speed = 0.0
             else:
+                # Evaluate speed bend/offset across a guaranteed >=40 px vertical span
+                # so high straightaway la (0.49-0.60) never collapses far_dy to 12 px and
+                # produces a fake far_dx=0 surge right before a turn (e.g. run60 f=99..101).
+                y_spd_ref = min(float(bh - 1), max(la_y, y_far + 40.0))
+                x_spd_ref = float(np.clip(self._eval_poly(poly_coeffs, y_spd_ref), -40.0, bw + 40.0))
+                spd_far_dy = max(12.0, y_spd_ref - y_far)
+                spd_far_dx = max(abs(x_far - target_x), abs(x_far - x_spd_ref))
                 far_dy_actual = max(12.0, la_y - y_far)
-                has_spd_horizon = (far_dy_actual >= 35.0) or (dash_count >= 4 and chain_y_span >= 85.0)
+                reaches_forward_horizon = max(y_far, y_far_min) <= 0.42 * float(bh)
+                has_spd_horizon = reaches_forward_horizon and (
+                    (far_dy_actual >= 35.0)
+                    or (spd_far_dy >= 35.0 and dash_count >= 4 and chain_y_span >= 85.0)
+                )
                 raw_speed = self._compute_speed(
                     wheel=raw_wheel,
                     curvature_a=a,
-                    far_dx=abs(x_far - target_x),
-                    far_dy=far_dy_actual,
-                    fallback=using_asphalt_fallback or is_horizontal_u_arch or use_wall_turn_hold,
+                    far_dx=spd_far_dx,
+                    far_dy=spd_far_dy,
+                    fallback=(
+                        using_asphalt_fallback
+                        or is_horizontal_u_arch
+                        or use_wall_turn_hold
+                        or is_bend_guard
+                    ),
                     has_straight_horizon=has_spd_horizon,
                 )
                 # Asymmetric speed slew: immediate braking (fast-attack), smooth acceleration

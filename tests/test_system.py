@@ -2232,6 +2232,97 @@ class TestWebAPI(unittest.TestCase):
         self.assertFalse(ctrl._has_dash_anchor)
         self.assertEqual(ctrl._d0_dual_streak, 0)
 
+    def test_return_aware_virtual_bumper_suppresses_when_returning_to_center(self) -> None:
+        """Virtual Bumper keeps full repulsion when drifting toward wall, but suppresses to 0 when returning."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+        ctrl._active_polarity = "black_on_pink"
+        ctrl._detected_polarity = "black_on_pink"
+        pink = np.full((360, 640, 3), (140, 100, 195), dtype=np.uint8)
+        ctrl._extract_corridor_edges = lambda *a, **kw: ([], [], [], 0.85, 70.0)
+        ctrl._compute_virtual_bumper_offset = lambda *a, **kw: -18.0  # right wall pushing left
+
+        # Frame 1: car near right wall (tx=100), drifting further right (tx=110 -> 100, d_cte < 0)
+        ctrl._last_cte = (115.0 - 200.0) / 200.0
+        ctrl._has_prev_cte = True
+        ctrl._smooth_d_cte = -0.60
+        ctrl._chain_bev_dashes = lambda *a, **kw: [(100.0, 210.0), (100.0, 170.0), (100.0, 130.0)]
+        ctrl.process_frame(pink, dt=0.04, draw_overlay=False)
+        self.assertAlmostEqual(ctrl._last_bumper_offset, -18.0, places=2)
+
+        # Frame 2: car now actively returning toward center (tx=100 -> 130, d_cte > +0.55)
+        ctrl._smooth_target_x = 100.0
+        ctrl._last_cte = (100.0 - 200.0) / 200.0
+        ctrl._smooth_d_cte = 0.70
+        ctrl._chain_bev_dashes = lambda *a, **kw: [(135.0, 210.0), (135.0, 170.0), (135.0, 130.0)]
+        ctrl.process_frame(pink, dt=0.04, draw_overlay=False)
+        self.assertAlmostEqual(ctrl._last_bumper_offset, 0.0, places=2)
+
+    def test_smooth_straightaway_la_ramp_without_cliff_and_sharp_turn_preserved(self) -> None:
+        """Straightaway la stays >= 0.45 for mild far_dx, ramps smoothly with no cliff, and drops on sharp turns."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+        # Mild straightaway angle (far_dx=30, low curv, d=4) stays >= 0.45
+        ctrl._smooth_la_ratio = 0.55
+        for _ in range(10):
+            la_mild = ctrl._compute_lookahead_ratio(0.0005, False, far_dx=30.0, has_straight_horizon=True, dash_count=4)
+        self.assertGreaterEqual(la_mild, 0.45)
+
+        # No cliff across far_dx=35..40: continuous drop < 0.03 per 5 px
+        vals = []
+        for fdx in (30.0, 35.0, 40.0, 45.0):
+            ctrl._smooth_la_ratio = 0.50
+            for _ in range(15):
+                v = ctrl._compute_lookahead_ratio(0.0005, False, far_dx=fdx, has_straight_horizon=True, dash_count=4)
+            vals.append(v)
+        for a, b in zip(vals, vals[1:]):
+            self.assertGreaterEqual(a, b)
+            self.assertLess(a - b, 0.04)
+
+        # Genuine sharp turn (high curvature) still drops cleanly below 0.30
+        for _ in range(6):
+            la_turn = ctrl._compute_lookahead_ratio(0.005, False, far_dx=60.0, has_straight_horizon=True, dash_count=4)
+        self.assertLess(la_turn, 0.30)
+
+    def test_speed_horizon_blocks_fdy12_surge_before_turn_while_keeping_real_straights(self) -> None:
+        """Short-horizon y_far > 0.42*bh (run60 f=99..100 fdy=12) stays at corner floor, while full straight accelerates."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+        ctrl._active_polarity = "black_on_pink"
+        ctrl._detected_polarity = "black_on_pink"
+        pink = np.full((360, 640, 3), (140, 100, 195), dtype=np.uint8)
+        ctrl._extract_corridor_edges = lambda *a, **kw: ([], [], [], 0.85, 115.0)
+        # Short forward visibility: 4 dashes stopping at y=118 (> 0.42*251=105.4) with high la=0.49
+        ctrl._smooth_la_ratio = 0.49
+        ctrl._chain_bev_dashes = lambda *a, **kw: [(210.0, 215.0), (210.0, 182.0), (210.0, 150.0), (210.0, 118.0)]
+        for _ in range(6):
+            res_short = ctrl.process_frame(pink, dt=0.04, draw_overlay=False)
+        self.assertAlmostEqual(res_short.speed, cfg.min_speed, places=1)
+
+        # Full forward straightaway (y=215..45 <= 0.42*251): accelerates cleanly above corner floor
+        ctrl._extract_corridor_edges = lambda *a, **kw: ([], [], [], 0.85, 40.0)
+        ctrl._chain_bev_dashes = lambda *a, **kw: [(200.0, 215.0), (200.0, 170.0), (200.0, 125.0), (200.0, 80.0), (200.0, 45.0)]
+        for _ in range(10):
+            res_str = ctrl.process_frame(pink, dt=0.04, draw_overlay=False)
+        self.assertGreater(res_str.speed, cfg.min_speed + 15.0)
+
+    def test_bend_guard_blocks_outward_right_kick_and_locks_corner_floor(self) -> None:
+        """Heading-invariant Bend Guard (run60 f=156..165) cancels rightward kick, zeros opposing bumper, and locks min_speed."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+        ctrl._active_polarity = "black_on_pink"
+        ctrl._detected_polarity = "black_on_pink"
+        ctrl._smooth_speed = 65.0
+        pink = np.full((360, 640, 3), (140, 100, 195), dtype=np.uint8)
+        ctrl._extract_corridor_edges = lambda *a, **kw: ([], [], [], 0.85, 60.0)
+        ctrl._compute_virtual_bumper_offset = lambda *a, **kw: 18.0
+        # Near target right of center (tx~225), upper centerline bending strongly left (x_far~140)
+        ctrl._chain_bev_dashes = lambda *a, **kw: [(230.0, 210.0), (222.0, 170.0), (190.0, 125.0), (140.0, 80.0)]
+        res = ctrl.process_frame(pink, dt=0.04, draw_overlay=False)
+        self.assertEqual(ctrl._last_bumper_offset, 0.0)
+        self.assertLess(res.wheel, 55.0)
+        self.assertAlmostEqual(res.speed, cfg.min_speed, places=1)
+
 
 if __name__ == "__main__":
     unittest.main()

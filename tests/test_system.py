@@ -313,7 +313,7 @@ class TestLaneController(unittest.TestCase):
             self.assertEqual(dflt.steering_trim_raw, -2)
             self.assertAlmostEqual(dflt.min_turn_radius_right_m, 0.125, places=4)
             self.assertAlmostEqual(dflt.min_turn_radius_left_m, 0.180, places=4)
-            self.assertAlmostEqual(dflt.live_corner_floor, 15.0, places=2)
+            self.assertAlmostEqual(dflt.live_corner_floor, 14.5, places=2)
 
             # 2. Malformed JSON -> clean fallback to defaults
             cal_path.write_text("{not valid json", encoding="utf-8")

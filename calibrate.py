@@ -120,7 +120,7 @@ def run_module_1_trim(profile: CalibrationProfile, dry_run: bool) -> Calibration
 
         with _make_controller(cur_cfg, dry_run) as car:
             car.drive(throttle_pct=pulse_speed, steering_pct=50.0)
-            time.sleep(pulse_s)
+            _sleep_with_watchdog(car, pulse_s)
             car.stop_throttle()
             drift = _safe_input(
                 "  Did the car drift Left (l), Right (r), or Straight (ok)? ", car
@@ -136,6 +136,17 @@ def run_module_1_trim(profile: CalibrationProfile, dry_run: bool) -> Calibration
             break
 
     return validate_profile(replace(profile, steering_trim_raw=trim))
+
+
+def _sleep_with_watchdog(car: CarController, duration_s: float) -> None:
+    """Sleep for duration_s while refreshing CarController's command-age watchdog every 0.1s."""
+    t_end = time.perf_counter() + max(0.0, duration_s)
+    while True:
+        rem = t_end - time.perf_counter()
+        if rem <= 0.0:
+            break
+        car.touch_watchdog()
+        time.sleep(min(0.10, rem))
 
 
 # ---------------------------------------------------------------------------
@@ -156,9 +167,7 @@ def _drive_circle(
 
     st = car.drive(throttle_pct=speed_pct, steering_pct=steering_pct)
     print(f"    Driving:      raw_steer=0x{st.raw_steering:02X}, raw_thr=0x{st.raw_throttle:02X}")
-    t_end = time.perf_counter() + (0.20 if dry_run else duration_s)
-    while time.perf_counter() < t_end:
-        time.sleep(0.05)
+    _sleep_with_watchdog(car, 0.20 if dry_run else duration_s)
 
     car.stop_throttle()
     car.drive(throttle_pct=0.0, steering_pct=50.0)
@@ -253,13 +262,16 @@ def run_module_2_radii(profile: CalibrationProfile, dry_run: bool) -> Calibratio
                 car,
             )
 
-            slip_right_pct = compute_slip_pct(d_slow_right_cm, d_fast_right_cm)
-            slip_left_pct = compute_slip_pct(d_slow_left_cm, d_fast_left_cm)
-            slip_throttle_pct = fast_speed
-            print(f"\n  --- Lateral Slip Verdict (@ {fast_speed:.1f}% throttle) ---")
-            print(format_slip_verdict("RIGHT", slip_right_pct))
-            print(format_slip_verdict("LEFT ", slip_left_pct))
-            print("  (Saved as informational metadata only; Pure Pursuit radii stay locked to slow pass.)")
+            try:
+                slip_right_pct = compute_slip_pct(d_slow_right_cm, d_fast_right_cm)
+                slip_left_pct = compute_slip_pct(d_slow_left_cm, d_fast_left_cm)
+                slip_throttle_pct = fast_speed
+                print(f"\n  --- Lateral Slip Verdict (@ {fast_speed:.1f}% throttle) ---")
+                print(format_slip_verdict("RIGHT", slip_right_pct))
+                print(format_slip_verdict("LEFT ", slip_left_pct))
+                print("  (Saved as informational metadata only; Pure Pursuit radii stay locked to slow pass.)")
+            except ValueError as exc:
+                print(f"  Skipping slip calculation ({exc}).")
 
     return validate_profile(
         replace(
@@ -290,7 +302,7 @@ def _probe_stall_floor_direction(
         car.drive(throttle_pct=0.0, steering_pct=steering_pct)
         time.sleep(0.05 if dry_run else 0.25)
         car.drive(throttle_pct=spd, steering_pct=steering_pct)
-        time.sleep(0.15 if dry_run else 0.70)
+        _sleep_with_watchdog(car, 0.15 if dry_run else 0.70)
         car.stop_throttle()
         ans = _safe_input(f"    Did the car roll smoothly at {spd:.1f}% without stalling? (y/n): ", car).strip().lower()
         if ans.startswith("y"):
@@ -415,6 +427,8 @@ def _click_a4_corners(frame: np.ndarray) -> Optional[list[tuple[float, float]]]:
             cv2.putText(vis, msg, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 2)
             cv2.imshow(win, vis)
             key = cv2.waitKey(30) & 0xFF
+            if cv2.getWindowProperty(win, cv2.WND_PROP_VISIBLE) < 1:
+                return None
             if key == 27:  # ESC
                 return None
             if key == ord("r"):
@@ -422,7 +436,10 @@ def _click_a4_corners(frame: np.ndarray) -> Optional[list[tuple[float, float]]]:
             if len(clicked) == 4 and key in (13, 32):
                 return clicked
     finally:
-        cv2.destroyWindow(win)
+        try:
+            cv2.destroyWindow(win)
+        except cv2.error:
+            pass
 
 
 def run_module_4_ipm(

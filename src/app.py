@@ -51,6 +51,7 @@ from src.hardware import (
     format_calibration_summary,
     load_calibration,
 )
+from src.hardware.car_control import throttle_pct_to_raw
 from src.realistic_sim import (
     LatencyQueue,
     RealisticTrackEnvironment,
@@ -77,10 +78,15 @@ VALID_STATIC_MODES = {
     "live:manual",
     "live:auto",
 }
-LIVE_SPEED_CAP = 16.0
-LIVE_CORNER_FLOOR = 14.5
+LIVE_SPEED_CAP = 17.0
+LIVE_CORNER_FLOOR = 14.8
+LIVE_CORNER_FLOOR_MIN = 14.0
+LIVE_CORNER_FLOOR_MAX = 16.0
 LIVE_SPEED_CAP_MIN = 5.0
 LIVE_SPEED_CAP_MAX = 40.0
+PRE_CORNER_COAST_HIGH_PCT = 16.5
+PRE_CORNER_COAST_LOOKBACK_FRAMES = 3
+PRE_CORNER_COAST_PULSE_FRAMES = 0  # Disabled by default (0% PWM drops cause RC gear stiction stalls)
 MANUAL_SPEED_DEFAULT = 40.0
 MANUAL_SPEED_MIN = 10.0
 MANUAL_SPEED_MAX = 100.0
@@ -119,6 +125,7 @@ _state_lock = threading.Lock()
 _manual_dispatch_lock = threading.Lock()
 _stop_event = threading.Event()
 _worker_thread: Optional[threading.Thread] = None
+_raw_copy_thread: Optional[threading.Thread] = None
 _active_car: Optional[CarController] = None
 _active_calibration: CalibrationProfile = load_calibration(enabled=True)
 print(format_calibration_summary(_active_calibration), flush=True)
@@ -151,14 +158,22 @@ _state: dict = {
     "off_track": 0,
     "elapsed_s": 0.0,
     "fps": 0.0,
+    "ctrl_fps": 0.0,
+    "stream_fps": 0.0,
+    "dt_ms": 0.0,
     "frame": 0,
     "show_overlay": True,
     "record_live": True,
     "speed_cap": LIVE_SPEED_CAP,
+    "corner_floor": float(
+        np.clip(_active_calibration.live_corner_floor, LIVE_CORNER_FLOOR_MIN, LIVE_CORNER_FLOOR_MAX)
+    ),
     "manual_speed": MANUAL_SPEED_DEFAULT,
     "sim_direction": "cw",
     "sim_speed_mult": 1.0,
     "rtsp_status": "",
+    "rtsp_transport": "",
+    "rtsp_last_error": "",
 }
 
 
@@ -201,9 +216,77 @@ class OptionsRequest(BaseModel):
     show_overlay: Optional[bool] = None
     record_live: Optional[bool] = None
     speed_cap: Optional[float] = None
+    corner_floor: Optional[float] = None
     manual_speed: Optional[float] = None
     sim_direction: Optional[str] = None
     sim_speed_mult: Optional[float] = None
+
+
+class PreCornerCoastBrake:
+    """Brief 0% PWM coast pulse when braking from a high-speed straight (>=16.5%) into a corner.
+
+    Prevents high-momentum turn-entry overshoot under ~200 ms RTSP latency without ever
+    firing during normal cornering, Wall-Hold, or slow (<16.5%) driving.
+    """
+
+    def __init__(
+        self,
+        high_speed_thresh_pct: float = PRE_CORNER_COAST_HIGH_PCT,
+        lookback_frames: int = PRE_CORNER_COAST_LOOKBACK_FRAMES,
+        pulse_frames: int = PRE_CORNER_COAST_PULSE_FRAMES,
+    ) -> None:
+        self.high_speed_thresh_pct = float(high_speed_thresh_pct)
+        self.lookback_frames = max(1, int(lookback_frames))
+        self.pulse_frames = max(0, int(pulse_frames))
+        self._recent_high_countdown: int = 0
+        self._pulse_remaining: int = 0
+
+    def reset(self) -> None:
+        self._recent_high_countdown = 0
+        self._pulse_remaining = 0
+
+    def apply(
+        self,
+        raw_cmd_speed: float,
+        *,
+        corner_floor: float,
+        algo_speed: float,
+        min_algo_speed: float,
+        track_lost: bool,
+        in_wall_hold: bool,
+    ) -> tuple[float, bool]:
+        """Return `(final_cmd_speed, is_coasting)` for the current control frame."""
+        if self.pulse_frames <= 0 or track_lost or in_wall_hold:
+            self._pulse_remaining = 0
+            self._recent_high_countdown = 0
+            return float(raw_cmd_speed), False
+
+        is_braking_to_floor = (
+            algo_speed <= (min_algo_speed + 0.5)
+            and raw_cmd_speed <= (corner_floor + 0.15)
+        )
+
+        # If a coast pulse is already active, continue unless the straight resumes
+        if self._pulse_remaining > 0:
+            if not is_braking_to_floor and raw_cmd_speed > (corner_floor + 0.3):
+                self._pulse_remaining = 0
+            else:
+                self._pulse_remaining -= 1
+                return 0.0, True
+
+        # Trigger a fresh coast pulse on transition from >=16.5% straight burst -> corner floor
+        if is_braking_to_floor and self._recent_high_countdown > 0:
+            self._recent_high_countdown = 0
+            self._pulse_remaining = self.pulse_frames - 1
+            return 0.0, True
+
+        # Update recent high-speed window
+        if raw_cmd_speed >= self.high_speed_thresh_pct:
+            self._recent_high_countdown = self.lookback_frames
+        elif self._recent_high_countdown > 0:
+            self._recent_high_countdown -= 1
+
+        return float(raw_cmd_speed), False
 
 
 class ManualCmdRequest(BaseModel):
@@ -250,14 +333,36 @@ def _compose_fast_pip(
     return canvas
 
 
-def _copy_raw_async(src: Path, dst: Path) -> None:
-    """Copy source video to raw.mp4 in a background thread so playback never stalls."""
+def _wait_raw_copy(timeout_s: float = 5.0) -> None:
+    """Wait for any in-flight background raw.mp4 copy thread to finish."""
+    global _raw_copy_thread
+    with _state_lock:
+        thread = _raw_copy_thread
+    if thread is None:
+        return
+    if thread.is_alive():
+        thread.join(timeout=timeout_s)
+    with _state_lock:
+        if _raw_copy_thread is thread and not thread.is_alive():
+            _raw_copy_thread = None
+
+
+def _copy_raw_async(src: Path, dst: Path) -> threading.Thread:
+    """Copy source video to raw.mp4 in a tracked background thread so playback never stalls."""
+    global _raw_copy_thread
+    _wait_raw_copy(timeout_s=5.0)
+
     def _worker() -> None:
         try:
             shutil.copy2(src, dst)
         except OSError:
             pass
-    threading.Thread(target=_worker, daemon=True).start()
+
+    thread = threading.Thread(target=_worker, daemon=True)
+    with _state_lock:
+        _raw_copy_thread = thread
+    thread.start()
+    return thread
 
 
 def _disk_writer_worker(
@@ -371,12 +476,14 @@ def _run_live_car_loop(
 
     try:
         with CarController(config=cal.to_car_config()) as car, _ActiveCarGuard(car), VideoStream(width=640, height=360) as stream:
+            car.clear_estop()
             last_id = 0
             step = 0
             t_start = time.perf_counter()
             last_frame_t = t_start
             fps_t0 = t_start
             fps_frames = 0
+            coast_brake = PreCornerCoastBrake()
             measured_fps = 0.0
             track_lost_since: Optional[float] = None
 
@@ -410,33 +517,55 @@ def _run_live_car_loop(
                 now = time.perf_counter()
                 if pkt is None:
                     if mode == "live:auto" and step > 0 and (now - last_frame_t) > LIVE_FRAME_TIMEOUT_S:
-                        car.stop_throttle()
+                        car.drive(0.0, 50.0)
+                        st = stream.get_stats()
                         with _state_lock:
+                            _state["wheel"] = 50.0
                             _state["speed"] = 0.0
+                            _state["fps"] = 0.0
+                            _state["ctrl_fps"] = 0.0
+                            _state["stream_fps"] = round(st.fps, 1)
+                            _state["dt_ms"] = round((now - last_frame_t) * 1000.0, 1)
                             _state["rtsp_status"] = "TIMEOUT - STOPPED"
+                            _state["rtsp_transport"] = st.transport
+                            _state["rtsp_last_error"] = st.last_error
                     continue
 
                 last_id = pkt.frame_id
                 if mode == "live:auto" and pkt.age_ms > LIVE_STALE_FRAME_MS:
                     if (now - last_frame_t) > LIVE_FRAME_TIMEOUT_S:
-                        car.stop_throttle()
+                        car.drive(0.0, 50.0)
+                        st = stream.get_stats()
                         with _state_lock:
+                            _state["wheel"] = 50.0
                             _state["speed"] = 0.0
+                            _state["fps"] = 0.0
+                            _state["ctrl_fps"] = 0.0
+                            _state["stream_fps"] = round(st.fps, 1)
+                            _state["dt_ms"] = round((now - last_frame_t) * 1000.0, 1)
                             _state["rtsp_status"] = f"STALE ({pkt.age_ms:.0f}ms)"
+                            _state["rtsp_transport"] = st.transport
+                            _state["rtsp_last_error"] = st.last_error
                     continue
 
-                dt = max(0.01, min(0.15, now - last_frame_t))
+                raw_dt_s = max(0.0, now - last_frame_t)
+                raw_dt_ms = (raw_dt_s * 1000.0) if step > 0 else 40.0
+                dt = max(0.01, min(0.15, raw_dt_s))
                 last_frame_t = now
                 raw_frame = pkt.frame
 
                 if mode == "live:auto":
                     with _state_lock:
                         speed_cap = float(_state["speed_cap"])
+                        corner_floor = float(_state["corner_floor"])
                     # Critical path: run pure vision+control WITHOUT overlay, then actuate immediately
                     res = controller.process_frame(raw_frame, dt=dt, draw_overlay=False)
+                    in_wall_hold = bool(getattr(controller, "_wall_fallback_hold_frames", 0) > 0)
+                    is_coasting = False
                     if res.track_lost:
                         if track_lost_since is None:
                             track_lost_since = now
+                        coast_brake.reset()
                         if res.speed <= 0.0 or (now - track_lost_since) >= LIVE_TRACK_LOST_STOP_S:
                             cmd_speed = 0.0
                             cmd_wheel = 50.0
@@ -446,12 +575,20 @@ def _run_live_car_loop(
                     else:
                         track_lost_since = None
                         # Clean corner braking: calibrated corner floor in hairpins (never stalling)
-                        # ramping smoothly up to speed_cap (15-16%) on straights.
+                        # ramping smoothly up to speed_cap on straights.
                         min_turn_speed = min(speed_cap, corner_floor)
                         lo_s = controller.cfg.min_speed
                         hi_s = max(lo_s + 1.0, controller.cfg.max_speed)
                         speed_norm = float(np.clip((res.speed - lo_s) / (hi_s - lo_s), 0.0, 1.0))
-                        cmd_speed = min_turn_speed + speed_norm * (speed_cap - min_turn_speed)
+                        raw_cmd_speed = min_turn_speed + speed_norm * (speed_cap - min_turn_speed)
+                        cmd_speed, is_coasting = coast_brake.apply(
+                            raw_cmd_speed,
+                            corner_floor=min_turn_speed,
+                            algo_speed=res.speed,
+                            min_algo_speed=lo_s,
+                            track_lost=False,
+                            in_wall_hold=in_wall_hold,
+                        )
                         cmd_wheel = res.wheel
                     algo_speed = 0.0 if (res.track_lost and cmd_speed == 0.0) else res.speed
                     car.drive(throttle_pct=cmd_speed, steering_pct=cmd_wheel)
@@ -461,10 +598,11 @@ def _run_live_car_loop(
                         if show_overlay
                         else raw_frame.copy()
                     )
+                    coast_tag = " (COAST)" if is_coasting else ""
                     label_auto = (
                         f"LIVE AUTO | TRACK LOST - STOPPED"
                         if (res.track_lost and cmd_speed == 0.0)
-                        else f"LIVE AUTO | CAP {int(round(speed_cap))}% | OUT {cmd_speed:.1f}%"
+                        else f"LIVE AUTO | CAP {int(round(speed_cap))}% | FLR {corner_floor:.1f}% | OUT {cmd_speed:.1f}%{coast_tag}"
                     )
                     cv2.putText(
                         vis_frame,
@@ -509,14 +647,22 @@ def _run_live_car_loop(
                     fps_t0 = now
                     fps_frames = 0
 
+                st = stream.get_stats()
+                ctrl_fps_val = round(measured_fps, 1)
+                stream_fps_val = round(st.fps, 1)
                 with _state_lock:
                     _state["wheel"] = round(cmd_wheel, 1)
                     _state["speed"] = round(cmd_speed, 1)
                     _state["algo_speed"] = round(algo_speed, 1)
                     _state["elapsed_s"] = round(now - t_start, 1)
-                    _state["fps"] = round(measured_fps, 1)
+                    _state["fps"] = ctrl_fps_val
+                    _state["ctrl_fps"] = ctrl_fps_val
+                    _state["stream_fps"] = stream_fps_val
+                    _state["dt_ms"] = round(raw_dt_ms, 1)
                     _state["frame"] = step
                     _state["rtsp_status"] = f"LIVE ({pkt.age_ms:.0f}ms)"
+                    _state["rtsp_transport"] = st.transport
+                    _state["rtsp_last_error"] = st.last_error
 
                 step += 1
     except Exception as exc:
@@ -534,8 +680,6 @@ def _run_live_car_loop(
 
 def run_simulation_loop() -> None:
     """Background Producer: runs simulator, recorded video, or live WiFi FPV car."""
-    global latest_jpeg_frame
-
     RUN_DIR.mkdir(parents=True, exist_ok=True)
     with _state_lock:
         mode = _state["mode"]
@@ -624,6 +768,7 @@ def run_simulation_loop() -> None:
             next_tick = t_start
             fps_t0 = t_start
             fps_frames = 0
+            coast_brake = PreCornerCoastBrake()
             measured_fps = fps
 
             try:
@@ -700,6 +845,9 @@ def run_simulation_loop() -> None:
                         _state["off_track"] = env.off_track_events
                         _state["elapsed_s"] = round(sim_time_s, 1)
                         _state["fps"] = round(measured_fps, 1)
+                        _state["ctrl_fps"] = round(measured_fps, 1)
+                        _state["stream_fps"] = round(measured_fps, 1)
+                        _state["dt_ms"] = round(1000.0 / max(measured_fps, 0.1), 1)
                         _state["frame"] = step
 
                     step += 1
@@ -782,6 +930,9 @@ def run_simulation_loop() -> None:
                             _state["laps"] = 0
                             _state["elapsed_s"] = round(step * dt, 1)
                             _state["fps"] = round(measured_fps, 1)
+                            _state["ctrl_fps"] = round(measured_fps, 1)
+                            _state["stream_fps"] = round(measured_fps, 1)
+                            _state["dt_ms"] = round(1000.0 / max(measured_fps, 0.1), 1)
                             _state["frame"] = step
 
                         step += 1
@@ -869,6 +1020,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       background: #1f2937;
       color: var(--muted);
       border: 1px solid var(--border);
+    }
+    .badge.warn {
+      background: #78350f;
+      color: #fde68a;
+      border-color: var(--warn);
+      font-weight: 700;
     }
     .badge.live { background: rgba(16,185,129,0.16); color: var(--accent); border-color: var(--accent); }
     .badge.paused { background: rgba(245,158,11,0.16); color: var(--warn); border-color: var(--warn); }
@@ -1428,6 +1585,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <h1>Autonomous RC Control</h1>
     <div class="header-right">
       <button id="btnMute" class="mute-btn" onclick="toggleMute()" title="Toggle Sound &amp; Voice">🔊 Sound</button>
+      <span id="fpsBadge" class="badge" style="display:none;">-- FPS</span>
       <span id="statusBadge" class="badge">STANDBY</span>
     </div>
   </header>
@@ -1548,8 +1706,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <label><input type="checkbox" id="chkOverlay" checked onchange="updateOptions()" /> Overlay</label>
           <label><input type="checkbox" id="chkRecord" checked onchange="updateOptions()" /> Record</label>
           <label>
-            <span id="capLabel">Cap:</span> <strong id="capVal" style="color:var(--warn)">16%</strong>
-            <input type="range" id="speedCapSlider" min="5" max="40" step="1" value="16" oninput="onCapInput()" onchange="updateOptions()" style="width:96px;accent-color:var(--warn);" />
+            <span id="capLabel">Cap:</span> <strong id="capVal" style="color:var(--warn)">17%</strong>
+            <input type="range" id="speedCapSlider" min="5" max="40" step="1" value="17" oninput="onCapInput()" onchange="updateOptions()" style="width:96px;accent-color:var(--warn);" />
+          </label>
+          <label id="floorOptLabel">
+            <span>Flr:</span> <strong id="floorVal" style="color:var(--accent)">14.8% (0x93)</strong>
+            <input type="range" id="cornerFloorSlider" min="14.0" max="16.0" step="0.1" value="14.8" oninput="onFloorInput()" onchange="updateOptions()" style="width:82px;accent-color:var(--accent);" />
           </label>
         </div>
 
@@ -1885,7 +2047,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     let simDirection = 'cw';
     let simSpeedMult = 1.0;
     let isRunning = false;
-    let currentSpeedCap = 16.0;
+    let currentSpeedCap = 17.0;
+    let currentCornerFloor = 14.8;
     let currentManualSpeed = 40.0;
     const heldKeys = new Set();
     let manualWs = null;
@@ -3084,8 +3247,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         if (target) {
           setModeDirect(target);
         } else {
+          const catIds = { drive: 'catDrive', sim: 'catSim', video: 'catVideo' };
           ['drive', 'sim', 'video'].forEach(c => {
-            const btn = document.getElementById('cat_' + c);
+            const btn = document.getElementById(catIds[c]);
             if (btn) btn.classList.toggle('active', c === 'video');
           });
           document.getElementById('subDrive').style.display = 'none';
@@ -3160,13 +3324,27 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         currentManualSpeed = val || 40.0;
         document.getElementById('capVal').textContent = Math.round(currentManualSpeed) + '%';
       } else {
-        currentSpeedCap = val || 16.0;
+        currentSpeedCap = val || 17.0;
         document.getElementById('capVal').textContent = Math.round(currentSpeedCap) + '%';
       }
     }
 
+    function formatFloorLabel(pct) {
+      const raw = Math.max(0, Math.min(255, Math.round(128 + (pct / 100.0) * 127)));
+      return pct.toFixed(1) + '% (0x' + raw.toString(16).toUpperCase().padStart(2, '0') + ')';
+    }
+
+    function onFloorInput() {
+      const el = document.getElementById('cornerFloorSlider');
+      if (!el) return;
+      const val = parseFloat(el.value);
+      currentCornerFloor = Number.isFinite(val) ? Math.round(val * 10) / 10 : 14.8;
+      document.getElementById('floorVal').textContent = formatFloorLabel(currentCornerFloor);
+    }
+
     async function updateOptions() {
       onCapInput();
+      onFloorInput();
       if (document.activeElement) document.activeElement.blur();
       await fetch('/api/options', {
         method: 'POST',
@@ -3175,6 +3353,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           show_overlay: document.getElementById('chkOverlay').checked,
           record_live: document.getElementById('chkRecord').checked,
           speed_cap: currentSpeedCap,
+          corner_floor: currentCornerFloor,
           manual_speed: currentManualSpeed
         })
       });
@@ -3588,19 +3767,31 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         }
 
         const badge = document.getElementById('statusBadge');
+        const fpsBadge = document.getElementById('fpsBadge');
         if (countdownActive) {
           badge.textContent = 'GET READY...';
           badge.className = 'badge paused';
+          fpsBadge.style.display = 'none';
         } else if (data.running && data.paused) {
           badge.textContent = 'PAUSED';
           badge.className = 'badge paused';
+          fpsBadge.style.display = 'none';
         } else if (data.running) {
+          const ctrlFps = (typeof data.ctrl_fps === 'number') ? data.ctrl_fps : data.fps;
+          const camFps = (typeof data.stream_fps === 'number') ? data.stream_fps : data.fps;
           const extra = data.rtsp_status ? (' | ' + data.rtsp_status) : '';
-          badge.textContent = 'LIVE ' + data.fps.toFixed(0) + ' FPS' + extra;
+          badge.textContent = 'LIVE ' + ctrlFps.toFixed(0) + ' Hz' + extra;
           badge.className = 'badge live';
+          const dtMs = Math.round(data.dt_ms || 0);
+          const lowFps = (data.frame > 10) && ((ctrlFps < 18) || (dtMs > 60));
+          fpsBadge.style.display = 'inline-block';
+          fpsBadge.textContent = (lowFps ? '⚠ ' : '') + 'Ctrl ' + ctrlFps.toFixed(1) + ' Hz | Cam ' + camFps.toFixed(1) + ' | ' + dtMs + 'ms';
+          fpsBadge.className = lowFps ? 'badge warn' : 'badge live';
+          if (data.rtsp_last_error) fpsBadge.title = 'RTSP (' + (data.rtsp_transport || 'udp') + '): ' + data.rtsp_last_error;
         } else {
           badge.textContent = 'STANDBY';
           badge.className = 'badge';
+          fpsBadge.style.display = 'none';
         }
 
         document.getElementById('btnStart').disabled = data.running || countdownActive;
@@ -3617,8 +3808,19 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         document.getElementById('chkRecord').checked = !!data.record_live;
         document.getElementById('chkRecord').disabled = data.running;
         const slider = document.getElementById('speedCapSlider');
+        const flrSlider = document.getElementById('cornerFloorSlider');
+        const flrLabel = document.getElementById('floorOptLabel');
         if (typeof data.speed_cap === 'number') currentSpeedCap = data.speed_cap;
+        if (typeof data.corner_floor === 'number') currentCornerFloor = data.corner_floor;
         if (typeof data.manual_speed === 'number') currentManualSpeed = data.manual_speed;
+        if (flrLabel) flrLabel.style.display = (data.mode === 'live:manual') ? 'none' : 'inline-flex';
+        if (flrSlider && document.activeElement !== flrSlider) {
+          flrSlider.value = currentCornerFloor.toFixed(1);
+          document.getElementById('floorVal').textContent =
+            (typeof data.corner_floor_raw_hex === 'string')
+              ? (currentCornerFloor.toFixed(1) + '% (' + data.corner_floor_raw_hex + ')')
+              : formatFloorLabel(currentCornerFloor);
+        }
         if (document.activeElement !== slider) {
           if (data.mode === 'live:manual') {
             document.getElementById('capLabel').textContent = 'Speed:';
@@ -3693,6 +3895,9 @@ async def api_status() -> dict:
         snapshot = dict(_state)
     snapshot["available_videos"] = _cached_videos
     snapshot["calibration"] = _active_calibration.to_status_dict()
+    snapshot["corner_floor_raw_hex"] = (
+        f"0x{throttle_pct_to_raw(snapshot['corner_floor'], _active_calibration.to_car_config()):02X}"
+    )
     snapshot["artifacts"] = {
         name: (RUN_DIR / name).exists() and (name == "snapshot.jpg" or not snapshot["running"])
         for name in ALLOWED_ARTIFACTS
@@ -3730,6 +3935,11 @@ async def api_set_options(req: OptionsRequest) -> dict:
             _state["speed_cap"] = float(
                 np.clip(req.speed_cap, LIVE_SPEED_CAP_MIN, LIVE_SPEED_CAP_MAX)
             )
+        if req.corner_floor is not None:
+            _state["corner_floor"] = round(
+                float(np.clip(req.corner_floor, LIVE_CORNER_FLOOR_MIN, LIVE_CORNER_FLOOR_MAX)),
+                1,
+            )
         if req.manual_speed is not None:
             _state["manual_speed"] = float(
                 np.clip(req.manual_speed, MANUAL_SPEED_MIN, MANUAL_SPEED_MAX)
@@ -3743,6 +3953,8 @@ async def api_set_options(req: OptionsRequest) -> dict:
             "show_overlay": _state["show_overlay"],
             "record_live": _state["record_live"],
             "speed_cap": _state["speed_cap"],
+            "corner_floor": _state["corner_floor"],
+            "corner_floor_raw_hex": f"0x{throttle_pct_to_raw(_state['corner_floor'], _active_calibration.to_car_config()):02X}",
             "manual_speed": _state["manual_speed"],
             "sim_direction": _state["sim_direction"],
             "sim_speed_mult": _state["sim_speed_mult"],
@@ -3830,12 +4042,20 @@ def _apply_manual_command(throttle: float, steering: float) -> tuple[float, floa
             if _active_car is not None and _state["mode"] == "live:manual" and not _stop_event.is_set():
                 if get_control_authority().owner == ControlOwner.OVERHEAD_AUTO:
                     return 0.0, 50.0
-                if (thr, steer) != _last_dispatched_manual:
+                car = _active_car
+                watchdog_tripped = (
+                    thr != 0.0
+                    and car.get_state().throttle_pct == 0.0
+                    and not car.estop_latched
+                )
+                if (thr, steer) != _last_dispatched_manual or watchdog_tripped:
                     _last_dispatched_manual = (thr, steer)
-                    car = _active_car
                     should_dispatch = True
-        if should_dispatch and car is not None:
-            car.drive(throttle_pct=thr, steering_pct=steer)
+        if car is not None:
+            if should_dispatch:
+                car.drive(throttle_pct=thr, steering_pct=steer)
+            else:
+                car.touch_watchdog()
     return thr, steer
 
 
@@ -3849,7 +4069,10 @@ async def api_manual_cmd(req: ManualCmdRequest) -> dict:
             "throttle": 0.0,
             "steering": 50.0,
         }
-    thr, steer = await asyncio.to_thread(_apply_manual_command, req.throttle, req.steering)
+    try:
+        thr, steer = await asyncio.to_thread(_apply_manual_command, req.throttle, req.steering)
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail=f"Car UDP transport error: {exc}") from exc
     return {"ok": True, "throttle": thr, "steering": steer}
 
 
@@ -3897,6 +4120,7 @@ async def api_snapshot() -> dict:
 async def api_start() -> dict:
     """Start the background Producer thread."""
     global _worker_thread, _manual_throttle, _manual_steering, _manual_cmd_ts, _last_dispatched_manual
+    await asyncio.to_thread(_wait_raw_copy, 5.0)
     with _state_lock:
         if _state["running"] or (_worker_thread is not None and _worker_thread.is_alive()):
             return {"ok": True, "running": True}
@@ -3921,7 +4145,12 @@ async def api_start() -> dict:
         _state["speed"] = 0.0
         _state["algo_speed"] = 0.0
         _state["fps"] = 0.0
+        _state["ctrl_fps"] = 0.0
+        _state["stream_fps"] = 0.0
+        _state["dt_ms"] = 0.0
         _state["rtsp_status"] = ""
+        _state["rtsp_transport"] = ""
+        _state["rtsp_last_error"] = ""
         _worker_thread = threading.Thread(target=run_simulation_loop, daemon=True)
         _worker_thread.start()
     return {"ok": True, "running": True}
@@ -3969,6 +4198,7 @@ async def api_emergency_stop() -> dict:
 @app.get("/download/all.zip")
 async def download_all_zip() -> Response:
     """Bundle all available run artifacts into a single downloadable ZIP archive."""
+    await asyncio.to_thread(_wait_raw_copy, 5.0)
     with _state_lock:
         is_running = bool(_state["running"])
     files = [
@@ -3992,6 +4222,12 @@ async def download_artifact(filename: str) -> FileResponse:
     """Download telemetry.csv, overlay.mp4, raw.mp4, or snapshot.jpg from the latest run."""
     if filename not in ALLOWED_ARTIFACTS:
         raise HTTPException(status_code=404, detail="Unknown artifact")
+    with _state_lock:
+        is_running = bool(_state["running"])
+    if is_running and filename != "snapshot.jpg":
+        raise HTTPException(status_code=409, detail="Run is still active; stop before downloading run artifacts")
+    if filename == "raw.mp4":
+        await asyncio.to_thread(_wait_raw_copy, 5.0)
     path = RUN_DIR / filename
     if not path.exists():
         raise HTTPException(status_code=404, detail="Artifact not generated yet")

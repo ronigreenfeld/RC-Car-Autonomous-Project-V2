@@ -15,10 +15,9 @@ Features:
       SPACE               emergency stop
       Q / ESC / close X   clean exit (stops & centers the car)
 
-Decoupled from video:
-  By default, runs with a lightweight HUD dashboard canvas. A future video
-  layer (`video_stream.py`) can be plugged in via `frame_provider` to render
-  the exact same HUD over live camera frames without changing driving logic.
+Live video integration:
+  By default (`enable_video=True`), overlays the HUD directly onto the live
+  RTSP camera feed via `VideoStream` (`--no-video` falls back to a HUD canvas).
 """
 
 from __future__ import annotations
@@ -33,6 +32,7 @@ from typing import Any, Callable
 import cv2
 import numpy as np
 
+from src.hardware.calibration import load_calibration
 from src.hardware.car_config import CarConfig, DEFAULT_CONFIG
 from src.hardware.car_control import CarController, CarState
 from src.hardware.video_stream import StreamStats, VideoStream
@@ -52,6 +52,7 @@ VK_1 = 0x31
 VK_9 = 0x39
 VK_A = 0x41
 VK_D = 0x44
+VK_E = 0x45
 VK_P = 0x50
 VK_Q = 0x51
 VK_S = 0x53
@@ -124,6 +125,7 @@ def draw_hud(
     focused: bool,
     held_keys: tuple[bool, bool, bool, bool],
     video_stats: StreamStats | None = None,
+    estop_latched: bool = False,
 ) -> np.ndarray:
     """Render live telemetry (speed %, steering %, angle, video FPS/age, active keys)."""
     h, w = frame.shape[:2]
@@ -134,9 +136,13 @@ def draw_hud(
     cv2.rectangle(overlay, (0, h - 42), (w, h), (20, 20, 20), -1)
     cv2.addWeighted(overlay, 0.72, frame, 0.28, 0, frame)
 
-    # Focus status badge
-    status_text = "ACTIVE - READY TO DRIVE" if focused else "CLICK WINDOW TO FOCUS"
-    status_color = (80, 220, 100) if focused else (0, 165, 255)
+    # Focus / E-STOP status badge
+    if estop_latched:
+        status_text = "E-STOP LATCHED (Press E to resume)"
+        status_color = (60, 60, 255)
+    else:
+        status_text = "ACTIVE - READY TO DRIVE" if focused else "CLICK WINDOW TO FOCUS"
+        status_color = (80, 220, 100) if focused else (0, 165, 255)
     cv2.putText(frame, status_text, (16, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.62, status_color, 2)
     cv2.putText(
         frame,
@@ -213,17 +219,46 @@ def draw_hud(
         cv2.rectangle(frame, (kx, ky), (kx + 28, ky + 26), (140, 140, 140), 1)
         cv2.putText(frame, label, (kx + 7, ky + 19), cv2.FONT_HERSHEY_SIMPLEX, 0.55, text_col, 2)
 
+    # Prominent center E-STOP banner when latched
+    if estop_latched:
+        banner_y0 = h // 2 - 26
+        banner_y1 = h // 2 + 26
+        cv2.rectangle(frame, (40, banner_y0), (w - 40, banner_y1), (0, 0, 190), -1)
+        cv2.rectangle(frame, (40, banner_y0), (w - 40, banner_y1), (255, 255, 255), 2)
+        cv2.putText(
+            frame,
+            "E-STOP LATCHED  -  PRESS E TO RESUME",
+            (68, h // 2 + 8),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.72,
+            (255, 255, 255),
+            2,
+        )
+
     # Footer controls legend
     cv2.putText(
         frame,
-        "HOLD W/S: drive | HOLD A/D: steer | UP/DOWN or 1-0: speed | P: snap | SPACE: stop | Q/ESC: quit",
+        "W/S: drive | A/D: steer | UP/DOWN,1-0: speed | P: snap | SPACE: E-STOP | E: resume | Q/ESC: quit",
         (10, h - 15),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.4,
+        0.38,
         (210, 210, 210),
         1,
     )
     return frame
+
+
+def resolve_manual_car_config(
+    config: CarConfig | None = None,
+    use_calibration: bool = True,
+) -> CarConfig:
+    """Resolve the CarConfig for manual driving (loads car_calibration.json by default)."""
+    if config is not None:
+        return config
+    try:
+        return load_calibration(enabled=use_calibration).to_car_config()
+    except Exception:
+        return DEFAULT_CONFIG
 
 
 def run_manual_drive(
@@ -234,11 +269,13 @@ def run_manual_drive(
     video_backend: str = "auto",
     rtsp_url: str | None = None,
     frame_provider: Callable[[], tuple[bool, Any]] | None = None,
+    use_calibration: bool = True,
 ) -> None:
     """Run the hold-to-drive manual control loop (with live RTSP video by default).
 
     Args:
-        config: Optional `CarConfig` override. Uses `DEFAULT_CONFIG` if omitted.
+        config: Optional `CarConfig` override. If omitted, loads `car_calibration.json`
+            when `use_calibration=True` (falling back to `DEFAULT_CONFIG` if missing).
         initial_speed_pct: Starting forward/reverse speed percentage (10..100).
         enable_video: If True (default) and `frame_provider` is None, starts a
             `VideoStream` automatically in the background.
@@ -246,8 +283,9 @@ def run_manual_drive(
         video_backend: Video backend ("auto", "ffmpeg", or "opencv").
         rtsp_url: Optional RTSP URL override (e.g. to test ch00_0 vs ch00_1).
         frame_provider: Optional custom callable returning `(is_active, bgr_frame)`.
+        use_calibration: Whether to load `car_calibration.json` when `config` is None.
     """
-    cfg = config or DEFAULT_CONFIG
+    cfg = resolve_manual_car_config(config=config, use_calibration=use_calibration)
     speed_pct = max(10, min(100, int(initial_speed_pct)))
     poller = WindowsKeyPoller(WINDOW_TITLE)
 
@@ -287,7 +325,8 @@ def run_manual_drive(
         print("  UP / DOWN or +/-    change speed preset by +/-10%")
         print("  1..9, 0             set speed preset to 10%..90%, 0 = 100%")
         print("  P                   save screenshot to ./assets")
-        print("  SPACE               emergency stop")
+        print("  SPACE               emergency stop (latched)")
+        print("  E                   clear E-STOP latch and resume driving")
         print("  Q / ESC             quit safely")
 
         with CarController(config=cfg) as car:
@@ -305,6 +344,12 @@ def run_manual_drive(
                     if poller.was_just_pressed(VK_SPACE):
                         car.emergency_stop()
                         last_cmd = (0.0, 50.0)
+                        print("E-STOP latched. Press E to resume driving.")
+
+                    if poller.was_just_pressed(VK_E) and car.estop_latched:
+                        car.clear_estop()
+                        last_cmd = (0.0, 50.0)
+                        print("E-STOP cleared. Ready to drive.")
 
                     if poller.was_just_pressed(VK_P) and last_rendered is not None:
                         os.makedirs(SCREENSHOT_DIR, exist_ok=True)
@@ -342,9 +387,11 @@ def run_manual_drive(
                     w_down = s_down = a_down = d_down = False
 
                 cmd = compute_drive_command(w_down, s_down, a_down, d_down, speed_pct)
-                if cmd != last_cmd:
+                if cmd != last_cmd or (cmd[0] != 0.0 and car.get_state().throttle_pct == 0.0 and not car.estop_latched):
                     car.drive(cmd[0], cmd[1])
                     last_cmd = cmd
+                elif cmd[0] != 0.0:
+                    car.touch_watchdog()
 
                 # Fetch latest frame without blocking; redraw ONLY on a new frame
                 # or HUD state change so we don't flood Win32 cv2.imshow at 200 Hz.
@@ -371,6 +418,7 @@ def run_manual_drive(
                     cmd,
                     speed_pct,
                     focused,
+                    car.estop_latched,
                     (w_down, a_down, s_down, d_down),
                     video_stats.status if video_stats is not None else None,
                 )
@@ -396,6 +444,7 @@ def run_manual_drive(
                         focused,
                         (w_down, a_down, s_down, d_down),
                         video_stats=video_stats,
+                        estop_latched=car.estop_latched,
                     )
                     last_rendered = canvas
                     last_ui_signature = ui_signature
@@ -441,6 +490,11 @@ def _parse_args() -> argparse.Namespace:
         default=40,
         help="Initial speed preset percentage 10..100 (default: 40).",
     )
+    parser.add_argument(
+        "--no-calibration",
+        action="store_true",
+        help="Ignore car_calibration.json and use DEFAULT_CONFIG.",
+    )
     return parser.parse_args()
 
 
@@ -452,5 +506,6 @@ if __name__ == "__main__":
         rtsp_transport=args.transport,
         video_backend=args.backend,
         rtsp_url=args.url,
+        use_calibration=not args.no_calibration,
     )
 

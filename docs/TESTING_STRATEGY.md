@@ -10,7 +10,7 @@ Our verification strategy combines fast deterministic unit/API tests with a 7-co
 flowchart TD
     L3["Tier 3: Real-Video & Live-Track Regression<br/>data/milestone_run28, pink/white FPV logs + overhead sync"]
     L2["Tier 2: 7-Config 60s Headless Simulator Matrix<br/>3 Legacy (0 ms) + 4 Realistic Sim-to-Real (200 ms FIFO, CW/CCW)"]
-    L1["Tier 1: 42 Automated Unit & FastAPI Integration Tests<br/>python -m unittest tests/test_system.py -v (~3s, 100% deterministic)"]
+    L1["Tier 1: 86 Automated Unit & FastAPI Integration Tests<br/>python -m unittest tests/test_system.py -v (~19s, 100% deterministic)"]
 
     L1 --> L2 --> L3
 ```
@@ -24,13 +24,13 @@ Run with:
 python -m unittest tests/test_system.py -v
 ```
 
-Currently **42 automated tests** covering:
-- **Vision & Polarity:** `white_on_dark`, `black_on_white` (including live polarity lock refusing `white_on_dark` flip on gray floor), and `black_on_pink` (including immediate Frame-1 `TRACK LOST` on wood table).
-- **Expanded BEV & Geometry:** Virtual A4 scale/parallelism invariance under `400×251` (`k = 1.25`, `y_bot = 0.96`), `valid_bev_mask` rejection of out-of-FOV black triangles, rear-axle `y_v = wheelbase_m + camera_blind_spot_m + dy_bev_m`.
-- **Glare & Chaining:** `7×7` elliptical glare-crack border classification (`5 px` white gap stays border, real dashes stay dashes), forward-only step-1 dash chaining (no backward flip on horizontal pairs), geometric tangent projection (`|dx| >= 12 px`), and `_target_jump_strikes` S-bend bypass.
-- **3-Layer Control & Safety:** $C^1$-smooth progressive steering boost (`alpha = 3.0`), asymmetric `_smooth_la_ratio` EMA (`0.80` down / `0.22` up), lowest-observed-row Virtual Bumper, unified Wall-Hold hysteresis (`40f` wall / `20f` no-wall caps, weak-frame non-reset, bumper suppression, immediate Frame-1 off-surface stop, `speed = 0.0` on all `TRACK LOST` paths).
-- **Calibration & Isolation:** Central JSON loading, clamping out-of-range/non-finite (`NaN`/`Inf`) values, slow-radius protection against fast slip diameters, and strict isolation of tests/simulators from local `car_calibration.json`.
-- **Simulators & Web API:** Legacy/Realistic mode switching without state leakage, directional lap counting (`>= 75%` progress), FastAPI endpoints (`/api/mode`, `/api/status`, `/api/upload_video`), and defensive input guards (`None`/empty frames, zero/negative geometry validation).
+Currently **86 automated tests** covering:
+- **Vision & Polarity:** `white_on_dark`, `black_on_white` (locked via `lock_white_polarity=True`), and `black_on_pink` (adaptive CIELAB/blackhat thresholds, locked via `lock_pink_polarity=True` so bright gray floor immediately triggers `TRACK LOST` with `speed = 0.0`).
+- **Expanded BEV & Geometry:** Virtual A4 scale/parallelism invariance under `400×251` (`k = 1.25`, `y_bot = 0.96`), `valid_bev_mask`, rear-axle `y_v = wheelbase_m + camera_blind_spot_m + dy_bev_m`, calibrated `min_half_w` island rejection, `_lane_half_width_ema` outlier rejection & `[0.75, 1.15]` clamp, per-frame `L ↔ R` swap lock, and `V3` dual-edge `d == 0` dash anchor.
+- **Glare, Blur & Chaining:** `7×7` elliptical glare-crack closing, `3-clique` + `pink_halo` sign filters, forward-only wall-bounded dash chaining, geometric tangent projection, and adaptive `LapVar` Blur Gate (`D-term` damping + `d == 0` Hold blur guard).
+- **3-Layer Control & Safety:** $C^1$ progressive steering boost (`alpha = 3.0`), localized $C^1$ center-softening (`c = 0.70`), cliff-free straightaway `la_ratio` (`alpha_up = 0.30`), directional Heading-Invariant Bend Guard (`d >= 3`), Return-Aware Virtual Bumper, full `HOLD`/`LOST -> PP` state resets, `40 px`-span speed horizon + crooked-car gate (`|W - 50| > 15%`), and unified Wall-Hold (`40f`/`20f` caps with 3-frame low-walls debounce, `38.0°` slope guard, `H6 @ 25%`).
+- **Hardware Safety & Calibration:** Atomic `_estop_latched`, `0.5 s` command-age watchdog + `touch_watchdog()`, `VideoStream` validation & live FPS decay, central JSON clamping, and strict test isolation from `car_calibration.json`.
+- **Simulators & Web API:** Legacy/Realistic mode switching, calibrated `dim`/`uneven` lighting + deterministic `--faults`, FastAPI endpoints (`/api/mode`, `/api/status`, `/api/upload_video`, mid-run `409` download guard), and defensive input guards.
 
 ---
 

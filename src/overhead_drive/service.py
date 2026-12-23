@@ -563,6 +563,11 @@ class OverheadDriveService:
             self._mode = target_mode
             self._stop_event.clear()
             self._ctrl.reset_to_idle()
+            if self._car_hw is not None and hasattr(self._car_hw, "clear_estop"):
+                try:
+                    self._car_hw.clear_estop()
+                except Exception:
+                    pass
             self._last_output = DriveControlOutput(fsm_state="IDLE")
             self._last_ws_recv_s = time.perf_counter()
 
@@ -733,6 +738,11 @@ class OverheadDriveService:
             self._authority.release(ControlOwner.OVERHEAD_AUTO)
             self._clear_live_overlay()
             self._ctrl.reset_to_idle()
+            if self._car_hw is not None and hasattr(self._car_hw, "clear_estop"):
+                try:
+                    self._car_hw.clear_estop()
+                except Exception:
+                    pass
             self._last_output = DriveControlOutput(fsm_state="IDLE")
             self._connected = False
             self._ctrl_thread = None
@@ -812,6 +822,11 @@ class OverheadDriveService:
             self._close_telemetry_csv_locked()
             self._run_started_wall_s = None
             self._ctrl.reset_to_idle()
+            if self._car_hw is not None and hasattr(self._car_hw, "clear_estop"):
+                try:
+                    self._car_hw.clear_estop()
+                except Exception:
+                    pass
             self._last_output = DriveControlOutput(fsm_state="IDLE")
             self._push_live_overlay(self._last_output, force=True)
             bound_ref = self._fpv_bound_to_referee
@@ -920,6 +935,11 @@ class OverheadDriveService:
         """Explicit user release from latched E_STOP back to IDLE."""
         with self._lock:
             self._ctrl.clear_estop()
+            if self._car_hw is not None and hasattr(self._car_hw, "clear_estop"):
+                try:
+                    self._car_hw.clear_estop()
+                except Exception:
+                    pass
             self._last_output = DriveControlOutput(fsm_state="IDLE")
             self._last_message = "E-STOP cleared (IDLE — click Start Drive when ready)"
             self._push_live_overlay(self._last_output, force=True)
@@ -941,6 +961,11 @@ class OverheadDriveService:
             self._send_actuator(50.0, 0.0)
             self._authority.release(ControlOwner.OVERHEAD_AUTO)
             self._ctrl.reset_to_idle()
+            if self._car_hw is not None and hasattr(self._car_hw, "clear_estop"):
+                try:
+                    self._car_hw.clear_estop()
+                except Exception:
+                    pass
             self._last_output = DriveControlOutput(fsm_state="IDLE")
             if self._mode == "sim" and self._sim is not None:
                 self._sim.latency_ms = self._cfg.sim_latency_ms

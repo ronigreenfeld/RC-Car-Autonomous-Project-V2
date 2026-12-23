@@ -10,7 +10,7 @@ This document describes the physical WiFi FPV RC car protocol, low-latency RTSP 
 | :--- | :--- | :--- |
 | **Control Transport** | Protocol / Endpoint | 16-byte UDP packets to `192.168.4.1:8080` (configurable) |
 | **Control Refresh** | Heartbeat / Dispatch | `40 Hz` background heartbeat + immediate dispatch on update |
-| **Fail-Safe** | Watchdog & Error Guard | Auto-neutral on stop/exit, `350 ms` manual WS watchdog, consecutive `OSError` guard in `CarController.drive()` |
+| **Fail-Safe** | Watchdog & Error Guard | Atomic `_estop_latched`, `0.5 s` command-age watchdog + `touch_watchdog()` keepalive, `350 ms` manual WS watchdog, consecutive `OSError` guard in `CarController.drive()` |
 | **Video Transport** | RTSP / Decoder | `rtsp://192.168.4.1/live` via FFmpeg subprocess (`yuv420p`, `640×360 @ 25 FPS`) |
 | **Low-Latency Flags** | FFmpeg Options | `-fflags nobuffer+discardcorrupt -flags low_delay -reorder_queue_size 0` + zero-queue latest-frame slot |
 | **End-to-End Latency** | Measured Live Lag | `~180–220 ms` (`~5` frames at `25 FPS`) |
@@ -29,7 +29,7 @@ Measured directly on the reference micro-RC chassis with a tape measure and conf
 | **Car Width** (widest rear track) | `3.2 cm` (`0.032 m`) | `RealisticVehicle.car_width_m` |
 | **Turning Diameter (Right / Left)** | `25.0 cm` / `36.0 cm` | `min_turn_radius_right_m = 0.125`, `left_m = 0.180` |
 | **Neutral Servo Byte** | `0x74` (`116`) | `CarConfig.steering_raw_center` |
-| **Live Corner Floor / Straight Cap** | `14.0%` / `16.0%` | `live_corner_floor`, `LIVE_SPEED_CAP` |
+| **Live Corner Floor / Straight Cap** | `14.5%` / `16.0%` | `live_corner_floor`, `LIVE_SPEED_CAP` |
 
 ---
 

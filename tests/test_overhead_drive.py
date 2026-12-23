@@ -1021,7 +1021,10 @@ class TestOverheadAutonomousDriving(unittest.TestCase):
             self.assertAlmostEqual(live_cfg["min_lookahead_px"], 50.0, places=1)
             self.assertAlmostEqual(live_cfg["latency_comp_s"], 0.14, places=2)
             self.assertEqual(live_cfg["watchdog_timeout_ms"], 300)
-            self.assertAlmostEqual(live_cfg["live_corner_floor"], 14.5, places=1)
+            from src.hardware.calibration import load_calibration
+
+            expected_floor = float(load_calibration(enabled=True).live_corner_floor)
+            self.assertAlmostEqual(live_cfg["live_corner_floor"], expected_floor, places=1)
 
             # Verify controller live corner floor at speed_cap=16% stays >= 14.5% (no stall)
             cl = _make_circle_waypoints(320.0, 180.0, 70.0, n=120, cw=True)

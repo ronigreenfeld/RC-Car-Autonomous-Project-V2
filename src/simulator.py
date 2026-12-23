@@ -4,7 +4,7 @@ Implements:
 1. RCVehicle: Ackermann / kinematic bicycle model with first-order motor lag
    and realistic Gaussian steering noise.
 2. TrackEnvironment: Procedural 2000x2000 top-down race track generated from
-   2D waypoints via closed-loop Catmull-Rom spline interpolation (matching the
+   C1 line/arc segments with periodic B-spline smoothing (matching the
    winding S-curves and hairpins of the physical lab mat).
 3. render_fpv(x, y, theta): Warps the forward 2D viewing trapezoid into a
    640x360 low-angle FPV frame compatible with src/vision_core.py.

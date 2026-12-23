@@ -52,11 +52,11 @@ flowchart LR
 ```mermaid
 flowchart TD
     S1["1. Input & Expanded IPM BEV<br/>640×360 FPV → 400×251 BEV (k=1.25, y_bot=0.96)<br/>+ eroded valid_bev_mask (excludes out-of-FOV triangles)"]
-    S2["2. Surface Polarity & CIELAB Masking<br/>white_on_dark | locked black_on_white | black_on_pink<br/>(A≥142, A-B≥16, L≥55) + 7×7 elliptical glare-crack closing"]
-    S3["3. Border Raycast & Forward Dash Chaining<br/>Dual-border raycast (walls_mask) + bottom-seed dash chaining<br/>(step-1 forward-only cy≤curr_y+2, _segment_crosses_wall)"]
-    S4["4. Trajectory Fitting & U-Turn Tangent Guard<br/>5-dash steering polynomial (raw 6+ for far braking)<br/>+ geometric unit tangent projection (y_span<24 & |dx|≥12)"]
-    S5["5. Clean 3-Layer Steering Controller<br/>Layer 1: Asymmetric Pure Pursuit + C¹ boost (α=3.0)<br/>Layer 2: CTE D-term (kd=6.5, ±14%)<br/>Layer 3: Lowest-row Virtual Bumper (0.85–0.96 bh, ±18%)"]
-    S6["6. Speed Planner & Wall-Hold Safety Machine<br/>Curvature/far-dx/steer-angle braking<br/>+ Unified Wall-Hold (40f/20f caps) & Frame-1 TRACK LOST"]
+    S2["2. Surface Polarity & CIELAB Masking<br/>white_on_dark | locked black_on_white | locked black_on_pink<br/>(adaptive A/A-B/L) + 7×7 elliptical glare-crack closing"]
+    S3["3. Border Raycast, V3 Anchor & Dash Chaining<br/>Per-frame L↔R swap lock + V3 d==0 anchor + bottom-seed chaining<br/>(step-1 forward-only cy≤curr_y+2, _segment_crosses_wall)"]
+    S4["4. Trajectory Fitting, Blur Gate & Bend Guard<br/>5-dash steering polynomial (raw 6+ for far braking)<br/>+ LapVar Blur Gate + Directional Bend Guard (d≥3)"]
+    S5["5. Clean 3-Layer Steering Controller<br/>Layer 1: Asymmetric Pure Pursuit + C¹ boost (α=3.0) + c=0.70 soft center<br/>Layer 2: Blur-damped CTE D-term (kd=6.5, ±14%)<br/>Layer 3: Return-Aware Virtual Bumper (0.85–0.96 bh, ±18%)"]
+    S6["6. Speed Planner & Wall-Hold Safety Machine<br/>40px-span horizon + crooked-car gate (|W-50|>15%)<br/>+ Unified Wall-Hold (40f/20f caps) & Frame-1 TRACK LOST"]
 
     S1 --> S2 --> S3 --> S4 --> S5 --> S6
 ```
@@ -66,7 +66,7 @@ flowchart TD
    - Projects `640×360` FPV frames onto a calibrated `400×251` Bird's-Eye View (`k = 1.25` horizontal FOV expansion, `y_bot = 0.96` bottom extension, isotropic `1/880 m/px`) preserving the A4-calibrated `3.91×` perspective ratio.
    - Warps an eroded `valid_bev_mask` (`7×7` kernel) and fills out-of-FOV triangles with median surface luminance before `MORPH_BLACKHAT(15, 15)` so black warp borders never create false dashes or walls.
 2. **Surface Polarity & Glare-Immune Classification (`_resolve_polarity`, `_lab_masks`):**
-   - Supports three track surfaces: `white_on_dark` (asphalt), `black_on_white` (white Bristol paper, locked once acquired in live mode via `lock_white_polarity=True`), and `black_on_pink` (pink vinyl mat, CIELAB `A >= 142`, `A - B >= 16`, `L >= 55`).
+   - Supports three track surfaces: `white_on_dark` (asphalt), `black_on_white` (white Bristol paper, locked via `lock_white_polarity=True`), and `black_on_pink` (pink vinyl mat, illumination-adaptive CIELAB `a_min = 133..136`, `ab_min = 10..13`, `l_min = 38..55`, locked via `lock_pink_polarity=True`).
    - Uses a `7×7` elliptical morphological closing (`cv2.MORPH_ELLIPSE`) **strictly for connected-component border vs. dash classification**, bridging fluorescent glare cracks in borders without altering un-closed pixel geometry for dash centroids or border edges.
 3. **Border Raycast & Forward-Only Dash Chaining (`_scan_bev_borders`, `_chain_bev_dashes`):**
    - Dual-border raycasting scans outward from the lane seed on `walls_mask` with an arch-closing guard (`xr - xl < 35 px`) to prevent fake center points through horizontal U-turn walls.
@@ -75,12 +75,12 @@ flowchart TD
    - Fits `poly_coeffs` to at most the **5 nearest dashes** (`max_poly_fit_dashes = 5`) so an upcoming opposite S/U bend does not flatten current-turn steering, while retaining raw dashes `6+` for early far-lookahead braking.
    - When dashes lie nearly horizontal in tight hairpins (`y_span < 14 px`, or `<= 3` dashes with `y_span < 24 px`, or `has_arch_fold`), replaces ill-conditioned `x(y)` fitting with **geometric unit tangent projection** (guarded by `|dx| >= 12 px`).
 5. **Strict 3-Layer Steering Controller:**
-   - **Layer 1 — Asymmetric Physical Pure Pursuit:** Computes curvature from the true rear axle (`y_v = wheelbase_m + camera_blind_spot_m + dy_bev_m = 0.040 + 0.0755 + dy_bev_m`), maps curvature asymmetrically (`R_right = 0.125 m` vs. `R_left = 0.180 m`, `steer_gain = 1.25`), applies a $C^1$-smooth quadratic boost (`alpha = 3.0`) above `|s| = 0.50`, and uses an asymmetric lookahead EMA (`alpha_down = 0.80` fast corner attack, `alpha_up = 0.22` slow straight release).
-   - **Layer 2 — Derivative Damping (`kd_cte = 6.5`):** Clamped to `±14%` to damp oscillations on straights and corner exits.
-   - **Layer 3 — Lowest-Observed-Row Virtual Bumper:** Evaluates border proximity strictly on observed BEV rows (`y in [0.85·bh, 0.96·bh]`, zero downward extrapolation), applying up to `±18%` corrective nudge when encroaching past `bumper_margin_pct = 0.62`. Suppressed while Wall-Hold is active.
+   - **Layer 1 — Asymmetric Physical Pure Pursuit:** Computes curvature from the true rear axle (`y_v = wheelbase_m + camera_blind_spot_m + dy_bev_m = 0.040 + 0.0755 + dy_bev_m`), maps curvature asymmetrically (`R_right = 0.125 m` vs. `R_left = 0.180 m`, `steer_gain = 1.25`), applies a $C^1$-smooth quadratic boost (`alpha = 3.0`) above `|s| = 0.50`, localized $C^1$ center-softening (`c = 0.70` for `|u| < 0.35`), a cliff-free straightaway lookahead ramp (`la >= 0.45`, asymmetric EMA `alpha_down = 0.80`, `alpha_up = 0.30`), and a directional Bend Guard (`d >= 3`).
+   - **Layer 2 — Blur-Damped Derivative Damping (`kd_cte = 6.5`):** Clamped to `±14%` and scaled by the adaptive `LapVar` Blur Gate (`d_scale`).
+   - **Layer 3 — Return-Aware Lowest-Observed-Row Virtual Bumper:** Evaluates border proximity strictly on observed BEV rows (`y in [0.85·bh, 0.96·bh]`, zero downward extrapolation), applying up to `±18%` corrective nudge when encroaching past `bumper_margin_pct = 0.62`, smoothly suppressed when `d_cte` indicates return toward center (`|d_cte| ∈ [0.15, 0.55]`) and suppressed during Wall-Hold.
 6. **Speed Planner (`_compute_speed`):**
-   - Modulates normalized speed (`0.0–1.0`) from curvature, far-lookahead lateral offset, and sharp steering angle (`|wheel - 50| >= 30%` -> `min_speed`).
-   - In live mode (`src/app.py`), maps normalized speed onto `[live_corner_floor, LIVE_SPEED_CAP]` (default `14.0%–16.0%`), except `TRACK LOST` which unconditionally outputs `0.0%`.
+   - Evaluates forward offset across a `>= 40 px` vertical span (`max(y_far, y_far_min) <= 0.42 * bh`), locks `min_speed` when crooked (`|wheel - 50| > 15%`) or in Bend Guard, and modulates speed from curvature and steering angle.
+   - In live mode (`src/app.py`), maps normalized speed onto `[live_corner_floor, LIVE_SPEED_CAP]` (default `14.5%–16.0%`), except `TRACK LOST` which unconditionally outputs `0.0%`.
 
 ---
 
@@ -116,10 +116,10 @@ stateDiagram-v2
 | `min_turn_radius_right / left` | `0.125 / 0.180 m` | `0.125 / 0.125 m` | Physical `25 cm` R vs. `36 cm` L turning diameters |
 | `steer_gain / progressive_alpha` | `1.25 / 3.0` | `1.00 / 0.0` | Live Pure Pursuit gain + $C^1$ hairpin authority |
 | `lookahead (str / def / sharp)` | `0.60 / 0.38 / 0.25` | `0.60 / 0.44 / 0.35` | Adaptive BEV lookahead ratios |
-| `la_ema_alpha_down / up` | `0.80 / 0.22` | `0.25 / 0.25` | Fast corner attack / slow straight release |
-| `bumper_margin / max_steer` | `0.62 / 18.0%` | `0.56 / 18.0%` | Lowest-observed-row Virtual Bumper |
+| `la_ema_alpha_down / up` | `0.80 / 0.30` | `0.25 / 0.25` | Fast corner attack / responsive straight release |
+| `bumper_margin / max_steer` | `0.62 / 18.0%` | `0.56 / 18.0%` | Return-aware lowest-observed-row Virtual Bumper |
 | `wall_hold_max / border_max` | `20 / 40 frames` | `20 / 40 frames` | Blind turn-hold caps (`0.80 s` / `1.60 s`) |
-| `live_corner_floor / cap` | `14.0% / 16.0%` | N/A | Live motor stall floor & straight ceiling |
+| `live_corner_floor / cap` | `14.5% / 16.0%` | N/A | Live motor stall floor & straight ceiling |
 
 ---
 

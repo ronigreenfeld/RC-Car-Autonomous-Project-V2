@@ -7,6 +7,7 @@ venv/
 
 # Large video binaries & generated run artifacts
 *.mp4
+!docs/media/*.mp4
 *.avi
 *.zip
 runs/

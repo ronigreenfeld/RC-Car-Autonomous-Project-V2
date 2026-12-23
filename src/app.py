@@ -57,6 +57,9 @@ from src.realistic_sim import (
     RealisticVehicle,
     RealisticVehicleConfig,
 )
+from src.overhead_drive.authority import ControlOwner, get_control_authority, get_shared_car_registry
+from src.overhead_drive.router import overhead_drive_router
+from src.overhead_drive.service import get_overhead_drive_service, shutdown_overhead_drive
 from src.referee.router import referee_router, shutdown_referee
 from src.simulator import LabTrackEnvironment, RCVehicle, TrackEnvironment, WhiteLabTrackEnvironment
 from src.vision_core import LaneController, VisionConfig
@@ -322,9 +325,11 @@ class _ActiveCarGuard:
         with _manual_dispatch_lock:
             with _state_lock:
                 _active_car = self._car
+        get_shared_car_registry().register_external(self._car, owner_tag="live_control")
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         global _active_car
+        get_shared_car_registry().unregister_external(self._car)
         with _manual_dispatch_lock:
             with _state_lock:
                 if _active_car is self._car:
@@ -787,6 +792,9 @@ def run_simulation_loop() -> None:
         with _state_lock:
             _state["running"] = False
             _state["paused"] = False
+        auth = get_control_authority()
+        auth.release(ControlOwner.FPV_AUTO)
+        auth.release(ControlOwner.FPV_MANUAL)
 
 
 @asynccontextmanager
@@ -794,6 +802,7 @@ async def _lifespan(_app: FastAPI):
     try:
         yield
     finally:
+        shutdown_overhead_drive()
         shutdown_referee()
 
 
@@ -803,6 +812,7 @@ app = FastAPI(
     lifespan=_lifespan,
 )
 app.include_router(referee_router)
+app.include_router(overhead_drive_router)
 
 
 DASHBOARD_HTML = """<!DOCTYPE html>
@@ -1320,6 +1330,97 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     .ref-slider-row { display: grid; grid-template-columns: 1fr auto; gap: 4px; font-size: 0.74rem; color: var(--muted); }
     .ref-slider-row input { grid-column: 1 / -1; width: 100%; accent-color: var(--primary); }
     @media (max-width: 820px) { .ref-grid { grid-template-columns: 1fr; } }
+    .od-top-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 2.85fr) minmax(245px, 1fr);
+      gap: 8px;
+      align-items: stretch;
+      margin-bottom: 6px;
+    }
+    .od-stage {
+      background: #000;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+      position: relative;
+      height: min(50vh, 430px);
+    }
+    .od-stage img.od-main-img { width: 100%; height: 100%; object-fit: contain; display: none; user-select: none; }
+    .od-stage img.od-main-img.live { display: block; }
+    .od-pip {
+      position: absolute;
+      right: 8px;
+      bottom: 32px;
+      width: 24%;
+      min-width: 140px;
+      background: #0d121b;
+      border: 1px solid #3b4b66;
+      border-radius: 7px;
+      overflow: hidden;
+      box-shadow: 0 4px 14px rgba(0,0,0,0.6);
+      z-index: 4;
+    }
+    .od-pip.minimized { width: auto; min-width: 0; }
+    .od-pip.minimized img { display: none; }
+    .od-pip-hdr {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 2px 6px;
+      background: rgba(15, 21, 32, 0.92);
+      font-size: 0.65rem;
+      font-weight: 700;
+      color: #cbd5e1;
+      gap: 6px;
+    }
+    .od-pip-btn {
+      background: none;
+      border: none;
+      color: var(--muted);
+      cursor: pointer;
+      font-size: 0.68rem;
+      padding: 0 2px;
+      font-weight: 700;
+    }
+    .od-pip img { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; display: block; }
+    .od-side {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      height: min(50vh, 430px);
+      overflow-y: auto;
+    }
+    .od-adv {
+      background: #101622;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 4px 7px;
+    }
+    .od-adv summary {
+      cursor: pointer;
+      font-size: 0.72rem;
+      font-weight: 700;
+      color: var(--muted);
+      user-select: none;
+    }
+    .od-adv[open] summary { margin-bottom: 5px; color: var(--text); }
+    .od-kpi-row {
+      display: grid;
+      grid-template-columns: 112px repeat(3, 1fr) 130px;
+      gap: 6px;
+      margin-bottom: 6px;
+    }
+    .od-actions-row {
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      gap: 6px;
+      margin-bottom: 5px;
+    }
+    @media (max-width: 820px) { .od-top-grid { grid-template-columns: 1fr; } }
   </style>
 </head>
 <body>
@@ -1335,11 +1436,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <button class="tab-btn active" onclick="showTab('live', this)">Live Control</button>
     <button class="tab-btn" onclick="showTab('logs', this)">Logs &amp; Downloads</button>
     <button class="tab-btn" onclick="showTab('referee', this)">Overhead Referee</button>
+    <button class="tab-btn" onclick="showTab('overhead-drive', this)">Overhead Drive</button>
   </div>
 
   <div id="tab-live" class="panel active">
     <div class="video-box">
-      <img src="/video_feed" alt="Live FPV Overlay Stream" />
+      <img id="liveVideo" src="/video_feed" alt="Live FPV Overlay Stream" />
       <div id="countdownOverlay" class="countdown-overlay">
         <div class="f1-lights">
           <div id="f1b1" class="f1-bulb"></div>
@@ -1509,8 +1611,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
       <div class="ref-side">
         <div class="ref-subtabs">
-          <button class="ref-subbtn active" onclick="showRefSubtab('race', this)">Race &amp; Scoreboard</button>
-          <button class="ref-subbtn" onclick="showRefSubtab('cal', this)">Calibration &amp; Config</button>
+          <button id="btnRefSubRace" class="ref-subbtn active" onclick="showRefSubtab('race', this)">Race &amp; Scoreboard</button>
+          <button id="btnRefSubCal" class="ref-subbtn" onclick="showRefSubtab('cal', this)">Calibration &amp; Config</button>
         </div>
 
         <div id="ref-sub-race" class="ref-subpanel active">
@@ -1632,6 +1734,144 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <button class="ref-btn" onclick="refLoadProfile()">Load</button>
           </div>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="tab-overhead-drive" class="panel">
+    <div class="od-top-grid">
+      <div class="od-stage" id="odStage">
+        <div id="odOfflineOverlay" class="ref-offline">
+          <strong>Overhead Drive — Offline</strong>
+          <span>Click Simulator or Live Overhead to connect</span>
+        </div>
+        <img id="odVideo" class="od-main-img" alt="" />
+        <div id="odPipBox" class="od-pip">
+          <div class="od-pip-hdr">
+            <span>FPV</span>
+            <button id="odPipToggle" class="od-pip-btn" onclick="odTogglePip()" title="Minimize / Show FPV PiP">—</button>
+          </div>
+          <img id="odFpvPipImg" alt="FPV Preview" />
+        </div>
+        <div class="ref-hint">
+          <span id="odStageHint">Mode: IDLE — Verify CW/CCW arrows, press Enter to Start</span>
+          <span id="odPerfMeta">OFFLINE</span>
+        </div>
+      </div>
+
+      <div class="od-side">
+        <div class="ref-row">
+          <button id="odBtnModeSim" class="ref-btn mode-applied" onclick="odSwitchMode('sim')">Simulator</button>
+          <button id="odBtnModeLive" class="ref-btn" onclick="odSwitchMode('live')">Live Overhead</button>
+          <button id="odBtnSpeedMult" class="ref-btn" style="flex:0 0 auto;" onclick="odToggleSimSpeed()" title="Toggle 1x / 2x Simulator playback (Key X)">[X] 1x</button>
+        </div>
+
+        <div id="odCamRow" class="ref-row" style="display:none;">
+          <select id="odCamSel" class="ref-select" onchange="odSwitchLiveCamera(this.value)" title="Select external USB overhead camera"></select>
+        </div>
+
+        <div class="ref-row" style="background:#101622; border:1px solid var(--border); border-radius:6px; padding:4px 7px; font-size:0.71rem;">
+          <span id="odCalPill" style="color:var(--muted);">● Cal: Checking...</span>
+          <button class="ref-btn" style="flex:0 0 auto; padding:2px 7px; font-size:0.69rem;" onclick="odJumpToCalibration()">Calibration →</button>
+        </div>
+
+        <div class="ref-row">
+          <button id="odBtnCw" class="ref-btn mode-applied" onclick="odSetDirection('cw')">↻ CW</button>
+          <button id="odBtnCcw" class="ref-btn" onclick="odSetDirection('ccw')">↺ CCW</button>
+          <span id="odFsmBadge" class="badge" style="flex:0 0 auto; font-size:0.70rem; padding:3px 8px;">IDLE</span>
+        </div>
+
+        <div class="ref-slider-row" title="Max throttle % sent to the car (Keys +/- adjust ±1%)">
+          <span>Speed Cap <small style="opacity:0.72;">(±1%: +/-)</small></span><strong id="odValSpeedCap">56%</strong>
+          <input id="odSlSpeedCap" type="range" min="10" max="100" step="1" value="56" oninput="odApplyConfig()" />
+        </div>
+
+        <div class="ref-row" style="font-size:0.71rem; color:var(--muted); gap:8px;">
+          <label style="display:flex; align-items:center; gap:4px; cursor:pointer; color:var(--text);" title="Record overhead + FPV videos for ZIP export">
+            <input id="odChkRecFpv" type="checkbox" checked onchange="odApplyConfig()" />
+            Record Videos
+          </label>
+          <label style="display:flex; align-items:center; gap:4px; cursor:pointer; color:var(--text);" title="Toggle live FPV RTSP stream/PiP (turn OFF for zero car Wi-Fi RTSP traffic)">
+            <input id="odChkFpvStream" type="checkbox" checked onchange="odApplyConfig()" />
+            FPV Stream
+          </label>
+          <span id="odFpvStatus" style="flex:0 0 auto; font-size:0.66rem; color:var(--muted);">Ready</span>
+        </div>
+
+        <details id="odAdvDetails" class="od-adv">
+          <summary>⚙ Advanced Tuning</summary>
+          <div style="display:flex; flex-direction:column; gap:5px;">
+            <div class="ref-slider-row" title="Farther = smoother on straights, Closer = tighter in hairpins">
+              <span>Lookahead <small style="opacity:0.72;">(far/close)</small></span><strong id="odValLookahead">34 px</strong>
+              <input id="odSlLookahead" type="range" min="18" max="80" step="2" value="34" oninput="odApplyConfig()" />
+            </div>
+            <div class="ref-slider-row" title="Higher = sharper turn response, Lower = calmer steering">
+              <span>Steer Gain <small style="opacity:0.72;">(sharp/calm)</small></span><strong id="odValGain">1.05</strong>
+              <input id="odSlGain" type="range" min="0.50" max="2.20" step="0.05" value="1.05" oninput="odApplyConfig()" />
+            </div>
+            <div id="odLatencyRow" class="ref-slider-row" title="Simulated camera + Wi-Fi command delay (Simulator only)">
+              <span>Sim Latency <small style="opacity:0.72;">(sim only)</small></span><strong id="odValLatency">150 ms</strong>
+              <input id="odSlLatency" type="range" min="0" max="250" step="10" value="150" oninput="odApplyConfig()" />
+            </div>
+            <button class="ref-btn" style="padding:3px 7px; font-size:0.69rem;" onclick="odResetDefaults()">↺ Restore Defaults</button>
+          </div>
+        </details>
+
+        <div id="odStatusMsg" class="ref-cal-feedback" style="margin-top:auto;">Ready — click Simulator or Live Overhead</div>
+      </div>
+    </div>
+
+    <div class="od-kpi-row">
+      <div class="gauge-card">
+        <div class="gauge-title">Steering</div>
+        <svg viewBox="0 0 100 100" width="44" height="44" aria-label="Overhead Steering">
+          <g id="odSteerWheelG" class="steer-wheel-g">
+            <circle cx="50" cy="50" r="40" fill="none" stroke="#3b4963" stroke-width="10" />
+            <rect x="46" y="5" width="8" height="10" rx="2" fill="#ef4444" />
+            <line x1="50" y1="50" x2="14" y2="56" stroke="#475569" stroke-width="8" stroke-linecap="round" />
+            <line x1="50" y1="50" x2="86" y2="56" stroke="#475569" stroke-width="8" stroke-linecap="round" />
+            <line x1="50" y1="50" x2="50" y2="88" stroke="#475569" stroke-width="8" stroke-linecap="round" />
+            <circle cx="50" cy="50" r="12" fill="#1e293b" stroke="#3b82f6" stroke-width="2.5" />
+          </g>
+        </svg>
+        <div id="odWheelVal" class="gauge-digital">50%</div>
+      </div>
+
+      <div class="stat"><div class="label">Laps</div><div id="odLapsVal" class="val">0</div></div>
+      <div class="stat"><div class="label">Off-Track</div><div id="odOffVal" class="val">0</div></div>
+      <div class="stat"><div class="label">Time</div><div id="odTimeVal" class="val">0.0s</div></div>
+
+      <div class="gauge-card">
+        <div class="gauge-title">Speed</div>
+        <svg viewBox="0 0 120 76" width="76" height="44" aria-label="Overhead Speed">
+          <path d="M 14 66 A 46 46 0 0 1 106 66" fill="none" stroke="#263042" stroke-width="10" stroke-linecap="round" />
+          <path d="M 14 66 A 46 46 0 0 1 106 66" fill="none" stroke="url(#spdGrad)" stroke-width="8" stroke-linecap="round" opacity="0.9" />
+          <g id="odSpeedNeedle" class="speed-needle" style="transform: rotate(-90deg);">
+            <line x1="60" y1="66" x2="60" y2="22" stroke="#f8fafc" stroke-width="3.2" stroke-linecap="round" />
+            <circle cx="60" cy="66" r="6" fill="#3b82f6" stroke="#f8fafc" stroke-width="2" />
+          </g>
+        </svg>
+        <div id="odSpeedVal" class="gauge-digital">0%</div>
+        <div id="odCapSub" class="gauge-sub">Cap 56%</div>
+      </div>
+    </div>
+
+    <div class="controls" style="padding:7px 10px;">
+      <div class="od-actions-row">
+        <button id="odBtnStart" class="btn btn-start" onclick="odStartDrive()">Start</button>
+        <button id="odBtnEstop" class="btn btn-stop" onclick="odToggleEstop()">E-STOP</button>
+        <button id="odBtnReset" class="btn btn-restart" onclick="odPost('/api/overhead_drive/reset', {})">Reset</button>
+        <button id="odBtnFinish" class="btn btn-pause" onclick="odFinishRun()">Finish</button>
+        <button id="odBtnDownloadZip" class="btn btn-snap" disabled onclick="odDownloadZip()">⬇ Download ZIP</button>
+      </div>
+      <div class="hotkey-legend">
+        <span><kbd>Enter</kbd> Start</span>
+        <span><kbd>SPACE</kbd> E-STOP/Clear</span>
+        <span><kbd>R</kbd> Reset</span>
+        <span><kbd>ESC</kbd> Finish</span>
+        <span><kbd>+</kbd>/<kbd>-</kbd> Speed Cap (±1%)</span>
+        <span><kbd>X</kbd> 1x/2x (Sim)</span>
+        <span><kbd>D</kbd> CW/CCW</span>
       </div>
     </div>
   </div>
@@ -1897,19 +2137,44 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       if (step) refPost('/api/referee/clear_step', { step });
     }
 
+    function _detachMjpeg(img) {
+      if (!img) return;
+      if (img.getAttribute('src')) {
+        img.src = '';
+        img.removeAttribute('src');
+      }
+    }
+
     function showTab(name, btn) {
       activeTab = name;
       document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
       document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
       document.getElementById('tab-' + name).classList.add('active');
       btn.classList.add('active');
-      document.body.classList.toggle('referee-wide', name === 'referee');
+      document.body.classList.toggle('referee-wide', name === 'referee' || name === 'overhead-drive');
+
+      const liveImg = document.getElementById('liveVideo');
+      if (name === 'live') {
+        if (liveImg && !String(liveImg.getAttribute('src') || '').includes('/video_feed')) {
+          liveImg.src = '/video_feed?t=' + Date.now();
+        }
+        refreshStatus();
+      } else {
+        _detachMjpeg(liveImg);
+      }
+
       if (name === 'referee') {
         _setRefStreamVisible(refIsRunning);
         loadRefereeCameras().then(() => refreshRefereeStatus());
       } else {
-        const refImg = document.getElementById('refVideo');
-        if (refImg) refImg.removeAttribute('src');
+        _detachMjpeg(document.getElementById('refVideo'));
+      }
+      if (name === 'overhead-drive') {
+        _setOdStreamVisible(odIsRunning);
+        refreshOverheadDriveStatus();
+      } else {
+        _detachMjpeg(document.getElementById('odVideo'));
+        _detachMjpeg(document.getElementById('odFpvPipImg'));
       }
     }
 
@@ -2330,6 +2595,411 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
     }
     setInterval(refreshRefereeStatus, 300);
+
+    // ------------------------------------------------------------------
+    // Overhead Drive Tab Logic (Issue #3 — Cockpit & PiP)
+    // ------------------------------------------------------------------
+    let odIsRunning = false;
+    let odMode = 'sim';
+    let odFsmState = 'IDLE';
+    let odDirection = 'cw';
+    let odSimMult = 1;
+    let odLastExportId = null;
+    let odExportReady = false;
+    let odStatusInFlight = false;
+
+    function _setOdStreamVisible(live) {
+      const img = document.getElementById('odVideo');
+      const pipImg = document.getElementById('odFpvPipImg');
+      const ov = document.getElementById('odOfflineOverlay');
+      const fpvStreamOn = !!(document.getElementById('odChkFpvStream') && document.getElementById('odChkFpvStream').checked);
+      if (img) {
+        img.classList.toggle('live', !!live);
+        if (live) {
+          if (activeTab === 'overhead-drive' && !String(img.getAttribute('src') || '').includes('/overhead_drive/video_feed')) {
+            img.src = '/overhead_drive/video_feed?t=' + Date.now();
+          }
+        } else {
+          _detachMjpeg(img);
+        }
+      }
+      if (pipImg) {
+        if (live && activeTab === 'overhead-drive' && fpvStreamOn) {
+          if (!String(pipImg.getAttribute('src') || '').includes('/overhead_drive/fpv_pip_feed')) {
+            pipImg.src = '/overhead_drive/fpv_pip_feed?t=' + Date.now();
+          }
+        } else {
+          _detachMjpeg(pipImg);
+        }
+      }
+      if (ov) ov.classList.toggle('hidden', !!live);
+    }
+
+    function odTogglePip() {
+      const box = document.getElementById('odPipBox');
+      const btn = document.getElementById('odPipToggle');
+      if (!box) return;
+      const min = box.classList.toggle('minimized');
+      if (btn) btn.textContent = min ? '+' : '—';
+    }
+
+    async function odPost(url, body) {
+      try {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body || {}),
+        });
+        const data = await res.json();
+        setTimeout(refreshOverheadDriveStatus, 100);
+        return data;
+      } catch (e) {
+        return { ok: false };
+      }
+    }
+
+    function odSyncModeUi(modeOverride) {
+      const mode = modeOverride || odMode;
+      odMode = mode;
+      const isLive = mode === 'live';
+      const bSim = document.getElementById('odBtnModeSim');
+      const bLive = document.getElementById('odBtnModeLive');
+      const bMult = document.getElementById('odBtnSpeedMult');
+      if (bSim) bSim.classList.toggle('mode-applied', !isLive);
+      if (bLive) bLive.classList.toggle('mode-applied', isLive);
+      if (bMult) {
+        bMult.style.display = isLive ? 'none' : '';
+        bMult.textContent = `[X] ${odSimMult}x`;
+        bMult.classList.toggle('mode-applied', !isLive && odSimMult >= 2);
+      }
+      const camRow = document.getElementById('odCamRow');
+      if (camRow) camRow.style.display = isLive ? 'flex' : 'none';
+      if (isLive) odPopulateCameras();
+      const row = document.getElementById('odLatencyRow');
+      const sl = document.getElementById('odSlLatency');
+      if (row) {
+        row.style.opacity = isLive ? '0.38' : '1';
+        row.style.pointerEvents = isLive ? 'none' : '';
+      }
+      if (sl) sl.disabled = isLive;
+    }
+
+    function odResetDefaults() {
+      const isSim = odMode === 'sim';
+      document.getElementById('odSlSpeedCap').value = isSim ? '56' : '16';
+      document.getElementById('odSlLookahead').value = isSim ? '44' : '75';
+      document.getElementById('odSlGain').value = isSim ? '1.70' : '0.65';
+      document.getElementById('odSlLatency').value = '150';
+      odApplyConfig();
+    }
+
+    async function odPopulateCameras() {
+      const sel = document.getElementById('odCamSel');
+      if (!sel) return;
+      await loadRefereeCameras();
+      const cams = refDiscoveredCams || [
+        { index: 0, name: 'USB Webcam 0' },
+        { index: 1, name: 'USB Webcam 1' },
+      ];
+      const sig = cams.map(c => `${c.index}:${c.name}`).join(',');
+      if (sel.dataset.cams !== sig) {
+        sel.dataset.cams = sig;
+        sel.innerHTML = cams.map(c => `<option value="${c.index}">Cam ${c.index}: ${c.name}</option>`).join('');
+      }
+    }
+
+    function odSwitchLiveCamera(idx) {
+      odPost('/api/overhead_drive/camera', { camera_index: Number(idx) });
+    }
+
+    async function odSwitchMode(mode) {
+      odSyncModeUi(mode);
+      const data = await odPost('/api/overhead_drive/connect', { mode });
+      if (data.ok) {
+        odIsRunning = true;
+        _setOdStreamVisible(true);
+        const cfg = data.config || {};
+        const slCap = document.getElementById('odSlSpeedCap');
+        const slLa = document.getElementById('odSlLookahead');
+        const slGain = document.getElementById('odSlGain');
+        const slLat = document.getElementById('odSlLatency');
+        if (slCap) slCap.value = mode === 'sim' ? '56' : '16';
+        if (slLa && cfg.lookahead_px != null) slLa.value = String(Math.round(Number(cfg.lookahead_px)));
+        if (slGain && cfg.steering_gain != null) slGain.value = Number(cfg.steering_gain).toFixed(2);
+        if (slLat && cfg.sim_latency_ms != null) slLat.value = String(Math.round(Number(cfg.sim_latency_ms)));
+        await odApplyConfig();
+      }
+    }
+
+    function odToggleSimSpeed() {
+      if (odMode !== 'sim') return;
+      odSimMult = odSimMult >= 2 ? 1 : 2;
+      odSyncModeUi('sim');
+      odApplyConfig();
+    }
+
+    function odBumpSpeedCap(delta) {
+      const sl = document.getElementById('odSlSpeedCap');
+      if (!sl) return;
+      const cur = Number(sl.value || 16);
+      const next = Math.max(10, Math.min(100, Math.round(cur + delta)));
+      sl.value = String(next);
+      odApplyConfig();
+    }
+
+    async function odStartDrive() {
+      if (!odIsRunning) {
+        await odSwitchMode(odMode);
+      }
+      await odPost('/api/overhead_drive/start', {});
+    }
+
+    function odToggleEstop() {
+      if (odFsmState === 'E_STOP') {
+        odPost('/api/overhead_drive/clear_estop', {});
+      } else {
+        odPost('/api/overhead_drive/estop', { reason: 'Manual E-STOP' });
+      }
+    }
+
+    async function odFinishRun() {
+      await odPost('/api/overhead_drive/finish', {});
+    }
+
+    async function odDownloadZip() {
+      if (!odExportReady || !odLastExportId) return;
+      const safeId = String(odLastExportId).split(/[\\/]/).pop();
+      const btn = document.getElementById('odBtnDownloadZip');
+      const msgEl = document.getElementById('odStatusMsg');
+      if (btn) btn.disabled = true;
+      try {
+        const res = await fetch(`/api/overhead_drive/exports/${encodeURIComponent(safeId)}/download`);
+        if (!res.ok) {
+          let detail = `HTTP ${res.status}`;
+          try { const j = await res.json(); if (j && j.detail) detail += `: ${j.detail}`; } catch (_) {}
+          if (msgEl) msgEl.textContent = `Download ZIP failed (${detail})`;
+          return;
+        }
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `${safeId}.zip`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1500);
+        if (msgEl) msgEl.textContent = `Downloaded ${safeId}.zip`;
+      } catch (e) {
+        if (msgEl) msgEl.textContent = `Download ZIP failed: ${e}`;
+      } finally {
+        if (btn) btn.disabled = !(odExportReady && odLastExportId);
+      }
+    }
+
+    function odSetDirection(dir) {
+      odDirection = dir === 'ccw' ? 'ccw' : 'cw';
+      odApplyConfig();
+    }
+
+    function odJumpToCalibration() {
+      const refTabBtn = Array.from(document.querySelectorAll('.tab-btn')).find(b => b.textContent.includes('Overhead Referee'));
+      if (refTabBtn) showTab('referee', refTabBtn);
+      const calBtn = document.getElementById('btnRefSubCal');
+      if (calBtn) showRefSubtab('cal', calBtn);
+    }
+
+    function odApplyConfig() {
+      const cap = Number(document.getElementById('odSlSpeedCap').value);
+      const la = Number(document.getElementById('odSlLookahead').value);
+      const gain = Number(document.getElementById('odSlGain').value);
+      const lat = Number(document.getElementById('odSlLatency').value);
+      const recFpv = !!document.getElementById('odChkRecFpv').checked;
+      const fpvStream = !!(document.getElementById('odChkFpvStream') && document.getElementById('odChkFpvStream').checked);
+      if (!fpvStream) {
+        _detachMjpeg(document.getElementById('odFpvPipImg'));
+      } else if (odIsRunning && activeTab === 'overhead-drive') {
+        _setOdStreamVisible(true);
+      }
+
+      document.getElementById('odValSpeedCap').textContent = cap + '%';
+      document.getElementById('odValLookahead').textContent = la + ' px';
+      document.getElementById('odValGain').textContent = gain.toFixed(2);
+      document.getElementById('odValLatency').textContent = lat + ' ms';
+      document.getElementById('odCapSub').textContent = 'Cap ' + cap + '%';
+
+      return odPost('/api/overhead_drive/config', {
+        config: {
+          speed_cap: cap,
+          lookahead_px: la,
+          steering_gain: gain,
+          direction: odDirection,
+          sim_latency_ms: lat,
+          sim_speed_mult: odMode === 'sim' ? odSimMult : 1,
+          record_fpv_video: recFpv,
+          fpv_stream_enabled: fpvStream,
+        },
+      });
+    }
+
+    async function refreshOverheadDriveStatus() {
+      if (activeTab !== 'overhead-drive' || odStatusInFlight) return;
+      odStatusInFlight = true;
+      try {
+        const res = await fetch('/api/overhead_drive/status');
+        const st = await res.json();
+        odIsRunning = !!st.running;
+        odFsmState = st.fsm_state || 'IDLE';
+        odDirection = st.direction || 'cw';
+        if (st.running && st.mode) {
+          odSimMult = Number(st.sim_speed_mult || 1);
+          odSyncModeUi(st.mode);
+        }
+        _setOdStreamVisible(odIsRunning);
+
+        const meta = document.getElementById('odPerfMeta');
+        meta.textContent = st.running
+          ? `${st.mode.toUpperCase()} | ${st.control_fps} Hz | ${Number(st.vision_latency_ms || 0).toFixed(0)}ms`
+          : 'OFFLINE';
+
+        const hint = document.getElementById('odStageHint');
+        if (hint) {
+          hint.textContent = st.fsm_state === 'DRIVING'
+            ? `DRIVING (${odDirection.toUpperCase()}) | ${Number(st.lpm || 0).toFixed(1)} LPM | Owner: ${st.control_owner}`
+            : st.stop_reason
+              ? `${st.fsm_state}: ${st.stop_reason}`
+              : `Mode: ${st.fsm_state} — Verify ${odDirection.toUpperCase()} arrows, press Enter to Start`;
+        }
+
+        // 5 KPIs: Steering, Laps, Off-Track, Time, Speed
+        const whl = Number(st.commanded_wheel ?? 50);
+        const spd = Number(st.commanded_speed ?? 0);
+        const deg = ((whl - 50.0) / 50.0) * 65.0;
+        const wg = document.getElementById('odSteerWheelG');
+        if (wg) wg.style.transform = `rotate(${deg.toFixed(1)}deg)`;
+        document.getElementById('odWheelVal').textContent = Math.round(whl) + '%';
+
+        const ndl = document.getElementById('odSpeedNeedle');
+        if (ndl) {
+          const ndeg = -90.0 + (Math.max(0, Math.min(100, spd)) / 100.0) * 180.0;
+          ndl.style.transform = `rotate(${ndeg.toFixed(1)}deg)`;
+        }
+        document.getElementById('odSpeedVal').textContent = Math.round(spd) + '%';
+
+        document.getElementById('odLapsVal').textContent = String(st.laps ?? 0);
+        document.getElementById('odOffVal').textContent = String(st.off_track_events ?? 0);
+        document.getElementById('odTimeVal').textContent = Number(st.elapsed_s ?? 0).toFixed(1) + 's';
+
+        const badge = document.getElementById('odFsmBadge');
+        if (badge) {
+          badge.textContent = st.fsm_state || 'IDLE';
+          badge.className = 'badge' + (
+            st.fsm_state === 'DRIVING' ? ' live'
+            : st.fsm_state === 'SAFETY_PAUSE' ? ' paused' : ''
+          );
+          if (st.fsm_state === 'E_STOP') {
+            badge.style.color = '#fecaca';
+            badge.style.borderColor = 'var(--danger)';
+            badge.style.background = 'rgba(239,68,68,0.22)';
+          } else {
+            badge.style.color = '';
+            badge.style.borderColor = '';
+            badge.style.background = '';
+          }
+        }
+
+        // Action button states
+        const btnStart = document.getElementById('odBtnStart');
+        const btnEstop = document.getElementById('odBtnEstop');
+        const btnDl = document.getElementById('odBtnDownloadZip');
+        if (btnStart) btnStart.disabled = st.fsm_state === 'DRIVING' || st.fsm_state === 'E_STOP';
+        if (btnEstop) btnEstop.textContent = st.fsm_state === 'E_STOP' ? 'Clear E-STOP' : 'E-STOP';
+
+        odExportReady = !!st.export_ready;
+        odLastExportId = st.last_export_id || null;
+        if (btnDl) btnDl.disabled = !(odExportReady && odLastExportId);
+
+        const btnCw = document.getElementById('odBtnCw');
+        const btnCcw = document.getElementById('odBtnCcw');
+        if (btnCw) btnCw.classList.toggle('mode-applied', odDirection === 'cw');
+        if (btnCcw) btnCcw.classList.toggle('mode-applied', odDirection === 'ccw');
+
+        const calPill = document.getElementById('odCalPill');
+        if (calPill) {
+          calPill.textContent = st.has_calibration ? '● Cal: Ready' : '● Cal: Required';
+          calPill.style.color = st.has_calibration ? 'var(--accent)' : 'var(--warn)';
+        }
+
+        const fpvEl = document.getElementById('odFpvStatus');
+        if (fpvEl) {
+          const fpvTxt = st.fpv_recording_status || st.fpv_status || 'OFF';
+          fpvEl.textContent = fpvTxt;
+          fpvEl.style.color = st.fpv_recording ? 'var(--accent)'
+            : (fpvTxt !== 'OFF' ? 'var(--warn)' : 'var(--muted)');
+        }
+
+        const msgEl = document.getElementById('odStatusMsg');
+        if (msgEl) {
+          msgEl.textContent = st.last_message || 'Ready';
+          msgEl.className = 'ref-cal-feedback' + (
+            st.fsm_state === 'E_STOP' || st.fsm_state === 'SAFETY_PAUSE' ? ' warn'
+            : st.fsm_state === 'DRIVING' ? ' ok' : ''
+          );
+        }
+      } catch (e) {} finally {
+        odStatusInFlight = false;
+      }
+    }
+    setInterval(refreshOverheadDriveStatus, 260);
+
+    // Full scoped keyboard shortcuts strictly for Overhead Drive tab
+    window.addEventListener('keydown', (e) => {
+      if (activeTab !== 'overhead-drive') return;
+      if (e.ctrlKey || e.altKey || e.metaKey) return;
+      const tag = (document.activeElement && document.activeElement.tagName || '').toUpperCase();
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+      const code = e.code || '';
+      const key = (e.key || '').toLowerCase();
+      if (code === 'Space' || key === ' ') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+        odToggleEstop();
+      } else if (code === 'Enter' || key === 'enter') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+        // Enter starts ONLY from IDLE (never bypasses latched E_STOP!)
+        if (odFsmState === 'IDLE') odStartDrive();
+      } else if (code === 'KeyR' || key === 'r') {
+        e.preventDefault();
+        e.stopPropagation();
+        odPost('/api/overhead_drive/reset', {});
+      } else if (code === 'Escape' || key === 'escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        odFinishRun();
+      } else if (key === '+' || key === '=' || code === 'NumpadAdd') {
+        e.preventDefault();
+        e.stopPropagation();
+        odBumpSpeedCap(+1);
+      } else if (key === '-' || key === '_' || code === 'NumpadSubtract') {
+        e.preventDefault();
+        e.stopPropagation();
+        odBumpSpeedCap(-1);
+      } else if (code === 'KeyX' || key === 'x') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (odMode === 'sim') odToggleSimSpeed();
+      } else if (code === 'KeyD' || key === 'd') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (odFsmState === 'IDLE' || odFsmState === 'E_STOP') {
+          odSetDirection(odDirection === 'cw' ? 'ccw' : 'cw');
+        }
+      }
+    }, true);
 
     function showToast(msg) {
       const el = document.getElementById('toast');
@@ -2867,7 +3537,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     async function refreshStatus() {
-      if (statusInFlight) return;
+      if ((activeTab !== 'live' && activeTab !== 'logs') || statusInFlight) return;
       statusInFlight = true;
       try {
         const res = await fetch('/api/status');
@@ -3158,6 +3828,8 @@ def _apply_manual_command(throttle: float, steering: float) -> tuple[float, floa
             _manual_steering = steer
             _manual_cmd_ts = time.perf_counter()
             if _active_car is not None and _state["mode"] == "live:manual" and not _stop_event.is_set():
+                if get_control_authority().owner == ControlOwner.OVERHEAD_AUTO:
+                    return 0.0, 50.0
                 if (thr, steer) != _last_dispatched_manual:
                     _last_dispatched_manual = (thr, steer)
                     car = _active_car
@@ -3170,6 +3842,13 @@ def _apply_manual_command(throttle: float, steering: float) -> tuple[float, floa
 @app.post("/api/manual")
 async def api_manual_cmd(req: ManualCmdRequest) -> dict:
     """Update manual throttle/steering command and refresh browser watchdog timestamp."""
+    if get_control_authority().owner == ControlOwner.OVERHEAD_AUTO:
+        return {
+            "ok": False,
+            "error": "Control locked by OVERHEAD_AUTO — stop it first",
+            "throttle": 0.0,
+            "steering": 50.0,
+        }
     thr, steer = await asyncio.to_thread(_apply_manual_command, req.throttle, req.steering)
     return {"ok": True, "throttle": thr, "steering": steer}
 
@@ -3221,6 +3900,12 @@ async def api_start() -> dict:
     with _state_lock:
         if _state["running"] or (_worker_thread is not None and _worker_thread.is_alive()):
             return {"ok": True, "running": True}
+        mode_now = str(_state["mode"])
+        if mode_now.startswith("live:"):
+            req_owner = ControlOwner.FPV_MANUAL if mode_now == "live:manual" else ControlOwner.FPV_AUTO
+            ok_auth, auth_msg = get_control_authority().acquire(req_owner)
+            if not ok_auth:
+                return {"ok": False, "running": False, "error": auth_msg}
         _stop_event.clear()
         _manual_throttle = 0.0
         _manual_steering = 50.0
@@ -3261,6 +3946,9 @@ async def api_stop() -> dict:
             _state["running"] = False
             _state["paused"] = False
             _worker_thread = None
+    auth = get_control_authority()
+    auth.release(ControlOwner.FPV_AUTO)
+    auth.release(ControlOwner.FPV_MANUAL)
     return {"ok": True, "running": False}
 
 
@@ -3272,6 +3960,9 @@ async def api_emergency_stop() -> dict:
         car = _active_car
     if car is not None:
         await asyncio.to_thread(car.emergency_stop)
+    od_svc = get_overhead_drive_service()
+    if od_svc.get_status().get("fsm_state") in ("DRIVING", "SAFETY_PAUSE"):
+        od_svc.trigger_estop("Global E-STOP")
     return await api_stop()
 
 

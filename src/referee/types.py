@@ -87,6 +87,7 @@ class CarPose:
     off_track_pct: float
     is_off_track: bool
     off_track_event: bool
+    axis_angle_rad: Optional[float] = None  # [0, pi) long-axis of elongated footprint
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -95,6 +96,7 @@ class CarPose:
             "y": round(self.y, 2),
             "heading_rad": round(self.heading_rad, 4) if self.heading_rad is not None else None,
             "heading_valid": self.heading_valid,
+            "axis_angle_rad": round(self.axis_angle_rad, 4) if self.axis_angle_rad is not None else None,
             "vx": round(self.vx, 2),
             "vy": round(self.vy, 2),
             "confidence": round(self.confidence, 3),
@@ -303,6 +305,7 @@ class CarDetection:
     area_px: float = 0.0
     heading_valid: bool = False
     confidence: float = 1.0
+    axis_angle_rad: Optional[float] = None
 
     def to_car_pose(self) -> CarPose:
         if self.lost:
@@ -325,6 +328,7 @@ class CarDetection:
             off_track_pct=self.off_track_pct,
             is_off_track=self.is_off_track,
             off_track_event=self.off_track_event,
+            axis_angle_rad=self.axis_angle_rad,
         )
 
 
@@ -391,6 +395,7 @@ class RefereeSnapshot:
     config: dict[str, Any] = field(default_factory=dict)
     profile_name: str = "default"
     recording_active: bool = False
+    active_export_dir: Optional[str] = None
     last_export_dir: Optional[str] = None
     last_export_id: Optional[str] = None
     dropped_rec_frames: int = 0

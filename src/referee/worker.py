@@ -44,6 +44,7 @@ from src.referee.calibration import (
     save_profile,
     warp_topdown,
 )
+from src.referee.camera_discovery import save_last_camera_index
 from src.referee.detector_tracker import OverheadCarTracker
 from src.referee.exporter import RaceArtifactRecorder
 from src.referee.race_engine import RaceEngine
@@ -74,7 +75,7 @@ def list_overhead_videos() -> list[str]:
         p.name for p in UPLOADS_DIR.iterdir()
         if p.is_file() and p.suffix.lower() in exts
     )
-SHM_HEADER_FMT = "<II"  # (seq_id: uint32, payload_len: uint32)
+SHM_HEADER_FMT = "<III"  # (seq_id: uint32, overlay_len: uint32, raw_len: uint32)
 SHM_HEADER_SIZE = struct.calcsize(SHM_HEADER_FMT)
 
 
@@ -90,13 +91,68 @@ def _set_below_normal_priority() -> None:
         pass
 
 
-def _open_usb_camera(index: int, width: int, height: int) -> Optional[cv2.VideoCapture]:
-    """Open USB webcam fast (~400ms) without rebuilding the DirectShow filter graph.
+class LatestFrameCamera:
+    """Zero-queue background grabber wrapping cv2.VideoCapture to drop stale OS USB frames."""
 
-    Passing FOURCC + resolution directly into cv2.VideoCapture(..., params) builds
-    the DirectShow graph ONCE instead of 4-5 times (~3.3s -> ~0.4s) and avoids
-    8s MSMF hangs on busy/locked devices.
-    """
+    def __init__(self, cap: cv2.VideoCapture, first_frame: Optional[np.ndarray] = None) -> None:
+        self._cap = cap
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._frame: Optional[np.ndarray] = first_frame
+        self._ok: bool = first_frame is not None
+        self._seq: int = 1 if first_frame is not None else 0
+        self._last_read_seq: int = 0
+        self._cond = threading.Condition(self._lock)
+        self._thread = threading.Thread(target=self._grab_loop, name="OverheadUsbGrabber", daemon=True)
+        self._thread.start()
+
+    def _grab_loop(self) -> None:
+        while not self._stop.is_set():
+            ok, fr = self._cap.read()
+            if not ok or fr is None:
+                with self._lock:
+                    self._ok = False
+                    self._cond.notify_all()
+                time.sleep(0.01)
+                continue
+            with self._lock:
+                self._frame = fr
+                self._ok = True
+                self._seq += 1
+                self._cond.notify_all()
+
+    def isOpened(self) -> bool:
+        return not self._stop.is_set() and self._cap.isOpened()
+
+    def get(self, prop_id: int) -> float:
+        try:
+            return float(self._cap.get(prop_id))
+        except Exception:
+            return 0.0
+
+    def read(self) -> tuple[bool, Optional[np.ndarray]]:
+        with self._lock:
+            if self._seq == self._last_read_seq and not self._stop.is_set():
+                self._cond.wait(timeout=0.06)
+            if self._frame is None or not self._ok:
+                return False, None
+            self._last_read_seq = self._seq
+            return True, self._frame
+
+    def release(self) -> None:
+        self._stop.set()
+        with self._lock:
+            self._cond.notify_all()
+        if self._thread.is_alive():
+            self._thread.join(timeout=1.0)
+        try:
+            self._cap.release()
+        except Exception:
+            pass
+
+
+def _open_usb_camera(index: int, width: int, height: int) -> Optional[Any]:
+    """Open USB webcam fast (~400ms) with CAP_PROP_BUFFERSIZE=1 and zero-queue latest-frame grabber."""
     if sys.platform == "win32":
         mjpg = cv2.VideoWriter_fourcc(*"MJPG")
         cap = cv2.VideoCapture(
@@ -122,12 +178,17 @@ def _open_usb_camera(index: int, width: int, height: int) -> Optional[cv2.VideoC
         cap.release()
         return None
 
+    try:
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    except Exception:
+        pass
+
     # Verify the camera actually delivers frames before accepting it
     ok, test_frame = cap.read()
     if not ok or test_frame is None:
         cap.release()
         return None
-    return cap
+    return LatestFrameCamera(cap, first_frame=test_frame)
 
 
 def _render_referee_overlay(
@@ -144,6 +205,7 @@ def _render_referee_overlay(
     engine: RaceEngine,
     cfg: RefereeConfig,
     centerline_waypoints: Optional[list[tuple[float, float]]] = None,
+    drive_overlay: Optional[dict[str, Any]] = None,
 ) -> np.ndarray:
     """Draw calibration guides, track mask, sector gates, car footprints, and race HUD."""
     out = frame_bgr.copy()
@@ -180,12 +242,46 @@ def _render_referee_overlay(
         contours, _ = cv2.findContours(legal_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         cv2.drawContours(out, contours, -1, (80, 220, 160), 1, cv2.LINE_AA)
 
-    # Subtle derived centerline loop guide (cyan dotted polyline)
+    # Subtle derived centerline loop guide (cyan dotted polyline) + optional drive direction arrows
     if centerline_waypoints and len(centerline_waypoints) >= 12:
         step_cl = max(1, len(centerline_waypoints) // 50)
         for idx in range(0, len(centerline_waypoints), step_cl):
             pt = (int(round(centerline_waypoints[idx][0])), int(round(centerline_waypoints[idx][1])))
             cv2.circle(out, pt, 1, (220, 200, 60), -1, cv2.LINE_AA)
+
+        if drive_overlay and drive_overlay.get("show_arrows", True):
+            pts_arr = np.array(centerline_waypoints, dtype=np.float64)
+            x_a, y_a = pts_arr[:, 0], pts_arr[:, 1]
+            signed_area = 0.5 * float(np.sum(x_a * np.roll(y_a, -1) - np.roll(x_a, -1) * y_a))
+            if signed_area < 0.0:
+                pts_arr = pts_arr[::-1]
+            if str(drive_overlay.get("direction", "cw")).lower() == "ccw":
+                pts_arr = pts_arr[::-1]
+            n_cl = len(pts_arr)
+            n_arrows = 10
+            for k in range(n_arrows):
+                i0 = (k * n_cl) // n_arrows
+                i1 = (i0 + max(2, n_cl // 45)) % n_cl
+                p0 = (int(round(pts_arr[i0, 0])), int(round(pts_arr[i0, 1])))
+                p1 = (int(round(pts_arr[i1, 0])), int(round(pts_arr[i1, 1])))
+                cv2.arrowedLine(out, p0, p1, (0, 215, 255), 2, cv2.LINE_AA, tipLength=0.45)
+
+    # Optional Overhead Drive diagnostic overlay (lookahead target, planned arc, heading arrow)
+    if drive_overlay:
+        arc_pts = drive_overlay.get("planned_arc") or []
+        if len(arc_pts) >= 2:
+            poly = np.array([[int(round(p[0])), int(round(p[1]))] for p in arc_pts], dtype=np.int32)
+            cv2.polylines(out, [poly], isClosed=False, color=(40, 170, 255), thickness=2, lineType=cv2.LINE_AA)
+        la_pt = drive_overlay.get("lookahead_point")
+        if la_pt and len(la_pt) == 2:
+            cv2.circle(out, (int(round(la_pt[0])), int(round(la_pt[1]))), 6, (255, 230, 0), 2, cv2.LINE_AA)
+            cv2.circle(out, (int(round(la_pt[0])), int(round(la_pt[1]))), 2, (255, 255, 255), -1, cv2.LINE_AA)
+        hdg = drive_overlay.get("heading_rad")
+        det_a = detections.get("Car A")
+        if hdg is not None and det_a is not None and not det_a.lost:
+            p0 = (int(round(det_a.x)), int(round(det_a.y)))
+            p1 = (int(round(det_a.x + 26.0 * math.cos(float(hdg)))), int(round(det_a.y + 26.0 * math.sin(float(hdg)))))
+            cv2.arrowedLine(out, p0, p1, (80, 255, 120), 2, cv2.LINE_AA, tipLength=0.35)
 
     # Sector gates (yellow)
     for idx, gate in enumerate(sector_gates):
@@ -266,11 +362,40 @@ def _render_referee_overlay(
                 cv2.LINE_AA,
             )
 
-    # Top compact HUD strip
+    # Top compact HUD strip: show Overhead Drive banner on top when active & Referee is IDLE
     cv2.rectangle(out, (0, 0), (w, 28), (18, 22, 30), -1)
-    pmode = "SOLO" if cfg.participant_mode == "solo" else "H2H"
-    hud_left = f"REFEREE | {pmode} | {engine.race_state} | {engine.race_elapsed_s:05.2f}s | {cfg.race_mode.upper()}"
-    cv2.putText(out, hud_left, (10, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (230, 235, 245), 1, cv2.LINE_AA)
+    if drive_overlay and engine.race_state == "IDLE":
+        fsm_s = str(drive_overlay.get("fsm_state", "IDLE"))
+        dir_s = str(drive_overlay.get("direction", "cw")).upper()
+        w_pct = float(drive_overlay.get("wheel_pct", 50.0))
+        s_pct = float(drive_overlay.get("speed_pct", 0.0))
+        s_cap = float(drive_overlay.get("speed_cap", 18.0))
+        od_laps = int(drive_overlay.get("laps", 0))
+        od_off = int(drive_overlay.get("off_track", 0))
+        st_cols = {
+            "IDLE": (185, 200, 220),
+            "DRIVING": (80, 240, 140),
+            "SAFETY_PAUSE": (40, 195, 255),
+            "E_STOP": (70, 70, 255),
+        }
+        hud_txt = (
+            f"OVERHEAD DRIVE | {dir_s} | {fsm_s} | STEER {w_pct:.0f}% | "
+            f"SPD {s_pct:.1f}%/{s_cap:.0f}% | L:{od_laps} | OFF:{od_off}"
+        )
+        cv2.putText(
+            out,
+            hud_txt,
+            (8, 19),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.44,
+            st_cols.get(fsm_s, (220, 225, 235)),
+            1,
+            cv2.LINE_AA,
+        )
+    else:
+        pmode = "SOLO" if cfg.participant_mode == "solo" else "H2H"
+        hud_left = f"REFEREE | {pmode} | {engine.race_state} | {engine.race_elapsed_s:05.2f}s | {cfg.race_mode.upper()}"
+        cv2.putText(out, hud_left, (10, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (230, 235, 245), 1, cv2.LINE_AA)
 
     if engine.winner is not None:
         banner = f"WINNER: {engine.winner}"
@@ -308,6 +433,7 @@ def referee_process_main(
     recorder = RaceArtifactRecorder()
     last_export_dir: Optional[str] = None
     last_export_id: Optional[str] = None
+    drive_overlay: Optional[dict[str, Any]] = None
 
     source_name = "synthetic"
     view_mode = "topdown"
@@ -416,6 +542,7 @@ def referee_process_main(
             config=cfg.to_dict(),
             profile_name=profile_name,
             recording_active=recorder.active and cfg.record_race,
+            active_export_dir=str(recorder.out_dir) if (recorder.active and recorder.out_dir is not None) else None,
             last_export_dir=last_export_dir,
             last_export_id=last_export_id,
             dropped_rec_frames=recorder.dropped_frames,
@@ -433,19 +560,29 @@ def referee_process_main(
         except queue.Full:
             pass
 
-    def _write_jpeg_shm(frame_bgr: np.ndarray) -> None:
+    def _write_jpeg_shm(frame_bgr: np.ndarray, raw_topdown_bgr: Optional[np.ndarray] = None) -> None:
         nonlocal seq_id
         ok, enc = cv2.imencode(".jpg", frame_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 78])
         if not ok:
             return
         payload = enc.tobytes()
-        if len(payload) + SHM_HEADER_SIZE > shm_size:
-            return
+        raw_payload = b""
+        if raw_topdown_bgr is not None:
+            ok_r, enc_r = cv2.imencode(".jpg", raw_topdown_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+            if ok_r:
+                raw_payload = enc_r.tobytes()
+        if len(payload) + len(raw_payload) + SHM_HEADER_SIZE > shm_size:
+            raw_payload = b""
+            if len(payload) + SHM_HEADER_SIZE > shm_size:
+                return
         seq_id = (seq_id + 1) & 0xFFFFFFFF
-        header = struct.pack(SHM_HEADER_FMT, seq_id, len(payload))
+        header = struct.pack(SHM_HEADER_FMT, seq_id, len(payload), len(raw_payload))
         with shm_lock:
             shm.buf[:SHM_HEADER_SIZE] = header
-            shm.buf[SHM_HEADER_SIZE : SHM_HEADER_SIZE + len(payload)] = payload
+            p_end = SHM_HEADER_SIZE + len(payload)
+            shm.buf[SHM_HEADER_SIZE:p_end] = payload
+            if raw_payload:
+                shm.buf[p_end : p_end + len(raw_payload)] = raw_payload
 
     try:
         while not stop_event.is_set():
@@ -548,6 +685,7 @@ def referee_process_main(
                         mask_mode = "none"
                         vision.aruco_calibrated = False
                         if cap is not None:
+                            save_last_camera_index(cam_idx)
                             source_name = f"usb:{cam_idx}"
                             view_mode = "raw"
                             corners_src = []
@@ -648,6 +786,10 @@ def referee_process_main(
                     if vm in ("raw", "topdown"):
                         view_mode = vm
 
+                elif action == "set_drive_overlay":
+                    ov = cmd.get("overlay")
+                    drive_overlay = dict(ov) if isinstance(ov, dict) else None
+
                 elif action == "capture_bg":
                     if source_name == "synthetic" and synth is not None:
                         bg_raw = synth.ground_truth_bg_raw()
@@ -678,7 +820,8 @@ def referee_process_main(
                             else bg_raw.copy()
                         )
                         tracker.set_background(bg_topdown)
-                        last_message = "Captured empty track background"
+                        tracker.reset_tracks()
+                        last_message = "Captured fresh empty track background"
 
                 elif action == "set_corners":
                     pts = cmd.get("corners", [])
@@ -1114,8 +1257,10 @@ def referee_process_main(
                 engine=engine,
                 cfg=cfg,
                 centerline_waypoints=vision.centerline_waypoints,
+                drive_overlay=drive_overlay,
             )
-            _write_jpeg_shm(annotated)
+            need_raw_shm = bool(drive_overlay is not None and drive_overlay.get("recording_active", False))
+            _write_jpeg_shm(annotated, raw_topdown_bgr=topdown if need_raw_shm else None)
 
             # Isolated low-priority recording & race-end export
             if recorder.active:
@@ -1218,7 +1363,7 @@ class RefereeProcessManager:
             self._stop_event = self._ctx.Event()
             self._shm = shared_memory.SharedMemory(create=True, size=SHM_FRAME_BYTES)
             # Zero header
-            self._shm.buf[:SHM_HEADER_SIZE] = struct.pack(SHM_HEADER_FMT, 0, 0)
+            self._shm.buf[:SHM_HEADER_SIZE] = struct.pack(SHM_HEADER_FMT, 0, 0, 0)
 
             self._proc = self._ctx.Process(
                 target=referee_process_main,
@@ -1279,19 +1424,30 @@ class RefereeProcessManager:
             self._drain_status_locked()
             return self._last_world_state
 
-    def get_latest_jpeg(self) -> tuple[int, Optional[bytes]]:
-        """Tear-free read of the latest JPEG frame from SharedMemory."""
+    def get_latest_jpegs(self) -> tuple[int, Optional[bytes], Optional[bytes]]:
+        """Tear-free read of (seq_id, overlay_jpeg, optional_raw_topdown_jpeg) from SharedMemory."""
         with self._lock:
             if self._shm is None or self._shm_lock is None:
-                return 0, None
+                return 0, None, None
             if self._proc is None or not self._proc.is_alive():
-                return 0, None
+                return 0, None, None
             with self._shm_lock:
-                seq_id, length = struct.unpack(SHM_HEADER_FMT, bytes(self._shm.buf[:SHM_HEADER_SIZE]))
-                if length <= 0 or length + SHM_HEADER_SIZE > SHM_FRAME_BYTES:
-                    return seq_id, None
-                data = bytes(self._shm.buf[SHM_HEADER_SIZE : SHM_HEADER_SIZE + length])
-            return seq_id, data
+                seq_id, ov_len, raw_len = struct.unpack(
+                    SHM_HEADER_FMT, bytes(self._shm.buf[:SHM_HEADER_SIZE])
+                )
+                if ov_len <= 0 or ov_len + SHM_HEADER_SIZE > SHM_FRAME_BYTES:
+                    return seq_id, None, None
+                p_end = SHM_HEADER_SIZE + ov_len
+                ov_data = bytes(self._shm.buf[SHM_HEADER_SIZE:p_end])
+                raw_data: Optional[bytes] = None
+                if raw_len > 0 and p_end + raw_len <= SHM_FRAME_BYTES:
+                    raw_data = bytes(self._shm.buf[p_end : p_end + raw_len])
+            return seq_id, ov_data, raw_data
+
+    def get_latest_jpeg(self) -> tuple[int, Optional[bytes]]:
+        """Tear-free read of the latest overlay JPEG frame from SharedMemory."""
+        seq_id, ov_data, _ = self.get_latest_jpegs()
+        return seq_id, ov_data
 
     def _cleanup_locked(self) -> None:
         if self._stop_event is not None:

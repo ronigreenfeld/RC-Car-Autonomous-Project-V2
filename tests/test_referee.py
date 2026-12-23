@@ -1185,6 +1185,46 @@ class TestOverheadSmartReferee(unittest.TestCase):
             finally:
                 client.post("/api/referee/stop")
 
+    # ------------------------------------------------------------------
+    # R21: Pink/Shadowed Mat Auto Mask & Magic Wand with Border Glare Gap
+    # ------------------------------------------------------------------
+    def test_r21_pink_mat_auto_mask_and_magic_wand_with_glare_gap(self) -> None:
+        from src.referee.calibration import auto_detect_track_mask, build_track_mask_magic_wand
+        from src.referee.vision_layer import extract_ordered_centerline
+
+        # Build a dim pink mat (L ~ 115-135) with strong left-to-right room shadow gradient
+        bg = np.zeros((360, 640, 3), dtype=np.uint8)
+        for x in range(640):
+            shade = 0.78 + 0.22 * (x / 639.0)
+            bg[:, x] = (int(150 * shade), int(120 * shade), int(185 * shade))
+
+        # Draw dark continuous outer & inner oval borders + internal dashed centerline
+        cv2.ellipse(bg, (320, 180), (220, 115), 0, 0, 360, (35, 30, 40), 3)
+        cv2.ellipse(bg, (320, 180), (155, 58), 0, 0, 360, (35, 30, 40), 3)
+        for deg in range(0, 360, 15):
+            a0 = math.radians(deg)
+            a1 = math.radians(deg + 7)
+            p0 = (int(320 + 188 * math.cos(a0)), int(180 + 86 * math.sin(a0)))
+            p1 = (int(320 + 188 * math.cos(a1)), int(180 + 86 * math.sin(a1)))
+            cv2.line(bg, p0, p1, (40, 35, 45), 2)
+
+        # Punch a 12px glare gap into the outer border (would leak without progressive gap-sealing!)
+        cv2.circle(bg, (320, 65), 6, (140, 112, 172), -1)
+
+        # 1. Auto Mask must recover the full closed ring & 200-pt centerline
+        m_auto = auto_detect_track_mask(bg)
+        self.assertIsNotNone(m_auto, "Auto Mask failed on dim pink mat with 12px border gap")
+        assert m_auto is not None
+        cl_a, hw_a = extract_ordered_centerline(m_auto)
+        self.assertEqual(len(cl_a), 200)
+        self.assertGreater(hw_a, 15.0)
+
+        # 2. Magic Wand single click on shadowed left side (L < 145) must cover the FULL loop
+        m_wand = build_track_mask_magic_wand(bg, (132.0, 180.0))
+        cl_w, hw_w = extract_ordered_centerline(m_wand)
+        self.assertEqual(len(cl_w), 200)
+        self.assertGreater(hw_w, 15.0)
+
 
 if __name__ == "__main__":
     unittest.main()

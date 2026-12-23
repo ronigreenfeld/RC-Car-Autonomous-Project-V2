@@ -96,13 +96,15 @@ def build_track_mask_magic_wand(
     x0, x1 = max(0, sx - 2), min(w, sx + 3)
     seed_lab = np.median(lab[y0:y1, x0:x1].reshape(-1, 3), axis=0)
 
-    # Branch A: Light/white track surface with dark continuous borders
-    if float(seed_lab[0]) >= 145.0:
+    # Branch A: Light, pink, or moderately shadowed track surface with dark continuous borders
+    # (threshold lowered from L>=145 to L>=95 so pink mats & room shadows use border barriers
+    # instead of color flood-fill that breaks across lighting gradients).
+    if float(seed_lab[0]) >= 95.0:
         gray = cv2.cvtColor(bg_topdown_bgr, cv2.COLOR_BGR2GRAY)
         local_bg = cv2.morphologyEx(
             gray,
             cv2.MORPH_CLOSE,
-            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19)),
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21)),
         )
         dark = cv2.subtract(local_bg, gray)
         line_thresh = max(8, int(round(11.0 * (28.0 / max(12.0, float(lab_tolerance))))))
@@ -110,41 +112,67 @@ def build_track_mask_magic_wand(
         raw_lines = cv2.morphologyEx(
             raw_lines,
             cv2.MORPH_CLOSE,
-            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)),
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
         )
 
-        # Keep only continuous border segments (filter out short centerline dashes)
+        # Keep ONLY long continuous track border walls (exclude ALL centerline dashes,
+        # even 35-55px long dashes near narrow straights, so MORPH_CLOSE never bridges
+        # a dash to a wall and never creates indentations or blocks Magic Wand).
         n_cc, cc_lbls, cc_stats, _ = cv2.connectedComponentsWithStats(raw_lines, connectivity=8)
-        borders = np.zeros_like(raw_lines)
+        borders_base = np.zeros_like(raw_lines)
         for lbl in range(1, n_cc):
             bw = int(cc_stats[lbl, cv2.CC_STAT_WIDTH])
             bh = int(cc_stats[lbl, cv2.CC_STAT_HEIGHT])
             area = int(cc_stats[lbl, cv2.CC_STAT_AREA])
-            if max(bw, bh) >= 35 or area >= 140:
-                borders[cc_lbls == lbl] = 255
+            if max(bw, bh) >= 75 or area >= 280:
+                borders_base[cc_lbls == lbl] = 255
+        # Fallback if a fragmented track has shorter border segments
+        if int(cv2.countNonZero(borders_base)) < 200:
+            for lbl in range(1, n_cc):
+                bw = int(cc_stats[lbl, cv2.CC_STAT_WIDTH])
+                bh = int(cc_stats[lbl, cv2.CC_STAT_HEIGHT])
+                area = int(cc_stats[lbl, cv2.CC_STAT_AREA])
+                if max(bw, bh) >= 45 or area >= 180:
+                    borders_base[cc_lbls == lbl] = 255
 
-        # Seal small glare/fade gaps along continuous borders
-        seal_k = max(5, int(close_kernel_px) | 1)
-        borders = cv2.morphologyEx(
-            borders,
-            cv2.MORPH_CLOSE,
-            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (seal_k, seal_k)),
-        )
+        # Progressive gap-sealing: start tight (5px) so narrow straights stay razor-clean
+        base_k = 5
+        for seal_k in (base_k, 9, 13, 19):
+            borders = cv2.morphologyEx(
+                borders_base,
+                cv2.MORPH_CLOSE,
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (seal_k, seal_k)),
+            )
+            free = cv2.bitwise_not(borders)
+            n_free, free_lbls = cv2.connectedComponents(free, connectivity=4)
+            seed_lbl = int(free_lbls[sy, sx])
+            if seed_lbl == 0 and n_free > 1:
+                ys, xs = np.where(free_lbls > 0)
+                if len(xs) > 0:
+                    idx = int(np.argmin((xs - sx) ** 2 + (ys - sy) ** 2))
+                    seed_lbl = int(free_lbls[ys[idx], xs[idx]])
 
-        free = cv2.bitwise_not(borders)
-        n_free, free_lbls = cv2.connectedComponents(free, connectivity=4)
-        seed_lbl = int(free_lbls[sy, sx])
-        if seed_lbl == 0 and n_free > 1:
-            ys, xs = np.where(free_lbls > 0)
-            if len(xs) > 0:
-                idx = int(np.argmin((xs - sx) ** 2 + (ys - sy) ** 2))
-                seed_lbl = int(free_lbls[ys[idx], xs[idx]])
-
-        if seed_lbl > 0:
-            mask = (free_lbls == seed_lbl).astype(np.uint8) * 255
-            # Guard: only accept if it didn't leak to >75% of the entire canvas
-            if int(cv2.countNonZero(mask)) < int(0.75 * h * w):
-                return mask
+            if seed_lbl > 0:
+                mask = (free_lbls == seed_lbl).astype(np.uint8) * 255
+                area_nz = int(cv2.countNonZero(mask))
+                # Guard: reject if it leaked across >65% of canvas; retry wider seal_k
+                if 200 <= area_nz < int(0.65 * h * w):
+                    # Fill tiny internal dash holes cleanly so centerline dashes don't punch holes
+                    inv = cv2.bitwise_not(mask)
+                    n_h, h_lbls, h_stats, _ = cv2.connectedComponentsWithStats(inv, connectivity=8)
+                    for hlbl in range(1, n_h):
+                        h_area = int(h_stats[hlbl, cv2.CC_STAT_AREA])
+                        hx0, hy0 = int(h_stats[hlbl, cv2.CC_STAT_LEFT]), int(h_stats[hlbl, cv2.CC_STAT_TOP])
+                        hbw, hbh = int(h_stats[hlbl, cv2.CC_STAT_WIDTH]), int(h_stats[hlbl, cv2.CC_STAT_HEIGHT])
+                        if h_area <= 600 and hx0 > 0 and hy0 > 0 and (hx0 + hbw) < w and (hy0 + hbh) < h:
+                            mask[h_lbls == hlbl] = 255
+                    # Smooth any tiny border-seal notches without leaking across walls
+                    mask = cv2.morphologyEx(
+                        mask,
+                        cv2.MORPH_CLOSE,
+                        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)),
+                    )
+                    return mask
 
     # Branch B: Dark asphalt track or fallback LAB color-distance flood-fill
     dist = np.linalg.norm(lab - seed_lab[None, None, :], axis=2)
@@ -596,12 +624,12 @@ def detect_aruco_corners(
 
 
 def auto_detect_track_mask(bg_topdown_bgr: np.ndarray) -> Optional[np.ndarray]:
-    """Automatically detect a closed white/light track loop bounded by dark continuous borders.
+    """Automatically detect a closed track loop (annulus) bounded by dark continuous borders.
 
-    Uses Black Top-Hat to separate long continuous border walls from short internal
-    dashed centerline markings, then selects the closed interior region containing
-    the strongest internal dash support. Returns None if no reliable loop is found
-    (so callers can preserve any existing manual mask).
+    Uses illumination-invariant Black Top-Hat with progressive gap-sealing (7 -> 11 -> 15 -> 19 px)
+    and verifies closed nested-polygon (ring/annulus) topology plus internal dashed centerline
+    support so white, pink, and moderately shadowed mats calibrate reliably in one click.
+    Returns None if no reliable loop is found (preserving any existing manual mask).
     """
     if bg_topdown_bgr is None or bg_topdown_bgr.size == 0:
         return None
@@ -613,85 +641,130 @@ def auto_detect_track_mask(bg_topdown_bgr: np.ndarray) -> Optional[np.ndarray]:
     local_bg = cv2.morphologyEx(
         gray,
         cv2.MORPH_CLOSE,
-        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19)),
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21)),
     )
     dark = cv2.subtract(local_bg, gray)
-    raw_dark = (dark >= 14).astype(np.uint8) * 255
-    raw_dark = cv2.morphologyEx(
-        raw_dark,
-        cv2.MORPH_CLOSE,
-        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
-    )
-
-    # Separate long continuous border walls from short centerline dashes
-    n_cc, cc_lbls, cc_stats, _ = cv2.connectedComponentsWithStats(raw_dark, connectivity=8)
-    borders = np.zeros_like(raw_dark)
-    dashes = np.zeros_like(raw_dark)
-    for lbl in range(1, n_cc):
-        bw = int(cc_stats[lbl, cv2.CC_STAT_WIDTH])
-        bh = int(cc_stats[lbl, cv2.CC_STAT_HEIGHT])
-        area = int(cc_stats[lbl, cv2.CC_STAT_AREA])
-        max_dim = max(bw, bh)
-        if max_dim >= 40 or area >= 220:
-            borders[cc_lbls == lbl] = 255
-        elif 4 <= max_dim <= 34 and 6 <= area <= 180:
-            dashes[cc_lbls == lbl] = 255
-
-    if int(cv2.countNonZero(borders)) < 200:
-        return None
-
-    # Seal small glare/fade gaps along continuous borders
-    borders_sealed = cv2.morphologyEx(
-        borders,
-        cv2.MORPH_CLOSE,
-        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)),
-    )
-    free = cv2.bitwise_not(borders_sealed)
-    n_reg, reg_lbls, reg_stats, _ = cv2.connectedComponentsWithStats(free, connectivity=4)
 
     best_mask: Optional[np.ndarray] = None
     best_score = 0.0
 
-    for lbl in range(1, n_reg):
-        area = int(reg_stats[lbl, cv2.CC_STAT_AREA])
-        area_frac = area / total_area
-        if area_frac < 0.06 or area_frac > 0.65:
-            continue
-        x0 = int(reg_stats[lbl, cv2.CC_STAT_LEFT])
-        y0 = int(reg_stats[lbl, cv2.CC_STAT_TOP])
-        bw = int(reg_stats[lbl, cv2.CC_STAT_WIDTH])
-        bh = int(reg_stats[lbl, cv2.CC_STAT_HEIGHT])
-        if x0 == 0 or y0 == 0 or (x0 + bw) >= w or (y0 + bh) >= h:
+    # Try standard contrast first (14), then gentler contrast (10) for pink/dim mats
+    for line_thresh in (14, 10):
+        raw_dark = (dark >= line_thresh).astype(np.uint8) * 255
+        raw_dark = cv2.morphologyEx(
+            raw_dark,
+            cv2.MORPH_CLOSE,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
+        )
+
+        # Separate long continuous border walls (>=75px or >=280px^2) from centerline dashes
+        # so long dashes near narrow straights NEVER become walls or bridge to borders.
+        n_cc, cc_lbls, cc_stats, _ = cv2.connectedComponentsWithStats(raw_dark, connectivity=8)
+        borders = np.zeros_like(raw_dark)
+        dashes = np.zeros_like(raw_dark)
+        for lbl in range(1, n_cc):
+            bw = int(cc_stats[lbl, cv2.CC_STAT_WIDTH])
+            bh = int(cc_stats[lbl, cv2.CC_STAT_HEIGHT])
+            area = int(cc_stats[lbl, cv2.CC_STAT_AREA])
+            max_dim = max(bw, bh)
+            if max_dim >= 75 or area >= 280:
+                borders[cc_lbls == lbl] = 255
+            elif 4 <= max_dim <= 65 and 6 <= area <= 260:
+                dashes[cc_lbls == lbl] = 255
+
+        if int(cv2.countNonZero(borders)) < 200:
+            # Fallback for fragmented borders
+            for lbl in range(1, n_cc):
+                bw = int(cc_stats[lbl, cv2.CC_STAT_WIDTH])
+                bh = int(cc_stats[lbl, cv2.CC_STAT_HEIGHT])
+                area = int(cc_stats[lbl, cv2.CC_STAT_AREA])
+                if max(bw, bh) >= 45 or area >= 180:
+                    borders[cc_lbls == lbl] = 255
+
+        if int(cv2.countNonZero(borders)) < 200:
             continue
 
-        cand = (reg_lbls == lbl).astype(np.uint8) * 255
-        # Verify region is bright/road-like and contains internal dashed markings
-        mean_l = float(cv2.mean(gray, mask=cand)[0])
-        if mean_l < 110.0:
-            continue
-        dash_overlap = cv2.bitwise_and(dashes, cand)
-        n_dash_blobs, _ = cv2.connectedComponents(dash_overlap, connectivity=8)
-        dash_count = max(0, n_dash_blobs - 1)
-        if dash_count < 4:
-            continue
+        # Progressive gap-sealing starting tight (5px) so narrow straights stay razor-clean
+        for seal_k in (5, 9, 13, 19):
+            borders_sealed = cv2.morphologyEx(
+                borders,
+                cv2.MORPH_CLOSE,
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (seal_k, seal_k)),
+            )
+            free = cv2.bitwise_not(borders_sealed)
+            n_reg, reg_lbls, reg_stats, _ = cv2.connectedComponentsWithStats(free, connectivity=4)
 
-        score = float(dash_count) * 100.0 + float(area) * 0.01
-        if score > best_score:
-            best_score = score
-            best_mask = cand
+            for lbl in range(1, n_reg):
+                area = int(reg_stats[lbl, cv2.CC_STAT_AREA])
+                area_frac = area / total_area
+                if area_frac < 0.06 or area_frac > 0.65:
+                    continue
+                x0 = int(reg_stats[lbl, cv2.CC_STAT_LEFT])
+                y0 = int(reg_stats[lbl, cv2.CC_STAT_TOP])
+                bw = int(reg_stats[lbl, cv2.CC_STAT_WIDTH])
+                bh = int(reg_stats[lbl, cv2.CC_STAT_HEIGHT])
+                if x0 == 0 or y0 == 0 or (x0 + bw) >= w or (y0 + bh) >= h:
+                    continue
+
+                cand = (reg_lbls == lbl).astype(np.uint8) * 255
+                # Accept white, pink, and moderately shadowed road surfaces (>= 80)
+                mean_l = float(cv2.mean(gray, mask=cand)[0])
+                if mean_l < 80.0:
+                    continue
+
+                # Check closed-ring (annulus) topology: outer polygon containing a real inner island hole
+                inv_c = cv2.bitwise_not(cand)
+                n_h, _, h_stats, _ = cv2.connectedComponentsWithStats(inv_c, connectivity=8)
+                has_inner_island = False
+                for hlbl in range(1, n_h):
+                    hx0 = int(h_stats[hlbl, cv2.CC_STAT_LEFT])
+                    hy0 = int(h_stats[hlbl, cv2.CC_STAT_TOP])
+                    hbw = int(h_stats[hlbl, cv2.CC_STAT_WIDTH])
+                    hbh = int(h_stats[hlbl, cv2.CC_STAT_HEIGHT])
+                    h_area = int(h_stats[hlbl, cv2.CC_STAT_AREA])
+                    if hx0 > 0 and hy0 > 0 and (hx0 + hbw) < w and (hy0 + hbh) < h:
+                        if h_area >= int(0.025 * total_area):
+                            has_inner_island = True
+                            break
+
+                dash_overlap = cv2.bitwise_and(dashes, cand)
+                n_dash_blobs, _ = cv2.connectedComponents(dash_overlap, connectivity=8)
+                dash_count = max(0, n_dash_blobs - 1)
+                if not has_inner_island and dash_count < 4:
+                    continue
+                if has_inner_island and dash_count < 2:
+                    continue
+
+                # Prefer smaller seal_k (cleaner edges), ring topology, and strong internal dash support
+                ring_bonus = 500.0 if has_inner_island else 0.0
+                seal_penalty = float(seal_k) * 4.0
+                score = ring_bonus + float(dash_count) * 100.0 + float(area) * 0.01 - seal_penalty
+                if score > best_score:
+                    best_score = score
+                    best_mask = cand
+
+            if best_mask is not None and best_score >= 700.0:
+                break
+        if best_mask is not None and best_score >= 700.0:
+            break
 
     if best_mask is None:
         return None
 
-    # Fill tiny internal dash holes cleanly
+    # Fill tiny internal dash holes cleanly & smooth any border-seal notches
     inv = cv2.bitwise_not(best_mask)
     n_h, h_lbls, h_stats, _ = cv2.connectedComponentsWithStats(inv, connectivity=8)
     for lbl in range(1, n_h):
         h_area = int(h_stats[lbl, cv2.CC_STAT_AREA])
         x0, y0 = int(h_stats[lbl, cv2.CC_STAT_LEFT]), int(h_stats[lbl, cv2.CC_STAT_TOP])
         bw, bh = int(h_stats[lbl, cv2.CC_STAT_WIDTH]), int(h_stats[lbl, cv2.CC_STAT_HEIGHT])
-        if h_area <= 500 and x0 > 0 and y0 > 0 and (x0 + bw) < w and (y0 + bh) < h:
+        if h_area <= 600 and x0 > 0 and y0 > 0 and (x0 + bw) < w and (y0 + bh) < h:
             best_mask[h_lbls == lbl] = 255
+    best_mask = cv2.morphologyEx(
+        best_mask,
+        cv2.MORPH_CLOSE,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)),
+    )
 
     return best_mask
 

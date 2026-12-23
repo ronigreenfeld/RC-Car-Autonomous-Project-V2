@@ -122,6 +122,14 @@ def api_referee_export_download(race_id: str) -> Response:
     if not str(race_dir).startswith(str(exports_root_resolved)) or not race_dir.is_dir():
         raise HTTPException(status_code=404, detail=f"Race export '{safe_id}' not found")
 
+    # Pre-ZIP flush guard: ensure passive FPV recorder closes fpv_raw.mp4 if writing to this race_dir
+    try:
+        from src.overhead_drive.service import get_overhead_drive_service
+
+        get_overhead_drive_service().flush_fpv_recorder_if_targeting(race_dir)
+    except Exception:
+        pass
+
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
         for file_path in sorted(race_dir.iterdir()):

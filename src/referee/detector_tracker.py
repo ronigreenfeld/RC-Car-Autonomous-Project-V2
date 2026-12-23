@@ -68,26 +68,45 @@ def compute_foreground_mask(
     topdown_bgr: np.ndarray,
     bg_lab_f32: np.ndarray,
     cfg: RefereeConfig,
-) -> np.ndarray:
-    """Compute shadow-resistant foreground mask against a static LAB background.
+    roi_mask: Optional[np.ndarray] = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute illumination- and WB-drift-resistant foreground mask against a static LAB background.
 
-    Subtracts global median delta-L before computing weighted LAB Delta-E to
-    tolerate subtle USB camera exposure / ambient lighting drift.
+    Subtracts per-channel median offsets (delta-L, delta-A, delta-B) computed over
+    `roi_mask` (when available) so webcam Auto-Exposure / Auto-WB shifts do not
+    turn the entire mat into false foreground. Returns (fg_mask_u8, delta_e_sq_f32).
     """
     curr_lab = cv2.cvtColor(topdown_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
     dl = curr_lab[:, :, 0] - bg_lab_f32[:, :, 0]
-    med_dl = float(np.median(dl[::4, ::4]))
-    dl_corr = dl - med_dl
     da = curr_lab[:, :, 1] - bg_lab_f32[:, :, 1]
     db = curr_lab[:, :, 2] - bg_lab_f32[:, :, 2]
 
-    delta_e_sq = (cfg.fg_l_weight * (dl_corr * dl_corr)) + (da * da) + (db * db)
+    if roi_mask is not None and roi_mask.shape[:2] == dl.shape[:2]:
+        roi_sub = roi_mask[::2, ::2] > 0
+        if int(np.count_nonzero(roi_sub)) >= 120:
+            med_dl = float(np.median(dl[::2, ::2][roi_sub]))
+            med_da = float(np.median(da[::2, ::2][roi_sub]))
+            med_db = float(np.median(db[::2, ::2][roi_sub]))
+        else:
+            med_dl = float(np.median(dl[::4, ::4]))
+            med_da = float(np.median(da[::4, ::4]))
+            med_db = float(np.median(db[::4, ::4]))
+    else:
+        med_dl = float(np.median(dl[::4, ::4]))
+        med_da = float(np.median(da[::4, ::4]))
+        med_db = float(np.median(db[::4, ::4]))
+
+    dl_corr = dl - med_dl
+    da_corr = da - med_da
+    db_corr = db - med_db
+
+    delta_e_sq = (cfg.fg_l_weight * (dl_corr * dl_corr)) + (da_corr * da_corr) + (db_corr * db_corr)
     thresh_sq = float(cfg.fg_delta_e_thresh) ** 2
     fg = (delta_e_sq >= thresh_sq).astype(np.uint8) * 255
 
     open_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
     fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, open_k)
-    return fg
+    return fg, delta_e_sq
 
 
 def compute_off_track_pct(
@@ -148,6 +167,37 @@ def compute_off_track_pct(
     inside_px = int(cv2.countNonZero(cv2.bitwise_and(foot_patch, legal_patch)))
 
     return float(np.clip(1.0 - (inside_px / float(total_px)), 0.0, 1.0))
+
+
+def extract_long_axis_rad(
+    binary_mask: np.ndarray,
+    min_aspect_ratio: float = 1.25,
+) -> Optional[float]:
+    """Return principal long-axis orientation in [0, pi) using version-proof cv2.boxPoints.
+
+    Compares the two adjacent edges of the minimum-area bounding box directly
+    (never relying on OpenCV version-specific minAreaRect raw angle conventions).
+    Returns None if the blob is too small or nearly circular (< min_aspect_ratio).
+    """
+    ys, xs = np.nonzero(binary_mask)
+    if len(xs) < 12:
+        return None
+    pts = np.stack([xs, ys], axis=1).astype(np.float32)
+    rect = cv2.minAreaRect(pts)
+    box = cv2.boxPoints(rect)  # shape (4, 2) ordered around perimeter
+
+    e01 = box[1] - box[0]
+    e12 = box[2] - box[1]
+    len01 = float(math.hypot(float(e01[0]), float(e01[1])))
+    len12 = float(math.hypot(float(e12[0]), float(e12[1])))
+    long_len = max(len01, len12)
+    short_len = min(len01, len12)
+    if short_len < 1e-3 or (long_len / short_len) < min_aspect_ratio:
+        return None
+
+    long_vec = e01 if len01 >= len12 else e12
+    angle = math.atan2(float(long_vec[1]), float(long_vec[0])) % math.pi
+    return float(angle)
 
 
 class _CarKalmanState:
@@ -250,6 +300,7 @@ class OverheadCarTracker:
         self._bg_lab_f32: Optional[np.ndarray] = None
         self._track_mask: Optional[np.ndarray] = None
         self._legal_mask: Optional[np.ndarray] = None
+        self._solo_roi_mask: Optional[np.ndarray] = None
         self._car_colors: dict[str, CarColorProfile] = {}
         self._states: dict[str, _CarKalmanState] = {}
         self._last_fg_mask: Optional[np.ndarray] = None
@@ -260,6 +311,7 @@ class OverheadCarTracker:
     def set_track_mask(self, track_mask: np.ndarray) -> None:
         self._track_mask = (track_mask > 0).astype(np.uint8) * 255
         self._legal_mask = build_legal_mask(self._track_mask, self.cfg.parallax_margin_px)
+        self._solo_roi_mask = build_legal_mask(self._track_mask, 22)
 
     def update_config(self, config: RefereeConfig) -> None:
         old_margin = self.cfg.parallax_margin_px
@@ -280,6 +332,7 @@ class OverheadCarTracker:
         self._bg_lab_f32 = None
         self._track_mask = None
         self._legal_mask = None
+        self._solo_roi_mask = None
         self._last_fg_mask = None
         self._car_colors.clear()
         self._states.clear()
@@ -315,8 +368,11 @@ class OverheadCarTracker:
             active_items = list(self._car_colors.items())
 
         hsv = cv2.cvtColor(topdown_bgr, cv2.COLOR_BGR2HSV)
+        delta_e_sq: Optional[np.ndarray] = None
         if self._bg_lab_f32 is not None and self._bg_lab_f32.shape[:2] == topdown_bgr.shape[:2]:
-            fg_mask = compute_foreground_mask(topdown_bgr, self._bg_lab_f32, self.cfg)
+            fg_mask, delta_e_sq = compute_foreground_mask(
+                topdown_bgr, self._bg_lab_f32, self.cfg, roi_mask=self._track_mask
+            )
             k = max(3, int(self.cfg.fg_dilate_px) | 1)
             fg_dilated = cv2.dilate(
                 fg_mask,
@@ -339,28 +395,34 @@ class OverheadCarTracker:
                 px, py, pred_vx, pred_vy = st.predict(dt)
                 pred_xy = (px, py)
 
-            # 2. Hybrid sticker mask (HSV AND dilated foreground), or FG-only in Solo mode
+            # 2. Hybrid sticker mask (HSV AND dilated foreground), or ROI-constrained FG-only in Solo mode
+            ideal_car_area = max(180.0, float(self.cfg.car_length_px * self.cfg.car_width_px))
             if use_solo_fg and fg_dilated is not None:
                 sticker_mask = fg_dilated
-                if self._legal_mask is not None and self._legal_mask.shape[:2] == sticker_mask.shape[:2]:
-                    masked_road = cv2.bitwise_and(sticker_mask, self._legal_mask)
-                    if int(cv2.countNonZero(masked_road)) >= 30:
-                        sticker_mask = masked_road
-                min_area = max(40.0, float(self.cfg.min_sticker_area_px))
-                max_area = max(3500.0, float(self.cfg.max_sticker_area_px))
+                # Strictly constrain Solo foreground to dilated track_mask (~22px) so off-mat
+                # shoes/desk/floor/border artifacts can never hijack the car bounding box.
+                if self._solo_roi_mask is not None and self._solo_roi_mask.shape[:2] == sticker_mask.shape[:2]:
+                    sticker_mask = cv2.bitwise_and(sticker_mask, self._solo_roi_mask)
+                # Scale minimum/maximum area to real car size (~184 px^2 live 34x18, ~94 px^2 sim 24x13)
+                # evaluated on UNDILATED raw_area (so 9x9 dilation + LED glow/shadow on a ~1100 px^2 car
+                # never trips max_area, while tiny 8x8 artifacts and giant 5500+ px^2 hands are rejected).
+                min_area = max(float(self.cfg.min_sticker_area_px), 0.30 * ideal_car_area)
+                max_raw_area = max(4.5 * ideal_car_area, 3000.0)
+                max_area = max_raw_area * 2.5
             else:
                 sticker_mask = hsv_inrange_circular(hsv, color_prof)
                 if fg_dilated is not None:
                     sticker_mask = cv2.bitwise_and(sticker_mask, fg_dilated)
                 min_area = float(self.cfg.min_sticker_area_px)
+                max_raw_area = float(self.cfg.max_sticker_area_px)
                 max_area = float(self.cfg.max_sticker_area_px)
 
             # Clean tiny speckles without erasing small stickers
-            num_labels, _, stats, centroids = cv2.connectedComponentsWithStats(
+            num_labels, labels_map, stats, centroids = cv2.connectedComponentsWithStats(
                 sticker_mask, connectivity=8
             )
 
-            best_cand: Optional[tuple[float, float, float]] = None  # (cx, cy, area)
+            best_cand: Optional[tuple[float, float, float, int]] = None  # (cx, cy, area, lbl)
             best_score = float("inf")
 
             for lbl in range(1, num_labels):
@@ -370,28 +432,102 @@ class OverheadCarTracker:
                 cx = float(centroids[lbl][0])
                 cy = float(centroids[lbl][1])
 
+                # Enforce undilated area, solidity, and strong foreground Delta-E contrast on ALL Solo FG
+                # candidates (both while TRACKING and when re-acquiring) so tiny dilated 8x8 artifacts or
+                # faint empty-mat shadows/lines drop cleanly to LOST.
+                fill_ratio = 1.0
+                contrast = 30.0
+                if use_solo_fg:
+                    bx = int(stats[lbl, cv2.CC_STAT_LEFT])
+                    by = int(stats[lbl, cv2.CC_STAT_TOP])
+                    bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+                    bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+                    roi_lbl = labels_map[by : by + bh, bx : bx + bw] == lbl
+                    if self._last_fg_mask is not None and self._last_fg_mask.shape[:2] == sticker_mask.shape[:2]:
+                        raw_fg_roi = (self._last_fg_mask[by : by + bh, bx : bx + bw] > 0) & roi_lbl
+                        raw_area = float(np.count_nonzero(raw_fg_roi))
+                        if raw_area < min_area or raw_area > max_raw_area:
+                            continue
+                        eval_mask = raw_fg_roi
+                    else:
+                        eval_mask = roi_lbl
+                    fill_ratio = area / max(1.0, float(bw * bh))
+                    if fill_ratio < 0.35:
+                        continue
+                    if delta_e_sq is not None:
+                        roi_de = delta_e_sq[by : by + bh, bx : bx + bw]
+                        if np.any(eval_mask):
+                            vals_de = np.sqrt(roi_de[eval_mask])
+                            contrast = float(np.mean(vals_de))
+                            p75_de = float(np.percentile(vals_de, 75))
+                        else:
+                            contrast = 0.0
+                            p75_de = 0.0
+                        min_mean_de = max(float(self.cfg.fg_delta_e_thresh) * 1.15, 22.0)
+                        min_p75_de = max(float(self.cfg.fg_delta_e_thresh) * 1.30, 25.0)
+                        if contrast < min_mean_de or p75_de < min_p75_de:
+                            continue
+
                 if pred_xy is not None and st.coast_frames <= self.cfg.max_coast_frames:
                     dist = math.hypot(cx - pred_xy[0], cy - pred_xy[1])
-                    if dist > self.cfg.gate_radius_px:
-                        continue
+                    if use_solo_fg:
+                        # Tight temporal distance gate while tracking: prevents jumping across the mat
+                        # to a distant corner/curve shadow when the car exits the track or is occluded.
+                        max_jump_px = min(
+                            float(self.cfg.gate_radius_px),
+                            max(70.0, 85.0 * (max(0.02, float(dt)) / 0.045)),
+                        )
+                        max_jump_px = min(max_jump_px, 110.0)
+                        if dist > max_jump_px:
+                            continue
+                    else:
+                        if dist > self.cfg.gate_radius_px:
+                            continue
                     score = dist
+                elif use_solo_fg:
+                    # Smart car-sized contrast + compactness score (avoids giant flat glare & faint shadow ghosts)
+                    area_ratio_err = abs(math.log(max(area, 1.0) / ideal_car_area))
+                    on_road_bonus = 0.0
+                    if self._track_mask is not None:
+                        ix, iy = int(round(cx)), int(round(cy))
+                        if 0 <= iy < self._track_mask.shape[0] and 0 <= ix < self._track_mask.shape[1]:
+                            if self._track_mask[iy, ix] > 0:
+                                on_road_bonus = -18.0
+                    # Lower score is better: reward high contrast, compact fill, ideal car area, on-road center
+                    score = (20.0 * area_ratio_err) - (0.8 * contrast) - (12.0 * fill_ratio) + on_road_bonus
                 else:
-                    # Re-acquisition: prefer largest valid sticker blob
+                    # Re-acquisition for HSV sticker mode: prefer largest valid sticker blob
                     score = -area
 
                 if score < best_score:
                     best_score = score
-                    best_cand = (cx, cy, area)
+                    best_cand = (cx, cy, area, lbl)
 
             # 3. Update or coast Kalman filter
             detected = False
             lost = False
             area_px = 0.0
+            axis_angle_rad: Optional[float] = None
 
             if best_cand is not None:
-                mx, my, area_px = best_cand
+                mx, my, area_px, best_lbl = best_cand
                 x, y, vx, vy = st.correct(mx, my)
                 detected = True
+                # Extract version-proof long-axis orientation from undilated fg_mask around blob
+                bx = int(stats[best_lbl, cv2.CC_STAT_LEFT])
+                by = int(stats[best_lbl, cv2.CC_STAT_TOP])
+                bw = int(stats[best_lbl, cv2.CC_STAT_WIDTH])
+                bh = int(stats[best_lbl, cv2.CC_STAT_HEIGHT])
+                h_img, w_img = sticker_mask.shape[:2]
+                pad = 6
+                rx0, ry0 = max(0, bx - pad), max(0, by - pad)
+                rx1, ry1 = min(w_img, bx + bw + pad), min(h_img, by + bh + pad)
+                if self._last_fg_mask is not None and self._last_fg_mask.shape[:2] == (h_img, w_img):
+                    roi_fg = self._last_fg_mask[ry0:ry1, rx0:rx1]
+                    axis_angle_rad = extract_long_axis_rad(roi_fg)
+                if axis_angle_rad is None:
+                    comp_roi = (labels_map[ry0:ry1, rx0:rx1] == best_lbl).astype(np.uint8) * 255
+                    axis_angle_rad = extract_long_axis_rad(comp_roi)
             elif pred_xy is not None and st.coast_frames < self.cfg.max_coast_frames:
                 st.coast_frames += 1
                 x, y = pred_xy
@@ -459,6 +595,7 @@ class OverheadCarTracker:
                 area_px=area_px,
                 heading_valid=st.has_heading,
                 confidence=confidence,
+                axis_angle_rad=axis_angle_rad,
             )
 
         return results

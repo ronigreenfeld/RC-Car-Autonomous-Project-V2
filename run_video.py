@@ -39,7 +39,7 @@ def process_video(
         cap.release()
         raise RuntimeError(f"Failed to open video: {src_path}")
 
-    writer: Optional[cv2.VideoWriter] = None
+    writer: cv2.VideoWriter | None = None
     proc_times: list[float] = []
     lost_frames = 0
     frame_idx = 0

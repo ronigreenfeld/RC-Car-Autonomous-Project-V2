@@ -152,6 +152,8 @@ class VideoStream:
         self.height = int(height)
         if self.width < 2 or self.height < 2:
             raise ValueError(f"VideoStream dimensions must be >= 2x2, got {self.width}x{self.height}")
+        if transport not in ("tcp", "udp"):
+            raise ValueError(f"Unsupported RTSP transport {transport!r}; expected 'tcp' or 'udp'")
         self.transport = transport
         self.reconnect_delay_s = max(0.2, float(reconnect_delay_s))
         self.auto_reconnect = auto_reconnect
@@ -331,8 +333,9 @@ class VideoStream:
                     yuv = np.frombuffer(yuv_buf, dtype=np.uint8).reshape(((h * 3) // 2, w))
                     frame = cv2.cvtColor(yuv, cv2.COLOR_YUV2BGR_I420)
                     self._publish_frame(frame)
-            except OSError:
-                pass
+            except OSError as exc:
+                with self._lock:
+                    self._last_error = str(exc)
             finally:
                 self._terminate_proc()
                 with self._lock:

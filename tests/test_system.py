@@ -62,7 +62,7 @@ class TestRCVehicle(unittest.TestCase):
 
 
 class TestLaneController(unittest.TestCase):
-    """Unit tests for IPM + LAB + RANSAC lane detection and PID control."""
+    """Unit tests for metric BEV vision, dash chaining, Pure Pursuit, and safety guards."""
 
     def test_centered_dashes_steer_straight(self) -> None:
         ctrl = LaneController(VisionConfig())
@@ -1183,8 +1183,11 @@ class TestWebAPI(unittest.TestCase):
         self.assertEqual(r_mode.status_code, 200)
 
         self.assertEqual(client.post("/api/start").status_code, 200)
-        time.sleep(0.8)
+        deadline = time.monotonic() + 2.5
         status = client.get("/api/status").json()
+        while status["frame"] <= 5 and time.monotonic() < deadline:
+            time.sleep(0.1)
+            status = client.get("/api/status").json()
         self.assertGreater(status["frame"], 5)
 
         self.assertEqual(client.post("/api/stop").status_code, 200)
@@ -2322,6 +2325,204 @@ class TestWebAPI(unittest.TestCase):
         self.assertEqual(ctrl._last_bumper_offset, 0.0)
         self.assertLess(res.wheel, 55.0)
         self.assertAlmostEqual(res.speed, cfg.min_speed, places=1)
+
+    def test_hold_and_lost_exit_d2_resets_stale_poly_target_and_dcte(self) -> None:
+        """Exiting Wall-Hold (even h=1..3) or TRACK LOST into d>=2 PP clears _smooth_poly, _smooth_target_x, and _smooth_d_cte."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+        ctrl._active_polarity = "black_on_pink"
+        ctrl._detected_polarity = "black_on_pink"
+        pink = np.full((360, 640, 3), (140, 100, 195), dtype=np.uint8)
+        ctrl._extract_corridor_edges = lambda *a, **kw: ([], [], [], 0.85, 60.0)
+        ctrl._chain_bev_dashes = lambda *a, **kw: [(200.0, 210.0), (200.0, 170.0), (200.0, 130.0)]
+
+        # Case A: short HOLD (h=2) exiting into d>=2 centered lane must NOT inherit stale d_cte or tx=80
+        ctrl._wall_fallback_hold_frames = 2
+        ctrl._smooth_poly = (0.008, -0.5, 80.0)
+        ctrl._smooth_target_x = 80.0
+        ctrl._smooth_d_cte = 4.5
+        ctrl._last_cte = -0.60
+        ctrl._has_prev_cte = True
+        ctrl.process_frame(pink, dt=0.04, draw_overlay=False)
+        self.assertEqual(ctrl._wall_fallback_hold_frames, 0)
+        self.assertAlmostEqual(ctrl._smooth_d_cte, 0.0, places=3)
+        self.assertAlmostEqual(ctrl._smooth_target_x, 200.0, delta=3.0)
+
+        # Case B: TRACK LOST exiting into d>=2 clears stale d_cte & target_x
+        ctrl._last_track_lost = True
+        ctrl._smooth_target_x = 320.0
+        ctrl._smooth_d_cte = -3.8
+        ctrl._last_cte = 0.60
+        ctrl._has_prev_cte = True
+        ctrl.process_frame(pink, dt=0.04, draw_overlay=False)
+        self.assertAlmostEqual(ctrl._smooth_d_cte, 0.0, places=3)
+        self.assertAlmostEqual(ctrl._smooth_target_x, 200.0, delta=3.0)
+
+    def test_crooked_car_speed_gate_blocks_acceleration_above_15pct_wheel(self) -> None:
+        """Live _compute_speed locks min_speed when |W-50| > 15% (blocking crooked surges), while |W-50| <= 15% accelerates."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+        spd_crooked_r = ctrl._compute_speed(wheel=66.0, curvature_a=0.0, far_dx=2.0, far_dy=60.0, fallback=False)
+        spd_crooked_l = ctrl._compute_speed(wheel=34.0, curvature_a=0.0, far_dx=2.0, far_dy=60.0, fallback=False)
+        spd_straight = ctrl._compute_speed(wheel=56.0, curvature_a=0.0, far_dx=2.0, far_dy=60.0, fallback=False)
+        self.assertEqual(spd_crooked_r, cfg.min_speed)
+        self.assertEqual(spd_crooked_l, cfg.min_speed)
+        self.assertGreater(spd_straight, cfg.min_speed + 20.0)
+
+    def test_lane_half_width_ema_rejects_wide_outliers_and_stays_clamped(self) -> None:
+        """_build_edge_curves_and_centers rejects half_w > 1.25*default and clamps _lane_half_width_ema to [0.75, 1.15]*default."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+        rows = np.array([140, 160, 180, 200], dtype=np.int32)
+        # Feed 100 px half-width outlier (> 1.25 * 76 = 95 px) -> ignored completely
+        left_out = [(100.0, float(y)) for y in rows]
+        right_out = [(300.0, float(y)) for y in rows]
+        ctrl._lane_half_width_ema = 60.0
+        ctrl._build_edge_curves_and_centers(left_out, right_out, rows, cfg.bev_height)
+        self.assertAlmostEqual(ctrl._lane_half_width_ema, 60.0, places=3)
+
+        # Feed repeated 92 px measurements (within 1.25*default) -> clamped at 1.15*76 = 87.4 px
+        left_w = [(108.0, float(y)) for y in rows]
+        right_w = [(292.0, float(y)) for y in rows]
+        for _ in range(20):
+            ctrl._build_edge_curves_and_centers(left_w, right_w, rows, cfg.bev_height)
+        self.assertLessEqual(ctrl._lane_half_width_ema, 1.15 * cfg.default_lane_half_width_px + 1e-6)
+        self.assertGreaterEqual(ctrl._lane_half_width_ema, 0.75 * cfg.default_lane_half_width_px - 1e-6)
+
+    def test_lock_pink_polarity_prevents_gray_floor_flip_and_triggers_track_lost(self) -> None:
+        """Once black_on_pink is confirmed (>=3 frames), bright gray lab floor never flips to black_on_white and stops (Speed=0)."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        self.assertTrue(cfg.lock_pink_polarity)
+        ctrl = LaneController(cfg)
+        pink = np.full((360, 640, 3), (140, 100, 195), dtype=np.uint8)
+        cv2.line(pink, (200, 200), (200, 359), (20, 20, 20), 6)
+        cv2.line(pink, (440, 200), (440, 359), (20, 20, 20), 6)
+        for _ in range(4):
+            ctrl.process_frame(pink, dt=0.04, draw_overlay=False)
+        self.assertEqual(ctrl._detected_polarity, "black_on_pink")
+
+        # Drive onto bright neutral gray floor (L~175, A~128, B~128) with dark tile seams for 15 frames
+        gray_floor = np.full((360, 640, 3), (175, 175, 175), dtype=np.uint8)
+        cv2.line(gray_floor, (220, 200), (220, 359), (40, 40, 40), 6)
+        cv2.line(gray_floor, (420, 200), (420, 359), (40, 40, 40), 6)
+        for _ in range(15):
+            res = ctrl.process_frame(gray_floor, dt=0.04, draw_overlay=False)
+        self.assertEqual(ctrl._detected_polarity, "black_on_pink")
+        self.assertTrue(res.track_lost)
+        self.assertEqual(res.speed, 0.0)
+
+        # reset() clears the pink lock so white-track runs remain unaffected
+        ctrl.reset()
+        self.assertIsNone(ctrl._detected_polarity)
+
+    def test_bend_guard_strong_opposite_bend_never_steers_against_turn(self) -> None:
+        """Strong right bend (tx~130, x_far~195, bend_dx=+65 >= 45 px) clamps eff_tx >= cx and zeros opposing dT so W >= 50%."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        ctrl = LaneController(cfg)
+        ctrl._active_polarity = "black_on_pink"
+        ctrl._detected_polarity = "black_on_pink"
+        pink = np.full((360, 640, 3), (140, 100, 195), dtype=np.uint8)
+        ctrl._extract_corridor_edges = lambda *a, **kw: ([], [], [], 0.85, 60.0)
+        ctrl._compute_virtual_bumper_offset = lambda *a, **kw: -12.0  # opposing left push
+        # Seed negative d_cte (opposing left derivative kick) and smooth_wheel = 50
+        ctrl._smooth_wheel = 50.0
+        ctrl._smooth_target_x = 135.0
+        ctrl._last_cte = (150.0 - 200.0) / 200.0
+        ctrl._has_prev_cte = True
+        ctrl._smooth_d_cte = -1.5
+        # 4 dashes: near left of center (~130), upper bending strongly right (~195..205)
+        ctrl._chain_bev_dashes = lambda *a, **kw: [(132.0, 210.0), (138.0, 175.0), (168.0, 130.0), (200.0, 80.0)]
+        res = ctrl.process_frame(pink, dt=0.04, draw_overlay=False)
+        self.assertGreaterEqual(res.wheel, 50.0)
+        self.assertAlmostEqual(res.speed, cfg.min_speed, places=1)
+
+    def test_video_stream_invalid_transport_and_artifact_download_guard(self) -> None:
+        """VideoStream rejects invalid transport in __init__, and /download/{file} returns 409 while running."""
+        from fastapi.testclient import TestClient
+        from src import app as web_app
+        from src.hardware.video_stream import VideoStream
+
+        with self.assertRaises(ValueError):
+            VideoStream(rtsp_url="rtsp://127.0.0.1/live", transport="http")
+
+        client = TestClient(web_app.app)
+        with web_app._state_lock:
+            prev_running = web_app._state["running"]
+            web_app._state["running"] = True
+        try:
+            r_mid = client.get("/download/telemetry.csv")
+            self.assertEqual(r_mid.status_code, 409)
+        finally:
+            with web_app._state_lock:
+                web_app._state["running"] = prev_running
+
+    def test_render_overlay_handles_empty_projected_curve_safely(self) -> None:
+        """_render_overlay does not crash when _project_bev_to_orig returns an empty curve list."""
+        ctrl = LaneController(VisionConfig.for_live_camera(use_calibration=False))
+        frame = np.zeros((360, 640, 3), dtype=np.uint8)
+        ctrl._project_bev_to_orig = lambda *a, **kw: []
+        out = ctrl._render_overlay(
+            frame=frame, orig_w=640, orig_h=360, poly_coeffs=(0.0, 0.0, 200.0),
+            raw_bev_pts=[], wheel=50.0, speed=45.0, confidence=1.0,
+            track_lost=False, dash_count=3, using_fallback=False,
+        )
+        self.assertEqual(out.shape, frame.shape)
+
+    def test_manual_drive_estop_hud_and_calibration_resolution(self) -> None:
+        """manual_drive renders E-STOP banner when latched and loads calibration by default."""
+        import manual_drive
+        from src.hardware.car_config import CarConfig, DEFAULT_CONFIG
+        from src.hardware.car_control import CarState
+
+        state = CarState(throttle_pct=0.0, steering_pct=50.0, steering_deg=0.0, raw_throttle=0x80, raw_steering=0x80)
+        canvas_normal = np.full((360, 640, 3), 28, dtype=np.uint8)
+        canvas_estop = canvas_normal.copy()
+        out_normal = manual_drive.draw_hud(canvas_normal, state, 40, True, (False, False, False, False), estop_latched=False)
+        out_estop = manual_drive.draw_hud(canvas_estop, state, 40, True, (False, False, False, False), estop_latched=True)
+        self.assertEqual(out_estop.shape, (360, 640, 3))
+        self.assertGreater(float(np.abs(out_estop.astype(np.int16) - out_normal.astype(np.int16)).mean()), 1.0)
+
+        # Explicit config override takes precedence
+        custom = CarConfig(steering_trim_raw=5)
+        self.assertEqual(manual_drive.resolve_manual_car_config(config=custom).steering_trim_raw, 5)
+        # Disabled calibration falls back to DEFAULT_CONFIG
+        cfg_nocal = manual_drive.resolve_manual_car_config(config=None, use_calibration=False)
+        self.assertEqual(cfg_nocal.steering_trim_raw, DEFAULT_CONFIG.steering_trim_raw)
+
+    def test_run_sim_default_corner_floor_matches_live(self) -> None:
+        """run_sim defaults corner_floor to 14.5% (matching live) when no calibration is passed."""
+        import run_sim
+
+        st_real = run_sim._create_sim_session(
+            "pink_realistic", direction="cw",
+            latency_ms=200.0, glare=False, speed_cap=16.0,
+            use_calibration=None, steering_bias=0.0, steer_noise=0.0,
+        )
+        st_legacy = run_sim._create_sim_session(
+            "lab", direction="cw",
+            latency_ms=0.0, glare=False, speed_cap=16.0,
+            use_calibration=None, steering_bias=0.0, steer_noise=0.0,
+        )
+        self.assertAlmostEqual(st_real["corner_floor"], 14.5, places=3)
+        self.assertAlmostEqual(st_legacy["corner_floor"], 14.5, places=3)
+
+    def test_app_copy_raw_async_tracked_and_joined(self) -> None:
+        """_copy_raw_async tracks the copy thread and _wait_raw_copy joins until file is ready."""
+        import tempfile
+        import src.app as web_app
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src_file = Path(tmpdir) / "src_raw.mp4"
+            dst_file = Path(tmpdir) / "dst_raw.mp4"
+            payload = b"fake-mp4-header-" + (b"0123456789" * 4096)
+            src_file.write_bytes(payload)
+
+            t = web_app._copy_raw_async(src_file, dst_file)
+            self.assertIsNotNone(t)
+            web_app._wait_raw_copy(timeout_s=5.0)
+            self.assertFalse(t.is_alive())
+            self.assertTrue(dst_file.exists())
+            self.assertEqual(dst_file.read_bytes(), payload)
 
 
 if __name__ == "__main__":

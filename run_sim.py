@@ -5,11 +5,12 @@ renders a 1280x720 Picture-in-Picture (FPV + Mini-map) window, and saves
 raw.mp4, overlay.mp4, and telemetry.csv.
 
 Interactive GUI controls:
-  SPACE       Pause / Resume simulation
-  N           Step 1 frame forward while paused (frame-by-frame debug)
-  1 / 2 / 3   Switch track live: 1=Lab Mat, 2=Original, 3=Track 3 (White/Black)
-  R           Reset vehicle to start/finish line on current track
-  Q / ESC     Clean exit
+  SPACE           Pause / Resume simulation
+  N               Step 1 frame forward while paused (frame-by-frame debug)
+  1 / 2 / 3 / 4 / 5  Switch track live: 1=Lab, 2=Original, 3=White, 4=Pink-Real, 5=White-Real
+  D / X           Toggle CW/CCW direction / Toggle 1x vs 2x playback speed
+  R               Reset vehicle to start/finish line on current track
+  Q / ESC         Clean exit
 """
 
 from __future__ import annotations
@@ -82,7 +83,7 @@ def _create_sim_session(
             "car": RCVehicle(x=sx, y=sy, theta=stheta, v=0.0),
             "controller": LaneController(),
             "cmd_queue": None,
-            "corner_floor": 14.0,
+            "corner_floor": 14.5,
             "speed_cap": speed_cap,
             "vcfg": None,
         }
@@ -97,7 +98,7 @@ def _create_sim_session(
             cal = load_calibration(PROFILES_DIR / f"{use_calibration}.json", enabled=True)
 
     vcfg = VisionConfig.for_live_camera(use_calibration=False, calibration=cal)
-    corner_floor = cal.live_corner_floor if cal is not None else 14.0
+    corner_floor = cal.live_corner_floor if cal is not None else 14.5
     veh_cfg = RealisticVehicleConfig(
         wheelbase_m=vcfg.wheelbase_m,
         camera_blind_spot_m=vcfg.camera_blind_spot_m,
@@ -503,7 +504,7 @@ def run_realistic_simulation(
         print(format_calibration_summary(cal))
 
     vcfg = VisionConfig.for_live_camera(use_calibration=False, calibration=cal)
-    corner_floor = cal.live_corner_floor if cal is not None else 14.0
+    corner_floor = cal.live_corner_floor if cal is not None else 14.5
 
     veh_cfg = RealisticVehicleConfig(
         wheelbase_m=vcfg.wheelbase_m,

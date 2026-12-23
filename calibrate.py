@@ -262,13 +262,16 @@ def run_module_2_radii(profile: CalibrationProfile, dry_run: bool) -> Calibratio
                 car,
             )
 
-            slip_right_pct = compute_slip_pct(d_slow_right_cm, d_fast_right_cm)
-            slip_left_pct = compute_slip_pct(d_slow_left_cm, d_fast_left_cm)
-            slip_throttle_pct = fast_speed
-            print(f"\n  --- Lateral Slip Verdict (@ {fast_speed:.1f}% throttle) ---")
-            print(format_slip_verdict("RIGHT", slip_right_pct))
-            print(format_slip_verdict("LEFT ", slip_left_pct))
-            print("  (Saved as informational metadata only; Pure Pursuit radii stay locked to slow pass.)")
+            try:
+                slip_right_pct = compute_slip_pct(d_slow_right_cm, d_fast_right_cm)
+                slip_left_pct = compute_slip_pct(d_slow_left_cm, d_fast_left_cm)
+                slip_throttle_pct = fast_speed
+                print(f"\n  --- Lateral Slip Verdict (@ {fast_speed:.1f}% throttle) ---")
+                print(format_slip_verdict("RIGHT", slip_right_pct))
+                print(format_slip_verdict("LEFT ", slip_left_pct))
+                print("  (Saved as informational metadata only; Pure Pursuit radii stay locked to slow pass.)")
+            except ValueError as exc:
+                print(f"  Skipping slip calculation ({exc}).")
 
     return validate_profile(
         replace(
@@ -424,6 +427,8 @@ def _click_a4_corners(frame: np.ndarray) -> Optional[list[tuple[float, float]]]:
             cv2.putText(vis, msg, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 2)
             cv2.imshow(win, vis)
             key = cv2.waitKey(30) & 0xFF
+            if cv2.getWindowProperty(win, cv2.WND_PROP_VISIBLE) < 1:
+                return None
             if key == 27:  # ESC
                 return None
             if key == ord("r"):
@@ -431,7 +436,10 @@ def _click_a4_corners(frame: np.ndarray) -> Optional[list[tuple[float, float]]]:
             if len(clicked) == 4 and key in (13, 32):
                 return clicked
     finally:
-        cv2.destroyWindow(win)
+        try:
+            cv2.destroyWindow(win)
+        except cv2.error:
+            pass
 
 
 def run_module_4_ipm(

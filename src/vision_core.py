@@ -42,10 +42,9 @@ class VisionConfig:
     # --- 3. LAB Color Space Thresholds & Dynamic Track Polarity ---
     track_polarity: str = "auto"  # "auto", "white_on_dark", "black_on_white", or "black_on_pink"
     lock_white_polarity: bool = False  # True in live camera profile: never flip black_on_white -> white_on_dark
+    lock_pink_polarity: bool = False   # True in live camera profile: once black_on_pink confirmed, never flip to white/dark off-mat
     lab_l_min: int = 115
     lab_l_contrast_delta: int = 26
-    black_l_max: int = 110
-    black_l_contrast_delta: int = 34
     blackhat_thresh: int = 18
     white_road_l_min: int = 110
     lab_a_min: int = 110
@@ -62,7 +61,6 @@ class VisionConfig:
     asphalt_erode_px: int = 13
     min_chain_step_px: float = 12.0
     max_chain_dist_px: float = 115.0
-    min_dash_count: int = 2
     min_asphalt_fallback_px: int = 220
     default_lane_half_width_px: float = 68.0
     edge_sample_min_y_ratio: float = 0.06
@@ -101,8 +99,6 @@ class VisionConfig:
     progressive_steer_alpha: float = 0.0  # >0 enables C1 quadratic boost above |steer_norm|=0.50
     pp_center_soft_gain: float = 1.0  # (0, 1]; smooth C1 center-softening on pp_wheel (1.0 = disabled; 0.70 in live profile)
     kd_cte: float = 6.5
-    near_centering_gain: float = 0.08
-    near_centering_max_pct: float = 8.0
     steering_deadband_pct: float = 2.5
 
     min_speed: float = 45.0
@@ -112,6 +108,7 @@ class VisionConfig:
     far_offset_deadzone_px: float = 14.0
     far_offset_brake_gain: float = 0.018
     speed_curve_gamma: float = 1.35
+    crooked_speed_floor_wheel_pct: float = 0.0  # >0 locks min_speed & disables Corner-Exit Boost when |W-50| > thresh (15.0 in live profile)
     recovery_speed: float = 28.0
     wall_hold_max_frames: int = 20          # 0.80s at 25 FPS when no clear wall; off-mat stops on frame 1
     wall_hold_border_max_frames: int = 40   # 1.60s at 25 FPS when on-surface with clear outer wall visible
@@ -222,8 +219,10 @@ class VisionConfig:
             steer_gain=1.25,
             progressive_steer_alpha=3.0,
             pp_center_soft_gain=0.70,
+            crooked_speed_floor_wheel_pct=15.0,
             recovery_speed=0.0,
             lock_white_polarity=True,
+            lock_pink_polarity=True,
             bumper_margin_pct=0.62,
             max_bumper_steer_pct=18.0,
         )
@@ -313,8 +312,8 @@ class LaneController:
         self._smooth_d_cte: float = 0.0
         self._has_prev_cte: bool = False
         self._last_fallback: bool = False
+        self._last_track_lost: bool = False
         self._last_valid_wheel: float = 50.0
-        self._last_valid_wheel_age: int = 999
         self._last_bumper_offset: float = 0.0
         self._detected_polarity: Optional[str] = None
         self._active_polarity: str = "white_on_dark"
@@ -329,7 +328,6 @@ class LaneController:
         self._prev_corridor_center_x: Optional[float] = None
         self._corridor_jump_strikes: int = 0
         self._corridor_jump_dir: int = 0
-        self._fallback_lock_frames: int = 0
         self._wall_fallback_hold_frames: int = 0
         self._low_walls_streak: int = 0
         self._d0_dual_streak: int = 0
@@ -359,14 +357,12 @@ class LaneController:
         self._right_missed = 0
         self._has_prev_cte = False
         self._smooth_d_cte = 0.0
-        self._fallback_lock_frames = 0
         self._wall_fallback_hold_frames = 0
         self._low_walls_streak = 0
         self._d0_dual_streak = 0
         self._has_dash_anchor = False
         self._sharpness_ema = None
         self._last_blur_d_scale = 1.0
-        self._last_valid_wheel_age = 999
 
     def _resolve_polarity(self, bev_lab: np.ndarray) -> str:
         """Auto-detect white_on_dark, black_on_white, or black_on_pink with hysteresis.
@@ -379,6 +375,9 @@ class LaneController:
         """
         if self.cfg.track_polarity != "auto":
             return self.cfg.track_polarity
+
+        if self.cfg.lock_pink_polarity and self._detected_polarity == "black_on_pink":
+            return "black_on_pink"
 
         L = bev_lab[:, :, 0]
         valid = self._bev_valid_bool
@@ -574,7 +573,6 @@ class LaneController:
         bev_mask, asphalt_corridor, raw_corridor, walls_mask = self._lab_masks(bev_lab)
 
         # 3. Continuous Spatial/Temporal Edge Tracking + Bidirectional Dash Fusion
-        self._last_valid_wheel_age += 1
         (
             edge_center_pts,
             left_curve_bev,
@@ -685,9 +683,13 @@ class LaneController:
         )
         prev_hold = self._wall_fallback_hold_frames
         if dash_count >= 2:
-            if prev_hold >= 4:
+            if prev_hold > 0 or self._last_track_lost:
+                # Full state hygiene reset on HOLD/LOST -> PP recovery: clear stale
+                # wall-hold polynomial, target_x, and derivative memory so exit never kicks.
                 self._smooth_poly = None
                 self._smooth_target_x = None
+                self._has_prev_cte = False
+                self._smooth_d_cte = 0.0
             self._wall_fallback_hold_frames = 0
             track_lost = False
             confidence = max(min(1.0, dash_count / 4.0), edge_conf * 0.85)
@@ -786,9 +788,11 @@ class LaneController:
             if hold_expired_stop:
                 poly_coeffs = self._smooth_poly
             else:
-                if prev_hold >= 4 and not use_wall_turn_hold:
+                if (prev_hold > 0 or self._last_track_lost) and not use_wall_turn_hold:
                     self._smooth_poly = None
                     self._smooth_target_x = None
+                    self._has_prev_cte = False
+                    self._smooth_d_cte = 0.0
                 ex = np.array([p[0] for p in edge_center_pts], dtype=np.float64)
                 ey = np.array([p[1] for p in edge_center_pts], dtype=np.float64)
                 min_obs_y = float(np.min(ey))
@@ -837,9 +841,11 @@ class LaneController:
             if hold_expired_stop:
                 poly_coeffs = self._smooth_poly
             else:
-                if prev_hold >= 4 and not use_wall_turn_hold:
+                if (prev_hold > 0 or self._last_track_lost) and not use_wall_turn_hold:
                     self._smooth_poly = None
                     self._smooth_target_x = None
+                    self._has_prev_cte = False
+                    self._smooth_d_cte = 0.0
                 ex = np.array([p[0] for p in edge_center_pts], dtype=np.float64)
                 ey = np.array([p[1] for p in edge_center_pts], dtype=np.float64)
                 min_obs_y = float(np.min(ey))
@@ -851,7 +857,7 @@ class LaneController:
                 last_turn = self._last_valid_wheel - 50.0
                 # Wall-Fallback Turn Hold (asphalt fallback, conf=0.25, d<=1): when facing a
                 # horizontal blocking wall immediately after a sharp turn (|last_valid_wheel-50| >= 25%),
-                # hold turn direction for at most max_hold consecutive frames (20f = 0.80s)
+                # hold turn direction for at most max_hold consecutive frames (40f w/ clear wall, 20f otherwise)
                 # while still on the mat instead of centering straight into the wall.
                 if (
                     dash_count <= 1
@@ -981,7 +987,11 @@ class LaneController:
             target_x = self._smooth_target_x
             near_target_bev = (target_x, la_y)
 
-            if using_asphalt_fallback != self._last_fallback:
+            if (
+                using_asphalt_fallback != self._last_fallback
+                or (prev_hold > 0 and not use_wall_turn_hold)
+                or self._last_track_lost
+            ):
                 self._has_prev_cte = False
                 self._smooth_d_cte = 0.0
             self._last_fallback = using_asphalt_fallback
@@ -1032,11 +1042,19 @@ class LaneController:
                 if is_bend_guard:
                     bend_mag = max(
                         abs(far_err) if is_cross_center else 0.0,
-                        max(0.0, abs(bend_dx) - 20.0) if is_heading_inv_bend else 0.0,
+                        max(0.0, abs(bend_dx) - 10.0) if is_heading_inv_bend else 0.0,
                     )
-                    cross_w = float(np.clip((bend_mag - 14.0) / 36.0, 0.35, 0.80))
+                    cross_w = float(np.clip((bend_mag - 10.0) / 25.0, 0.35, 1.0))
                     eff_tx = (1.0 - cross_w) * target_x + cross_w * x_far
                     eff_y = (1.0 - cross_w) * la_y + cross_w * y_far
+                    # Strong opposite bend (|x_far - tx| >= 45 px, e.g. tx~130, x_far~195 right bend):
+                    # clamp eff_tx to at least bev_center_x on the bend side so pp_wheel never
+                    # steers against the upcoming turn.
+                    if abs(bend_dx) >= 45.0:
+                        if bend_dx > 0.0:
+                            eff_tx = max(eff_tx, bev_center_x)
+                        else:
+                            eff_tx = min(eff_tx, bev_center_x)
                     pp_wheel = self._apply_pp_center_softening(
                         self._compute_pure_pursuit_wheel(eff_tx, eff_y)
                     )
@@ -1045,6 +1063,8 @@ class LaneController:
                         self._compute_pure_pursuit_wheel(target_x, la_y)
                     )
                 d_term = float(np.clip(self.cfg.kd_cte * d_cte, -14.0, 14.0)) * d_scale
+                if is_bend_guard and abs(bend_dx) >= 45.0 and (d_term * bend_dx) < 0.0:
+                    d_term = 0.0
                 bumper_offset = self._compute_virtual_bumper_offset(bw, bh, edge_conf)
                 # Return-aware Virtual Bumper: keep full wall repulsion while drifting
                 # toward a border, but smoothly suppress it when d_cte shows the car is
@@ -1092,7 +1112,6 @@ class LaneController:
                         raw_wheel = float(np.clip(self._last_valid_wheel, 0.0, 100.0))
             if not track_lost and not use_wall_turn_hold and confidence >= 0.45:
                 self._last_valid_wheel = raw_wheel
-                self._last_valid_wheel_age = 0
 
             if hold_expired_stop:
                 self._smooth_speed = self.cfg.min_speed
@@ -1139,6 +1158,7 @@ class LaneController:
             self._has_dash_anchor = False
             self._d0_dual_streak = 0
 
+        self._last_track_lost = track_lost
         prev_wheel = self._smooth_wheel
         alpha_w = self.cfg.wheel_ema_alpha
         ema_wheel = alpha_w * raw_wheel + (1.0 - alpha_w) * prev_wheel
@@ -1697,15 +1717,25 @@ class LaneController:
             return [], left_curve, right_curve, road_min_y
 
         center_pts: list[tuple[float, float]] = []
-        min_half_w = max(32.0, 0.62 * self.cfg.default_lane_half_width_px)
+        default_hw = self.cfg.default_lane_half_width_px
+        min_half_w = max(32.0, 0.62 * default_hw)
+        max_meas_hw = 1.25 * default_hw
+        ema_lo = 0.75 * default_hw
+        ema_hi = 1.15 * default_hw
         for y in rows:
             yi = int(y)
             xl = left_by_y.get(yi)
             xr = right_by_y.get(yi)
             if xl is not None and xr is not None:
                 half_w = 0.5 * (xr - xl)
-                if min_half_w <= half_w <= 115.0:
-                    self._lane_half_width_ema = 0.15 * half_w + 0.85 * self._lane_half_width_ema
+                if min_half_w <= half_w <= max_meas_hw:
+                    self._lane_half_width_ema = float(
+                        np.clip(
+                            0.15 * half_w + 0.85 * self._lane_half_width_ema,
+                            ema_lo,
+                            ema_hi,
+                        )
+                    )
                     if yi >= int(bh * 0.35):
                         center_pts.append((0.5 * (xl + xr), float(yi)))
             elif xl is not None and yi >= int(bh * 0.45):
@@ -2316,6 +2346,11 @@ class LaneController:
         """Early-braking speed controller with far-lookahead, slope, and steering-based floor."""
         if fallback or not has_straight_horizon:
             return self.cfg.min_speed
+        if (
+            self.cfg.crooked_speed_floor_wheel_pct > 0.0
+            and abs(wheel - 50.0) > self.cfg.crooked_speed_floor_wheel_pct
+        ):
+            return self.cfg.min_speed
 
         gain_a = self.cfg.curvature_brake_gain
         gain_b = self.cfg.far_offset_brake_gain
@@ -2325,7 +2360,7 @@ class LaneController:
         far_turn_severity = float(np.clip(max(curv_sev, offset_sev, slope_sev), 0.0, 1.0))
 
         # Steering-based safety floor: sharp steering (|wheel-50| >= 30% -> <=20% or >=80%)
-        # brakes all the way down to min_speed (11.5% live floor).
+        # brakes all the way down to min_speed (14.5% live corner floor).
         # Corner-Exit Boost: only relax steering brake penalty when genuine forward visibility
         # exists (far_dy >= 30 px), not in fallback, and both curvature and far slope are low.
         turn_ratio = min(1.0, abs(wheel - 50.0) / 30.0)
@@ -2436,9 +2471,10 @@ class LaneController:
             bev_curve = [(float(a * (y ** 2) + b * y + c), float(y)) for y in ys]
             fpv_curve = self._project_bev_to_orig(bev_curve, orig_w, orig_h)
 
-            thickness = max(4, int(orig_w * 0.006))
-            curve_np = np.array(fpv_curve, dtype=np.int32).reshape((-1, 1, 2))
-            cv2.polylines(out, [curve_np], isClosed=False, color=(0, 255, 255), thickness=thickness)
+            if len(fpv_curve) >= 2:
+                thickness = max(4, int(orig_w * 0.006))
+                curve_np = np.array(fpv_curve, dtype=np.int32).reshape((-1, 1, 2))
+                cv2.polylines(out, [curve_np], isClosed=False, color=(0, 255, 255), thickness=thickness)
 
             la_ratio = self._smooth_la_ratio
             if near_target_bev is not None:

@@ -108,6 +108,7 @@ _state_lock = threading.Lock()
 _manual_dispatch_lock = threading.Lock()
 _stop_event = threading.Event()
 _worker_thread: Optional[threading.Thread] = None
+_raw_copy_thread: Optional[threading.Thread] = None
 _active_car: Optional[CarController] = None
 _active_calibration: CalibrationProfile = load_calibration(enabled=True)
 print(format_calibration_summary(_active_calibration), flush=True)
@@ -244,14 +245,36 @@ def _compose_fast_pip(
     return canvas
 
 
-def _copy_raw_async(src: Path, dst: Path) -> None:
-    """Copy source video to raw.mp4 in a background thread so playback never stalls."""
+def _wait_raw_copy(timeout_s: float = 5.0) -> None:
+    """Wait for any in-flight background raw.mp4 copy thread to finish."""
+    global _raw_copy_thread
+    with _state_lock:
+        thread = _raw_copy_thread
+    if thread is None:
+        return
+    if thread.is_alive():
+        thread.join(timeout=timeout_s)
+    with _state_lock:
+        if _raw_copy_thread is thread and not thread.is_alive():
+            _raw_copy_thread = None
+
+
+def _copy_raw_async(src: Path, dst: Path) -> threading.Thread:
+    """Copy source video to raw.mp4 in a tracked background thread so playback never stalls."""
+    global _raw_copy_thread
+    _wait_raw_copy(timeout_s=5.0)
+
     def _worker() -> None:
         try:
             shutil.copy2(src, dst)
         except OSError:
             pass
-    threading.Thread(target=_worker, daemon=True).start()
+
+    thread = threading.Thread(target=_worker, daemon=True)
+    with _state_lock:
+        _raw_copy_thread = thread
+    thread.start()
+    return thread
 
 
 def _disk_writer_worker(
@@ -553,8 +576,6 @@ def _run_live_car_loop(
 
 def run_simulation_loop() -> None:
     """Background Producer: runs simulator, recorded video, or live WiFi FPV car."""
-    global latest_jpeg_frame
-
     RUN_DIR.mkdir(parents=True, exist_ok=True)
     with _state_lock:
         mode = _state["mode"]
@@ -719,6 +740,9 @@ def run_simulation_loop() -> None:
                         _state["off_track"] = env.off_track_events
                         _state["elapsed_s"] = round(sim_time_s, 1)
                         _state["fps"] = round(measured_fps, 1)
+                        _state["ctrl_fps"] = round(measured_fps, 1)
+                        _state["stream_fps"] = round(measured_fps, 1)
+                        _state["dt_ms"] = round(1000.0 / max(measured_fps, 0.1), 1)
                         _state["frame"] = step
 
                     step += 1
@@ -801,6 +825,9 @@ def run_simulation_loop() -> None:
                             _state["laps"] = 0
                             _state["elapsed_s"] = round(step * dt, 1)
                             _state["fps"] = round(measured_fps, 1)
+                            _state["ctrl_fps"] = round(measured_fps, 1)
+                            _state["stream_fps"] = round(measured_fps, 1)
+                            _state["dt_ms"] = round(1000.0 / max(measured_fps, 0.1), 1)
                             _state["frame"] = step
 
                         step += 1
@@ -1566,8 +1593,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         if (target) {
           setModeDirect(target);
         } else {
+          const catIds = { drive: 'catDrive', sim: 'catSim', video: 'catVideo' };
           ['drive', 'sim', 'video'].forEach(c => {
-            const btn = document.getElementById('cat_' + c);
+            const btn = document.getElementById(catIds[c]);
             if (btn) btn.classList.toggle('active', c === 'video');
           });
           document.getElementById('subDrive').style.display = 'none';
@@ -2342,7 +2370,10 @@ def _apply_manual_command(throttle: float, steering: float) -> tuple[float, floa
 @app.post("/api/manual")
 async def api_manual_cmd(req: ManualCmdRequest) -> dict:
     """Update manual throttle/steering command and refresh browser watchdog timestamp."""
-    thr, steer = await asyncio.to_thread(_apply_manual_command, req.throttle, req.steering)
+    try:
+        thr, steer = await asyncio.to_thread(_apply_manual_command, req.throttle, req.steering)
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail=f"Car UDP transport error: {exc}") from exc
     return {"ok": True, "throttle": thr, "steering": steer}
 
 
@@ -2390,6 +2421,7 @@ async def api_snapshot() -> dict:
 async def api_start() -> dict:
     """Start the background Producer thread."""
     global _worker_thread, _manual_throttle, _manual_steering, _manual_cmd_ts, _last_dispatched_manual
+    await asyncio.to_thread(_wait_raw_copy, 5.0)
     with _state_lock:
         if _state["running"] or (_worker_thread is not None and _worker_thread.is_alive()):
             return {"ok": True, "running": True}
@@ -2455,6 +2487,7 @@ async def api_emergency_stop() -> dict:
 @app.get("/download/all.zip")
 async def download_all_zip() -> Response:
     """Bundle all available run artifacts into a single downloadable ZIP archive."""
+    await asyncio.to_thread(_wait_raw_copy, 5.0)
     with _state_lock:
         is_running = bool(_state["running"])
     files = [
@@ -2478,6 +2511,12 @@ async def download_artifact(filename: str) -> FileResponse:
     """Download telemetry.csv, overlay.mp4, raw.mp4, or snapshot.jpg from the latest run."""
     if filename not in ALLOWED_ARTIFACTS:
         raise HTTPException(status_code=404, detail="Unknown artifact")
+    with _state_lock:
+        is_running = bool(_state["running"])
+    if is_running and filename != "snapshot.jpg":
+        raise HTTPException(status_code=409, detail="Run is still active; stop before downloading run artifacts")
+    if filename == "raw.mp4":
+        await asyncio.to_thread(_wait_raw_copy, 5.0)
     path = RUN_DIR / filename
     if not path.exists():
         raise HTTPException(status_code=404, detail="Artifact not generated yet")

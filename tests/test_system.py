@@ -313,7 +313,7 @@ class TestLaneController(unittest.TestCase):
             self.assertEqual(dflt.steering_trim_raw, -2)
             self.assertAlmostEqual(dflt.min_turn_radius_right_m, 0.125, places=4)
             self.assertAlmostEqual(dflt.min_turn_radius_left_m, 0.180, places=4)
-            self.assertAlmostEqual(dflt.live_corner_floor, 14.5, places=2)
+            self.assertAlmostEqual(dflt.live_corner_floor, 14.8, places=2)
 
             # 2. Malformed JSON -> clean fallback to defaults
             cal_path.write_text("{not valid json", encoding="utf-8")
@@ -1258,8 +1258,11 @@ class TestWebAPI(unittest.TestCase):
 
         self.assertEqual(client.post("/api/mode", json={"mode": "simulator:pink_realistic"}).status_code, 200)
         self.assertEqual(client.post("/api/start").status_code, 200)
-        time.sleep(0.5)
+        deadline = time.monotonic() + 2.5
         st = client.get("/api/status").json()
+        while st["frame"] <= 2 and time.monotonic() < deadline:
+            time.sleep(0.1)
+            st = client.get("/api/status").json()
         self.assertTrue(st["running"])
         self.assertEqual(st["mode"], "simulator:pink_realistic")
         self.assertGreater(st["frame"], 2)
@@ -2547,8 +2550,16 @@ class TestWebAPI(unittest.TestCase):
         self.assertAlmostEqual(v_guard, ctrl.cfg.min_speed, places=3)
 
     def test_pre_corner_coast_brake_pulse_triggers_only_from_high_speed(self) -> None:
-        """PreCornerCoastBrake fires a 3-frame 0% pulse from >=16.5% -> floor, never from <16.5% or Wall-Hold."""
+        """PreCornerCoastBrake is disabled by default (0 frames); when enabled, fires only from >=16.5% -> floor."""
         from src.app import PreCornerCoastBrake
+
+        # Default instance is disabled (0 frames) — drops directly to corner_floor without 0% stiction stall
+        cb_default = PreCornerCoastBrake()
+        self.assertEqual(cb_default.pulse_frames, 0)
+        cb_default.apply(18.5, corner_floor=14.8, algo_speed=90.0, min_algo_speed=45.0, track_lost=False, in_wall_hold=False)
+        s0, c0 = cb_default.apply(14.8, corner_floor=14.8, algo_speed=45.0, min_algo_speed=45.0, track_lost=False, in_wall_hold=False)
+        self.assertFalse(c0)
+        self.assertAlmostEqual(s0, 14.8)
 
         cb = PreCornerCoastBrake(high_speed_thresh_pct=16.5, lookback_frames=3, pulse_frames=3)
         # Slow driving (<16.5%) -> braking to floor must NOT coast
@@ -2586,7 +2597,10 @@ class TestWebAPI(unittest.TestCase):
             r1 = client.post("/api/options", json={"corner_floor": 14.8})
             self.assertEqual(r1.status_code, 200)
             self.assertAlmostEqual(r1.json()["corner_floor"], 14.8, places=2)
+            self.assertEqual(r1.json()["corner_floor_raw_hex"], "0x93")
             self.assertAlmostEqual(client.get("/api/status").json()["corner_floor"], 14.8, places=2)
+            r2 = client.post("/api/options", json={"corner_floor": 15.4})
+            self.assertEqual(r2.json()["corner_floor_raw_hex"], "0x94")
 
             # Clamping bounds [14.0, 16.0]
             r_hi = client.post("/api/options", json={"corner_floor": 19.5})

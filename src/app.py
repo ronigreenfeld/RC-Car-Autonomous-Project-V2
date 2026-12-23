@@ -44,6 +44,7 @@ from src.hardware import (
     format_calibration_summary,
     load_calibration,
 )
+from src.hardware.car_control import throttle_pct_to_raw
 from src.realistic_sim import (
     LatencyQueue,
     RealisticTrackEnvironment,
@@ -66,15 +67,15 @@ VALID_STATIC_MODES = {
     "live:manual",
     "live:auto",
 }
-LIVE_SPEED_CAP = 16.0
-LIVE_CORNER_FLOOR = 14.5
+LIVE_SPEED_CAP = 17.0
+LIVE_CORNER_FLOOR = 14.8
 LIVE_CORNER_FLOOR_MIN = 14.0
 LIVE_CORNER_FLOOR_MAX = 16.0
 LIVE_SPEED_CAP_MIN = 5.0
 LIVE_SPEED_CAP_MAX = 40.0
 PRE_CORNER_COAST_HIGH_PCT = 16.5
 PRE_CORNER_COAST_LOOKBACK_FRAMES = 3
-PRE_CORNER_COAST_PULSE_FRAMES = 3
+PRE_CORNER_COAST_PULSE_FRAMES = 0  # Disabled by default (0% PWM drops cause RC gear stiction stalls)
 MANUAL_SPEED_DEFAULT = 40.0
 MANUAL_SPEED_MIN = 10.0
 MANUAL_SPEED_MAX = 100.0
@@ -225,7 +226,7 @@ class PreCornerCoastBrake:
     ) -> None:
         self.high_speed_thresh_pct = float(high_speed_thresh_pct)
         self.lookback_frames = max(1, int(lookback_frames))
-        self.pulse_frames = max(1, int(pulse_frames))
+        self.pulse_frames = max(0, int(pulse_frames))
         self._recent_high_countdown: int = 0
         self._pulse_remaining: int = 0
 
@@ -244,7 +245,7 @@ class PreCornerCoastBrake:
         in_wall_hold: bool,
     ) -> tuple[float, bool]:
         """Return `(final_cmd_speed, is_coasting)` for the current control frame."""
-        if track_lost or in_wall_hold:
+        if self.pulse_frames <= 0 or track_lost or in_wall_hold:
             self._pulse_remaining = 0
             self._recent_high_countdown = 0
             return float(raw_cmd_speed), False
@@ -1437,12 +1438,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <label><input type="checkbox" id="chkOverlay" checked onchange="updateOptions()" /> Overlay</label>
           <label><input type="checkbox" id="chkRecord" checked onchange="updateOptions()" /> Record</label>
           <label>
-            <span id="capLabel">Cap:</span> <strong id="capVal" style="color:var(--warn)">16%</strong>
-            <input type="range" id="speedCapSlider" min="5" max="40" step="1" value="16" oninput="onCapInput()" onchange="updateOptions()" style="width:96px;accent-color:var(--warn);" />
+            <span id="capLabel">Cap:</span> <strong id="capVal" style="color:var(--warn)">17%</strong>
+            <input type="range" id="speedCapSlider" min="5" max="40" step="1" value="17" oninput="onCapInput()" onchange="updateOptions()" style="width:96px;accent-color:var(--warn);" />
           </label>
           <label id="floorOptLabel">
-            <span>Flr:</span> <strong id="floorVal" style="color:var(--accent)">14.5%</strong>
-            <input type="range" id="cornerFloorSlider" min="14.0" max="16.0" step="0.1" value="14.5" oninput="onFloorInput()" onchange="updateOptions()" style="width:82px;accent-color:var(--accent);" />
+            <span>Flr:</span> <strong id="floorVal" style="color:var(--accent)">14.8% (0x93)</strong>
+            <input type="range" id="cornerFloorSlider" min="14.0" max="16.0" step="0.1" value="14.8" oninput="onFloorInput()" onchange="updateOptions()" style="width:82px;accent-color:var(--accent);" />
           </label>
         </div>
 
@@ -1497,8 +1498,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     let simDirection = 'cw';
     let simSpeedMult = 1.0;
     let isRunning = false;
-    let currentSpeedCap = 16.0;
-    let currentCornerFloor = 14.5;
+    let currentSpeedCap = 17.0;
+    let currentCornerFloor = 14.8;
     let currentManualSpeed = 40.0;
     const heldKeys = new Set();
     let manualWs = null;
@@ -1766,17 +1767,22 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         currentManualSpeed = val || 40.0;
         document.getElementById('capVal').textContent = Math.round(currentManualSpeed) + '%';
       } else {
-        currentSpeedCap = val || 16.0;
+        currentSpeedCap = val || 17.0;
         document.getElementById('capVal').textContent = Math.round(currentSpeedCap) + '%';
       }
+    }
+
+    function formatFloorLabel(pct) {
+      const raw = Math.max(0, Math.min(255, Math.round(128 + (pct / 100.0) * 127)));
+      return pct.toFixed(1) + '% (0x' + raw.toString(16).toUpperCase().padStart(2, '0') + ')';
     }
 
     function onFloorInput() {
       const el = document.getElementById('cornerFloorSlider');
       if (!el) return;
       const val = parseFloat(el.value);
-      currentCornerFloor = Number.isFinite(val) ? Math.round(val * 10) / 10 : 14.5;
-      document.getElementById('floorVal').textContent = currentCornerFloor.toFixed(1) + '%';
+      currentCornerFloor = Number.isFinite(val) ? Math.round(val * 10) / 10 : 14.8;
+      document.getElementById('floorVal').textContent = formatFloorLabel(currentCornerFloor);
     }
 
     async function updateOptions() {
@@ -2253,7 +2259,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         if (flrLabel) flrLabel.style.display = (data.mode === 'live:manual') ? 'none' : 'inline-flex';
         if (flrSlider && document.activeElement !== flrSlider) {
           flrSlider.value = currentCornerFloor.toFixed(1);
-          document.getElementById('floorVal').textContent = currentCornerFloor.toFixed(1) + '%';
+          document.getElementById('floorVal').textContent =
+            (typeof data.corner_floor_raw_hex === 'string')
+              ? (currentCornerFloor.toFixed(1) + '% (' + data.corner_floor_raw_hex + ')')
+              : formatFloorLabel(currentCornerFloor);
         }
         if (document.activeElement !== slider) {
           if (data.mode === 'live:manual') {
@@ -2329,6 +2338,9 @@ async def api_status() -> dict:
         snapshot = dict(_state)
     snapshot["available_videos"] = _cached_videos
     snapshot["calibration"] = _active_calibration.to_status_dict()
+    snapshot["corner_floor_raw_hex"] = (
+        f"0x{throttle_pct_to_raw(snapshot['corner_floor'], _active_calibration.to_car_config()):02X}"
+    )
     snapshot["artifacts"] = {
         name: (RUN_DIR / name).exists() and (name == "snapshot.jpg" or not snapshot["running"])
         for name in ALLOWED_ARTIFACTS
@@ -2385,6 +2397,7 @@ async def api_set_options(req: OptionsRequest) -> dict:
             "record_live": _state["record_live"],
             "speed_cap": _state["speed_cap"],
             "corner_floor": _state["corner_floor"],
+            "corner_floor_raw_hex": f"0x{throttle_pct_to_raw(_state['corner_floor'], _active_calibration.to_car_config()):02X}",
             "manual_speed": _state["manual_speed"],
             "sim_direction": _state["sim_direction"],
             "sim_speed_mult": _state["sim_speed_mult"],

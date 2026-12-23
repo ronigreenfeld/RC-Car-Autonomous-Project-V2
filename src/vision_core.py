@@ -1125,10 +1125,25 @@ class LaneController:
                 spd_far_dy = max(12.0, y_spd_ref - y_far)
                 spd_far_dx = max(abs(x_far - target_x), abs(x_far - x_spd_ref))
                 far_dy_actual = max(12.0, la_y - y_far)
-                reaches_forward_horizon = max(y_far, y_far_min) <= 0.42 * float(bh)
+                # Relax straightaway horizon from 0.42*bh to 0.48*bh ONLY when all
+                # 4 straightness gates pass simultaneously (prevents pre-turn surges).
+                is_genuinely_straight = (
+                    abs(raw_wheel - 50.0) <= 15.0
+                    and spd_far_dx < 12.0
+                    and abs(a) < 0.0015
+                    and not is_bend_guard
+                )
+                horizon_y_limit = (0.48 if is_genuinely_straight else 0.42) * float(bh)
+                reaches_forward_horizon = max(y_far, y_far_min) <= horizon_y_limit
                 has_spd_horizon = reaches_forward_horizon and (
                     (far_dy_actual >= 35.0)
                     or (spd_far_dy >= 35.0 and dash_count >= 4 and chain_y_span >= 85.0)
+                    or (
+                        is_genuinely_straight
+                        and spd_far_dy >= 35.0
+                        and dash_count >= 3
+                        and chain_y_span >= 70.0
+                    )
                 )
                 raw_speed = self._compute_speed(
                     wheel=raw_wheel,

@@ -2288,16 +2288,16 @@ class TestWebAPI(unittest.TestCase):
         self.assertLess(la_turn, 0.30)
 
     def test_speed_horizon_blocks_fdy12_surge_before_turn_while_keeping_real_straights(self) -> None:
-        """Short-horizon y_far > 0.42*bh (run60 f=99..100 fdy=12) stays at corner floor, while full straight accelerates."""
+        """Short-horizon y_far > 0.48*bh (run60 f=99..100 fdy=12) stays at corner floor, while full straight accelerates."""
         cfg = VisionConfig.for_live_camera(use_calibration=False)
         ctrl = LaneController(cfg)
         ctrl._active_polarity = "black_on_pink"
         ctrl._detected_polarity = "black_on_pink"
         pink = np.full((360, 640, 3), (140, 100, 195), dtype=np.uint8)
-        ctrl._extract_corridor_edges = lambda *a, **kw: ([], [], [], 0.85, 115.0)
-        # Short forward visibility: 4 dashes stopping at y=118 (> 0.42*251=105.4) with high la=0.49
+        ctrl._extract_corridor_edges = lambda *a, **kw: ([], [], [], 0.85, 125.0)
+        # Short forward visibility: 4 dashes stopping at y=125 (> 0.48*251=120.5) with high la=0.49
         ctrl._smooth_la_ratio = 0.49
-        ctrl._chain_bev_dashes = lambda *a, **kw: [(210.0, 215.0), (210.0, 182.0), (210.0, 150.0), (210.0, 118.0)]
+        ctrl._chain_bev_dashes = lambda *a, **kw: [(210.0, 215.0), (210.0, 185.0), (210.0, 155.0), (210.0, 125.0)]
         for _ in range(6):
             res_short = ctrl.process_frame(pink, dt=0.04, draw_overlay=False)
         self.assertAlmostEqual(res_short.speed, cfg.min_speed, places=1)
@@ -2523,6 +2523,79 @@ class TestWebAPI(unittest.TestCase):
             self.assertFalse(t.is_alive())
             self.assertTrue(dst_file.exists())
             self.assertEqual(dst_file.read_bytes(), payload)
+
+    def test_straightaway_048bh_horizon_unlock_strictly_gated(self) -> None:
+        """0.48*bh straightaway horizon unlocks acceleration only when straight, low-curv, and uncrooked."""
+        ctrl = LaneController(VisionConfig.for_live_camera(use_calibration=False))
+        # Genuinely straight with horizon at 0.46*bh (between 0.42 and 0.48)
+        v_straight = ctrl._compute_speed(
+            wheel=52.0, curvature_a=0.0004, far_dx=4.0, far_dy=45.0,
+            fallback=False, has_straight_horizon=True,
+        )
+        self.assertGreater(v_straight, ctrl.cfg.min_speed + 20.0)
+        # Crooked car (|W-50| > 15%) stays locked at corner floor even with horizon
+        v_crooked = ctrl._compute_speed(
+            wheel=68.0, curvature_a=0.0004, far_dx=4.0, far_dy=45.0,
+            fallback=False, has_straight_horizon=True,
+        )
+        self.assertAlmostEqual(v_crooked, ctrl.cfg.min_speed, places=3)
+        # Bend Guard / fallback stays locked at corner floor
+        v_guard = ctrl._compute_speed(
+            wheel=52.0, curvature_a=0.0004, far_dx=4.0, far_dy=45.0,
+            fallback=True, has_straight_horizon=True,
+        )
+        self.assertAlmostEqual(v_guard, ctrl.cfg.min_speed, places=3)
+
+    def test_pre_corner_coast_brake_pulse_triggers_only_from_high_speed(self) -> None:
+        """PreCornerCoastBrake fires a 3-frame 0% pulse from >=16.5% -> floor, never from <16.5% or Wall-Hold."""
+        from src.app import PreCornerCoastBrake
+
+        cb = PreCornerCoastBrake(high_speed_thresh_pct=16.5, lookback_frames=3, pulse_frames=3)
+        # Slow driving (<16.5%) -> braking to floor must NOT coast
+        s, c = cb.apply(16.0, corner_floor=14.5, algo_speed=75.0, min_algo_speed=45.0, track_lost=False, in_wall_hold=False)
+        self.assertFalse(c)
+        self.assertAlmostEqual(s, 16.0)
+        s, c = cb.apply(14.5, corner_floor=14.5, algo_speed=45.0, min_algo_speed=45.0, track_lost=False, in_wall_hold=False)
+        self.assertFalse(c)
+        self.assertAlmostEqual(s, 14.5)
+
+        # High-speed burst (>=16.5%) -> braking to floor triggers 3-frame 0% pulse, then resumes 14.5%
+        s, c = cb.apply(18.5, corner_floor=14.5, algo_speed=90.0, min_algo_speed=45.0, track_lost=False, in_wall_hold=False)
+        self.assertFalse(c)
+        for _ in range(3):
+            s, c = cb.apply(14.5, corner_floor=14.5, algo_speed=45.0, min_algo_speed=45.0, track_lost=False, in_wall_hold=False)
+            self.assertTrue(c)
+            self.assertEqual(s, 0.0)
+        s, c = cb.apply(14.5, corner_floor=14.5, algo_speed=45.0, min_algo_speed=45.0, track_lost=False, in_wall_hold=False)
+        self.assertFalse(c)
+        self.assertAlmostEqual(s, 14.5)
+
+        # Wall-Hold must NEVER coast even after >=16.5%
+        cb.apply(18.5, corner_floor=14.5, algo_speed=90.0, min_algo_speed=45.0, track_lost=False, in_wall_hold=False)
+        s, c = cb.apply(14.5, corner_floor=14.5, algo_speed=45.0, min_algo_speed=45.0, track_lost=False, in_wall_hold=True)
+        self.assertFalse(c)
+        self.assertAlmostEqual(s, 14.5)
+
+    def test_live_corner_floor_options_api_and_clamping(self) -> None:
+        """/api/options updates live corner_floor within [14.0, 16.0] and exposes it in /api/status."""
+        import src.app as web_app
+
+        client = TestClient(app)
+        prev_flr = web_app._state["corner_floor"]
+        try:
+            r1 = client.post("/api/options", json={"corner_floor": 14.8})
+            self.assertEqual(r1.status_code, 200)
+            self.assertAlmostEqual(r1.json()["corner_floor"], 14.8, places=2)
+            self.assertAlmostEqual(client.get("/api/status").json()["corner_floor"], 14.8, places=2)
+
+            # Clamping bounds [14.0, 16.0]
+            r_hi = client.post("/api/options", json={"corner_floor": 19.5})
+            self.assertAlmostEqual(r_hi.json()["corner_floor"], 16.0, places=2)
+            r_lo = client.post("/api/options", json={"corner_floor": 10.0})
+            self.assertAlmostEqual(r_lo.json()["corner_floor"], 14.0, places=2)
+        finally:
+            with web_app._state_lock:
+                web_app._state["corner_floor"] = prev_flr
 
 
 if __name__ == "__main__":

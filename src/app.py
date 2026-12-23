@@ -68,8 +68,13 @@ VALID_STATIC_MODES = {
 }
 LIVE_SPEED_CAP = 16.0
 LIVE_CORNER_FLOOR = 14.5
+LIVE_CORNER_FLOOR_MIN = 14.0
+LIVE_CORNER_FLOOR_MAX = 16.0
 LIVE_SPEED_CAP_MIN = 5.0
 LIVE_SPEED_CAP_MAX = 40.0
+PRE_CORNER_COAST_HIGH_PCT = 16.5
+PRE_CORNER_COAST_LOOKBACK_FRAMES = 3
+PRE_CORNER_COAST_PULSE_FRAMES = 3
 MANUAL_SPEED_DEFAULT = 40.0
 MANUAL_SPEED_MIN = 10.0
 MANUAL_SPEED_MAX = 100.0
@@ -148,6 +153,9 @@ _state: dict = {
     "show_overlay": True,
     "record_live": True,
     "speed_cap": LIVE_SPEED_CAP,
+    "corner_floor": float(
+        np.clip(_active_calibration.live_corner_floor, LIVE_CORNER_FLOOR_MIN, LIVE_CORNER_FLOOR_MAX)
+    ),
     "manual_speed": MANUAL_SPEED_DEFAULT,
     "sim_direction": "cw",
     "sim_speed_mult": 1.0,
@@ -196,9 +204,77 @@ class OptionsRequest(BaseModel):
     show_overlay: Optional[bool] = None
     record_live: Optional[bool] = None
     speed_cap: Optional[float] = None
+    corner_floor: Optional[float] = None
     manual_speed: Optional[float] = None
     sim_direction: Optional[str] = None
     sim_speed_mult: Optional[float] = None
+
+
+class PreCornerCoastBrake:
+    """Brief 0% PWM coast pulse when braking from a high-speed straight (>=16.5%) into a corner.
+
+    Prevents high-momentum turn-entry overshoot under ~200 ms RTSP latency without ever
+    firing during normal cornering, Wall-Hold, or slow (<16.5%) driving.
+    """
+
+    def __init__(
+        self,
+        high_speed_thresh_pct: float = PRE_CORNER_COAST_HIGH_PCT,
+        lookback_frames: int = PRE_CORNER_COAST_LOOKBACK_FRAMES,
+        pulse_frames: int = PRE_CORNER_COAST_PULSE_FRAMES,
+    ) -> None:
+        self.high_speed_thresh_pct = float(high_speed_thresh_pct)
+        self.lookback_frames = max(1, int(lookback_frames))
+        self.pulse_frames = max(1, int(pulse_frames))
+        self._recent_high_countdown: int = 0
+        self._pulse_remaining: int = 0
+
+    def reset(self) -> None:
+        self._recent_high_countdown = 0
+        self._pulse_remaining = 0
+
+    def apply(
+        self,
+        raw_cmd_speed: float,
+        *,
+        corner_floor: float,
+        algo_speed: float,
+        min_algo_speed: float,
+        track_lost: bool,
+        in_wall_hold: bool,
+    ) -> tuple[float, bool]:
+        """Return `(final_cmd_speed, is_coasting)` for the current control frame."""
+        if track_lost or in_wall_hold:
+            self._pulse_remaining = 0
+            self._recent_high_countdown = 0
+            return float(raw_cmd_speed), False
+
+        is_braking_to_floor = (
+            algo_speed <= (min_algo_speed + 0.5)
+            and raw_cmd_speed <= (corner_floor + 0.15)
+        )
+
+        # If a coast pulse is already active, continue unless the straight resumes
+        if self._pulse_remaining > 0:
+            if not is_braking_to_floor and raw_cmd_speed > (corner_floor + 0.3):
+                self._pulse_remaining = 0
+            else:
+                self._pulse_remaining -= 1
+                return 0.0, True
+
+        # Trigger a fresh coast pulse on transition from >=16.5% straight burst -> corner floor
+        if is_braking_to_floor and self._recent_high_countdown > 0:
+            self._recent_high_countdown = 0
+            self._pulse_remaining = self.pulse_frames - 1
+            return 0.0, True
+
+        # Update recent high-speed window
+        if raw_cmd_speed >= self.high_speed_thresh_pct:
+            self._recent_high_countdown = self.lookback_frames
+        elif self._recent_high_countdown > 0:
+            self._recent_high_countdown -= 1
+
+        return float(raw_cmd_speed), False
 
 
 class ManualCmdRequest(BaseModel):
@@ -393,6 +469,7 @@ def _run_live_car_loop(
             last_frame_t = t_start
             fps_t0 = t_start
             fps_frames = 0
+            coast_brake = PreCornerCoastBrake()
             measured_fps = 0.0
             track_lost_since: Optional[float] = None
 
@@ -466,11 +543,15 @@ def _run_live_car_loop(
                 if mode == "live:auto":
                     with _state_lock:
                         speed_cap = float(_state["speed_cap"])
+                        corner_floor = float(_state["corner_floor"])
                     # Critical path: run pure vision+control WITHOUT overlay, then actuate immediately
                     res = controller.process_frame(raw_frame, dt=dt, draw_overlay=False)
+                    in_wall_hold = bool(getattr(controller, "_wall_fallback_hold_frames", 0) > 0)
+                    is_coasting = False
                     if res.track_lost:
                         if track_lost_since is None:
                             track_lost_since = now
+                        coast_brake.reset()
                         if res.speed <= 0.0 or (now - track_lost_since) >= LIVE_TRACK_LOST_STOP_S:
                             cmd_speed = 0.0
                             cmd_wheel = 50.0
@@ -480,12 +561,20 @@ def _run_live_car_loop(
                     else:
                         track_lost_since = None
                         # Clean corner braking: calibrated corner floor in hairpins (never stalling)
-                        # ramping smoothly up to speed_cap (15-16%) on straights.
+                        # ramping smoothly up to speed_cap on straights.
                         min_turn_speed = min(speed_cap, corner_floor)
                         lo_s = controller.cfg.min_speed
                         hi_s = max(lo_s + 1.0, controller.cfg.max_speed)
                         speed_norm = float(np.clip((res.speed - lo_s) / (hi_s - lo_s), 0.0, 1.0))
-                        cmd_speed = min_turn_speed + speed_norm * (speed_cap - min_turn_speed)
+                        raw_cmd_speed = min_turn_speed + speed_norm * (speed_cap - min_turn_speed)
+                        cmd_speed, is_coasting = coast_brake.apply(
+                            raw_cmd_speed,
+                            corner_floor=min_turn_speed,
+                            algo_speed=res.speed,
+                            min_algo_speed=lo_s,
+                            track_lost=False,
+                            in_wall_hold=in_wall_hold,
+                        )
                         cmd_wheel = res.wheel
                     algo_speed = 0.0 if (res.track_lost and cmd_speed == 0.0) else res.speed
                     car.drive(throttle_pct=cmd_speed, steering_pct=cmd_wheel)
@@ -495,10 +584,11 @@ def _run_live_car_loop(
                         if show_overlay
                         else raw_frame.copy()
                     )
+                    coast_tag = " (COAST)" if is_coasting else ""
                     label_auto = (
                         f"LIVE AUTO | TRACK LOST - STOPPED"
                         if (res.track_lost and cmd_speed == 0.0)
-                        else f"LIVE AUTO | CAP {int(round(speed_cap))}% | OUT {cmd_speed:.1f}%"
+                        else f"LIVE AUTO | CAP {int(round(speed_cap))}% | FLR {corner_floor:.1f}% | OUT {cmd_speed:.1f}%{coast_tag}"
                     )
                     cv2.putText(
                         vis_frame,
@@ -664,6 +754,7 @@ def run_simulation_loop() -> None:
             next_tick = t_start
             fps_t0 = t_start
             fps_frames = 0
+            coast_brake = PreCornerCoastBrake()
             measured_fps = fps
 
             try:
@@ -1349,6 +1440,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <span id="capLabel">Cap:</span> <strong id="capVal" style="color:var(--warn)">16%</strong>
             <input type="range" id="speedCapSlider" min="5" max="40" step="1" value="16" oninput="onCapInput()" onchange="updateOptions()" style="width:96px;accent-color:var(--warn);" />
           </label>
+          <label id="floorOptLabel">
+            <span>Flr:</span> <strong id="floorVal" style="color:var(--accent)">14.5%</strong>
+            <input type="range" id="cornerFloorSlider" min="14.0" max="16.0" step="0.1" value="14.5" oninput="onFloorInput()" onchange="updateOptions()" style="width:82px;accent-color:var(--accent);" />
+          </label>
         </div>
 
         <div id="manualPad" class="manual-pad">
@@ -1403,6 +1498,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     let simSpeedMult = 1.0;
     let isRunning = false;
     let currentSpeedCap = 16.0;
+    let currentCornerFloor = 14.5;
     let currentManualSpeed = 40.0;
     const heldKeys = new Set();
     let manualWs = null;
@@ -1675,8 +1771,17 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
     }
 
+    function onFloorInput() {
+      const el = document.getElementById('cornerFloorSlider');
+      if (!el) return;
+      const val = parseFloat(el.value);
+      currentCornerFloor = Number.isFinite(val) ? Math.round(val * 10) / 10 : 14.5;
+      document.getElementById('floorVal').textContent = currentCornerFloor.toFixed(1) + '%';
+    }
+
     async function updateOptions() {
       onCapInput();
+      onFloorInput();
       if (document.activeElement) document.activeElement.blur();
       await fetch('/api/options', {
         method: 'POST',
@@ -1685,6 +1790,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           show_overlay: document.getElementById('chkOverlay').checked,
           record_live: document.getElementById('chkRecord').checked,
           speed_cap: currentSpeedCap,
+          corner_floor: currentCornerFloor,
           manual_speed: currentManualSpeed
         })
       });
@@ -2139,8 +2245,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         document.getElementById('chkRecord').checked = !!data.record_live;
         document.getElementById('chkRecord').disabled = data.running;
         const slider = document.getElementById('speedCapSlider');
+        const flrSlider = document.getElementById('cornerFloorSlider');
+        const flrLabel = document.getElementById('floorOptLabel');
         if (typeof data.speed_cap === 'number') currentSpeedCap = data.speed_cap;
+        if (typeof data.corner_floor === 'number') currentCornerFloor = data.corner_floor;
         if (typeof data.manual_speed === 'number') currentManualSpeed = data.manual_speed;
+        if (flrLabel) flrLabel.style.display = (data.mode === 'live:manual') ? 'none' : 'inline-flex';
+        if (flrSlider && document.activeElement !== flrSlider) {
+          flrSlider.value = currentCornerFloor.toFixed(1);
+          document.getElementById('floorVal').textContent = currentCornerFloor.toFixed(1) + '%';
+        }
         if (document.activeElement !== slider) {
           if (data.mode === 'live:manual') {
             document.getElementById('capLabel').textContent = 'Speed:';
@@ -2252,6 +2366,11 @@ async def api_set_options(req: OptionsRequest) -> dict:
             _state["speed_cap"] = float(
                 np.clip(req.speed_cap, LIVE_SPEED_CAP_MIN, LIVE_SPEED_CAP_MAX)
             )
+        if req.corner_floor is not None:
+            _state["corner_floor"] = round(
+                float(np.clip(req.corner_floor, LIVE_CORNER_FLOOR_MIN, LIVE_CORNER_FLOOR_MAX)),
+                1,
+            )
         if req.manual_speed is not None:
             _state["manual_speed"] = float(
                 np.clip(req.manual_speed, MANUAL_SPEED_MIN, MANUAL_SPEED_MAX)
@@ -2265,6 +2384,7 @@ async def api_set_options(req: OptionsRequest) -> dict:
             "show_overlay": _state["show_overlay"],
             "record_live": _state["record_live"],
             "speed_cap": _state["speed_cap"],
+            "corner_floor": _state["corner_floor"],
             "manual_speed": _state["manual_speed"],
             "sim_direction": _state["sim_direction"],
             "sim_speed_mult": _state["sim_speed_mult"],

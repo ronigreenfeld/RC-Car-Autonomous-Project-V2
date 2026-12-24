@@ -28,7 +28,7 @@ class CarConfig:
     checksum_input_offsets: tuple[int, ...] = (9, 10, 11)
 
     # -- Steering geometry & calibration --------------------------------------
-    # Matches VehicleConfig.max_steer_deg and VisionConfig.max_steer_deg:
+    # Matches VisionConfig.max_steer_deg:
     #   0%   -> -max_steer_deg (full left)
     #   50%  ->  0 deg         (straight)
     #   100% -> +max_steer_deg (full right)

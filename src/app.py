@@ -52,7 +52,6 @@ from src.realistic_sim import (
     RealisticVehicle,
     RealisticVehicleConfig,
 )
-from src.simulator import LabTrackEnvironment, RCVehicle, TrackEnvironment, WhiteLabTrackEnvironment
 from src.vision_core import LaneController, VisionConfig
 
 RUN_DIR = Path("runs/web_run")
@@ -60,11 +59,9 @@ DATA_DIR = Path("data")
 ALLOWED_ARTIFACTS = {"telemetry.csv", "overlay.mp4", "raw.mp4", "snapshot.jpg"}
 VALID_STATIC_MODES = {
     "simulator",
-    "simulator:lab",
-    "simulator:original",
-    "simulator:white",
     "simulator:pink_realistic",
     "simulator:white_realistic",
+    "simulator:dark_realistic",
     "live:manual",
     "live:auto",
 }
@@ -673,11 +670,8 @@ def run_simulation_loop() -> None:
     with _state_lock:
         mode = _state["mode"]
 
-    # Use A4-calibrated live-camera IPM for real car / realistic sim / recorded videos; keep sim IPM for legacy sims
-    is_realistic_sim = mode in ("simulator:pink_realistic", "simulator:white_realistic")
-    if mode.startswith("simulator") and not is_realistic_sim:
-        controller = LaneController()
-    elif mode in ("live:manual", "live:auto"):
+    # Use A4-calibrated live-camera IPM across live car, realistic sim, and recorded videos
+    if mode in ("live:manual", "live:auto"):
         global _active_calibration
         _active_calibration = load_calibration(enabled=True)
         print(format_calibration_summary(_active_calibration), flush=True)
@@ -687,56 +681,45 @@ def run_simulation_loop() -> None:
             _state["running"] = False
             _state["paused"] = False
         return
-    else:
-        controller = LaneController(VisionConfig.for_live_camera(use_calibration=False))
+    controller = LaneController(VisionConfig.for_live_camera(use_calibration=False))
 
     log_q: queue.Queue = queue.Queue(maxsize=120)
 
     try:
         if mode in (
             "simulator",
-            "simulator:lab",
-            "simulator:original",
-            "simulator:white",
             "simulator:pink_realistic",
             "simulator:white_realistic",
+            "simulator:dark_realistic",
         ):
             with _state_lock:
                 sim_dir = str(_state.get("sim_direction", "cw"))
                 speed_cap_sim = float(_state.get("speed_cap", LIVE_SPEED_CAP))
 
-            cmd_queue: Optional[LatencyQueue[tuple[float, float]]] = None
             track_lost_since_sim: Optional[float] = None
-            if is_realistic_sim:
-                r_theme = "pink_realistic" if mode == "simulator:pink_realistic" else "white_realistic"
-                vcfg_r = controller.cfg
-                env = RealisticTrackEnvironment(
-                    theme=r_theme,
-                    direction=sim_dir,
-                    live_vision_cfg=vcfg_r,
-                )
-                sx, sy, stheta = env.spawn_pose()
-                veh_cfg = RealisticVehicleConfig(
-                    wheelbase_m=vcfg_r.wheelbase_m,
-                    camera_blind_spot_m=vcfg_r.camera_blind_spot_m,
-                    min_turn_radius_right_m=vcfg_r.min_turn_radius_right_m,
-                    min_turn_radius_left_m=vcfg_r.min_turn_radius_left_m,
-                )
-                car = RealisticVehicle(x=sx, y=sy, theta=stheta, v=0.0, config=veh_cfg)
-                dt = 0.04
-                fps = 25.0
-                cmd_queue = LatencyQueue(5)  # 200ms FIFO latency @ 25 FPS
+            if mode == "simulator:white_realistic":
+                r_theme = "white_realistic"
+            elif mode == "simulator:dark_realistic":
+                r_theme = "dark_realistic"
             else:
-                if mode == "simulator:original":
-                    env = TrackEnvironment()
-                elif mode == "simulator:white":
-                    env = WhiteLabTrackEnvironment()
-                else:
-                    env = LabTrackEnvironment()
-                sx, sy, stheta = env.spawn_pose()
-                car = RCVehicle(x=sx, y=sy, theta=stheta, v=0.0)
-                dt = 0.033
-                fps = 1.0 / dt
+                r_theme = "pink_realistic"
+            vcfg_r = controller.cfg
+            env = RealisticTrackEnvironment(
+                theme=r_theme,
+                direction=sim_dir,
+                live_vision_cfg=vcfg_r,
+            )
+            sx, sy, stheta = env.spawn_pose()
+            veh_cfg = RealisticVehicleConfig(
+                wheelbase_m=vcfg_r.wheelbase_m,
+                camera_blind_spot_m=vcfg_r.camera_blind_spot_m,
+                min_turn_radius_right_m=vcfg_r.min_turn_radius_right_m,
+                min_turn_radius_left_m=vcfg_r.min_turn_radius_left_m,
+            )
+            car = RealisticVehicle(x=sx, y=sy, theta=stheta, v=0.0, config=veh_cfg)
+            dt = 0.04
+            fps = 25.0
+            cmd_queue: LatencyQueue[tuple[float, float]] = LatencyQueue(5)  # 200ms FIFO latency @ 25 FPS
 
             fourcc = cv2.VideoWriter_fourcc(*"mp4v")
             raw_writer = cv2.VideoWriter(
@@ -774,29 +757,25 @@ def run_simulation_loop() -> None:
                     fpv = env.render_fpv(car.x, car.y, car.theta)
                     res = controller.process_frame(fpv, dt=dt, draw_overlay=True)
 
-                    if is_realistic_sim:
-                        if res.track_lost:
-                            if track_lost_since_sim is None:
-                                track_lost_since_sim = sim_time_s
-                            if res.speed <= 0.0 or (sim_time_s - track_lost_since_sim) >= LIVE_TRACK_LOST_STOP_S:
-                                cmd_speed, cmd_wheel = 0.0, 50.0
-                            else:
-                                cmd_speed, cmd_wheel = min(speed_cap_sim, LIVE_CORNER_FLOOR), res.wheel
+                    if res.track_lost:
+                        if track_lost_since_sim is None:
+                            track_lost_since_sim = sim_time_s
+                        if res.speed <= 0.0 or (sim_time_s - track_lost_since_sim) >= LIVE_TRACK_LOST_STOP_S:
+                            cmd_speed, cmd_wheel = 0.0, 50.0
                         else:
-                            track_lost_since_sim = None
-                            min_ts = min(speed_cap_sim, LIVE_CORNER_FLOOR)
-                            lo_s = controller.cfg.min_speed
-                            hi_s = max(lo_s + 1.0, controller.cfg.max_speed)
-                            sn = float(np.clip((res.speed - lo_s) / (hi_s - lo_s), 0.0, 1.0))
-                            cmd_speed = min_ts + sn * (speed_cap_sim - min_ts)
-                            cmd_wheel = res.wheel
-                        delayed = cmd_queue.push_pop((cmd_wheel, cmd_speed)) if cmd_queue is not None else (cmd_wheel, cmd_speed)
-                        act_w, act_s = delayed if delayed is not None else (50.0, 0.0)
-                        car.update(act_w, act_s, dt)
-                        log_wheel, log_speed, algo_spd = cmd_wheel, cmd_speed, res.speed
+                            cmd_speed, cmd_wheel = min(speed_cap_sim, LIVE_CORNER_FLOOR), res.wheel
                     else:
-                        car.update(res.wheel, res.speed, dt)
-                        log_wheel, log_speed, algo_spd = res.wheel, res.speed, res.speed
+                        track_lost_since_sim = None
+                        min_ts = min(speed_cap_sim, LIVE_CORNER_FLOOR)
+                        lo_s = controller.cfg.min_speed
+                        hi_s = max(lo_s + 1.0, controller.cfg.max_speed)
+                        sn = float(np.clip((res.speed - lo_s) / (hi_s - lo_s), 0.0, 1.0))
+                        cmd_speed = min_ts + sn * (speed_cap_sim - min_ts)
+                        cmd_wheel = res.wheel
+                    delayed = cmd_queue.push_pop((cmd_wheel, cmd_speed))
+                    act_w, act_s = delayed if delayed is not None else (50.0, 0.0)
+                    car.update(act_w, act_s, dt)
+                    log_wheel, log_speed, algo_spd = cmd_wheel, cmd_speed, res.speed
 
                     on_track, laps = env.check_state(car.x, car.y)
 
@@ -804,9 +783,8 @@ def run_simulation_loop() -> None:
                     pip = _compose_fast_pip(
                         res.overlay_frame, mini, laps, on_track, env.off_track_events
                     )
-                    if is_realistic_sim:
-                        tag = f"REALISTIC | {sim_dir.upper()} | 200ms | {sim_mult:g}x"
-                        cv2.putText(pip, tag, (10, 44), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 220, 255), 1, cv2.LINE_AA)
+                    tag = f"REALISTIC | {sim_dir.upper()} | 200ms | {sim_mult:g}x"
+                    cv2.putText(pip, tag, (10, 44), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 220, 255), 1, cv2.LINE_AA)
 
                     ok, buf = cv2.imencode(".jpg", pip, [cv2.IMWRITE_JPEG_QUALITY, 70])
                     if ok:
@@ -1431,12 +1409,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       </div>
 
       <div id="subSim" class="sub-bar">
-        <button id="btnSim1" class="sub-btn" onclick="setModeDirect('simulator')">[1] Lab</button>
-        <button id="btnSim2" class="sub-btn" onclick="setModeDirect('simulator:original')">[2] Orig</button>
-        <button id="btnSim3" class="sub-btn" onclick="setModeDirect('simulator:white')">[3] White</button>
-        <button id="btnSim4" class="sub-btn" onclick="setModeDirect('simulator:pink_realistic')">[4] Pink-Real</button>
-        <button id="btnSim5" class="sub-btn" onclick="setModeDirect('simulator:white_realistic')">[5] White-Real</button>
-        <button id="btnSimDir" class="sub-btn alt" style="display:none;" onclick="toggleSimDirection()" title="Toggle CW / CCW (Key D)">[D] CW</button>
+        <button id="btnSim1" class="sub-btn" onclick="setModeDirect('simulator:pink_realistic')">[1] Pink-Real</button>
+        <button id="btnSim2" class="sub-btn" onclick="setModeDirect('simulator:white_realistic')">[2] White-Real</button>
+        <button id="btnSim3" class="sub-btn" onclick="setModeDirect('simulator:dark_realistic')">[3] Dark-Real</button>
+        <button id="btnSimDir" class="sub-btn alt" onclick="toggleSimDirection()" title="Toggle CW / CCW (Key D)">[D] CW</button>
         <button id="btnSimSpeed" class="sub-btn alt" onclick="toggleSimSpeed()" title="Toggle 1x / 2x playback (Key X)">[X] 1x</button>
       </div>
 
@@ -1668,10 +1644,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           '<span><kbd>M</kbd> Mute</span>' +
           '<span><kbd>ESC</kbd> Stop</span>';
       } else {
-        const isReal = mode === 'simulator:pink_realistic' || mode === 'simulator:white_realistic';
         el.innerHTML =
-          '<span><kbd>1</kbd>-<kbd>5</kbd> Tracks</span>' +
-          (isReal ? '<span><kbd>D</kbd> CW/CCW</span>' : '') +
+          '<span><kbd>1</kbd>-<kbd>3</kbd> Tracks</span>' +
+          '<span><kbd>D</kbd> CW/CCW</span>' +
           '<span><kbd>X</kbd> 1x/2x</span>' +
           '<span><kbd>SPACE</kbd> Pause</span>' +
           '<span><kbd>R</kbd> Restart</span>' +
@@ -2071,17 +2046,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const d = parseInt(code.slice(5), 10);
         const preset = d === 0 ? 100 : d * 10;
         adjustSpeedCap(preset - currentManualSpeed);
-      } else if (!isLive && (code === 'Digit1' || code === 'Digit2' || code === 'Digit3' || code === 'Digit4' || code === 'Digit5')) {
+      } else if (!isLive && (code === 'Digit1' || code === 'Digit2' || code === 'Digit3')) {
         e.preventDefault();
         const map = {
-          Digit1: 'simulator',
-          Digit2: 'simulator:original',
-          Digit3: 'simulator:white',
-          Digit4: 'simulator:pink_realistic',
-          Digit5: 'simulator:white_realistic'
+          Digit1: 'simulator:pink_realistic',
+          Digit2: 'simulator:white_realistic',
+          Digit3: 'simulator:dark_realistic'
         };
         setModeDirect(map[code], isRunning);
-      } else if ((activeMode === 'simulator:pink_realistic' || activeMode === 'simulator:white_realistic') && code === 'KeyD') {
+      } else if (activeMode.startsWith('simulator') && code === 'KeyD') {
         e.preventDefault();
         toggleSimDirection();
       } else if (activeMode.startsWith('simulator') && code === 'KeyX') {
@@ -2150,15 +2123,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           `Profile: ${calInfo.profile_name} | trim ${calInfo.steering_trim_raw >= 0 ? '+' : ''}${calInfo.steering_trim_raw} | floor ${calInfo.live_corner_floor}%`;
       }
 
-      // Simulator sub-bar highlights (1-5, D, X)
-      document.getElementById('btnSim1').classList.toggle('active', currentMode === 'simulator' || currentMode === 'simulator:lab');
-      document.getElementById('btnSim2').classList.toggle('active', currentMode === 'simulator:original');
-      document.getElementById('btnSim3').classList.toggle('active', currentMode === 'simulator:white');
-      document.getElementById('btnSim4').classList.toggle('active', currentMode === 'simulator:pink_realistic');
-      document.getElementById('btnSim5').classList.toggle('active', currentMode === 'simulator:white_realistic');
-      const isReal = currentMode === 'simulator:pink_realistic' || currentMode === 'simulator:white_realistic';
+      // Simulator sub-bar highlights (1-3, D, X)
+      document.getElementById('btnSim1').classList.toggle('active', currentMode === 'simulator' || currentMode === 'simulator:pink_realistic');
+      document.getElementById('btnSim2').classList.toggle('active', currentMode === 'simulator:white_realistic');
+      document.getElementById('btnSim3').classList.toggle('active', currentMode === 'simulator:dark_realistic');
       const dirBtn = document.getElementById('btnSimDir');
-      dirBtn.style.display = isReal ? 'inline-block' : 'none';
+      dirBtn.style.display = 'inline-block';
       dirBtn.textContent = '[D] ' + simDirection.toUpperCase();
       document.getElementById('btnSimSpeed').textContent = '[X] ' + simSpeedMult + 'x';
 

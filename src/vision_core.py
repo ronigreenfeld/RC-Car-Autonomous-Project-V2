@@ -1536,7 +1536,19 @@ class LaneController:
         )
         corridor = cv2.erode(corridor_raw, self._asphalt_erode_kernel)
         corridor = cv2.bitwise_and(corridor, self._bev_valid_mask)
-        return white_mask, corridor, corridor_raw, None
+
+        # Build curb/border walls_mask strictly outside the inner asphalt body:
+        # red curbs + outer white curbs + thin asphalt boundary rim, explicitly excluding
+        # interior white centerline dashes (which sit inside `corridor`).
+        red_curb = (A >= 148) & (L >= 45) & valid
+        outer_white_curb = (white_mask > 0) & (corridor == 0)
+        corridor_outer = cv2.dilate(corridor_raw, self._wall_dilate_kernel)
+        asphalt_rim = (corridor_outer > 0) & (corridor_raw == 0) & valid
+        curb_raw = np.where(red_curb | outer_white_curb | asphalt_rim, np.uint8(255), np.uint8(0))
+        walls = cv2.morphologyEx(curb_raw, cv2.MORPH_CLOSE, self._border_close_kernel)
+        walls = cv2.bitwise_and(walls, cv2.bitwise_not(corridor))
+        walls = cv2.bitwise_and(walls, self._bev_valid_mask)
+        return white_mask, corridor, corridor_raw, walls
 
     @staticmethod
     def _trim_corridor_leaks(corridor_raw: np.ndarray) -> np.ndarray:

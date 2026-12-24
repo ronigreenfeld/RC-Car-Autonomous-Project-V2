@@ -21,7 +21,7 @@ Autonomous closed-loop runs on the physical pink vinyl race track (`CAP 16%`, `l
 
 ---
 
-## Key Verified Capabilities (`98/98` Tests Passing)
+## Key Verified Capabilities (`94/94` Tests Passing)
 
 * **Illumination-Adaptive Metric BEV Vision (`src/vision_core.py`):**
   * `400×251` metric BEV (`k = 1.25`, `y_bot = 0.96`, `1/880 m/px`) with eroded `valid_bev_mask`.
@@ -37,7 +37,7 @@ Autonomous closed-loop runs on the physical pink vinyl race track (`CAP 16%`, `l
   * Thread-safe `40 Hz` UDP `CarController` with atomic `_estop_latched`, `0.5 s` command-age watchdog + `touch_watchdog()` keepalive, NaN/Inf clamping, and consecutive `OSError` neutral reset.
   * Low-latency FFmpeg RTSP `VideoStream`, live `Ctrl Hz | Cam Hz | dt_ms` dashboard badge, live `CAP %` (default `17%`) and `Flr %` (default `14.8% (0x93)`) sliders with hardware PWM hex display, 4-module `calibrate.py` -> gitignored `car_calibration.json`, and downloadable run artifacts (`raw.mp4`, `overlay.mp4`, `telemetry.csv`, `rc_run_artifacts.zip`).
 * **Sim-to-Real Stress Simulator (`src/realistic_sim.py`, `run_sim.py`):**
-  * `pink_realistic` & `white_realistic` (`CW`/`CCW`, `200 ms` 5-frame FIFO latency, asymmetric kinematics) with calibrated `--lighting {normal,dim,uneven}` and deterministic `--faults` (`GaussianBlur` bursts, border flicker, top-edge 2-blob noise, `±1.0°` optical pitch jitter).
+  * Single unified 25 FPS simulator with 3 controlled A/B polarities (`pink_realistic`, `white_realistic`, `dark_realistic`, `CW`/`CCW`, `200 ms` 5-frame FIFO latency, asymmetric kinematics), calibrated `--lighting {normal,dim,uneven}`, and deterministic `--faults` (`GaussianBlur` bursts, border flicker, top-edge 2-blob noise, `±1.0°` optical pitch jitter).
 
 ---
 
@@ -50,16 +50,16 @@ pip install -r requirements.txt
 # 1. Launch the FastAPI Web Dashboard (http://localhost:8000)
 python -m uvicorn src.app:app --host 0.0.0.0 --port 8000
 
-# 2. Run the Realistic Simulator (with optional --lighting dim|uneven --faults --seed 42)
-python run_sim.py --realistic --track pink_realistic --direction cw --lighting uneven --faults --seed 42
+# 2. Run the Realistic Simulator (tracks: pink_realistic | white_realistic | dark_realistic)
+python run_sim.py --track pink_realistic --direction cw --lighting uneven --faults --seed 42
 
 # 3. Run a 60s headless stress benchmark (skipping MP4 encoding)
-python run_sim.py --realistic --track pink_realistic --direction cw --lighting uneven --faults --seed 42 --headless --no-video --duration 60
+python run_sim.py --track pink_realistic --direction cw --lighting uneven --faults --seed 42 --headless --no-video --duration 60
 
 # 4. Calibrate a physical car (Modules 1-4; add --dry-run to test offline)
 python calibrate.py
 
-# 5. Run the full automated unit & integration test suite (98 tests)
+# 5. Run the full automated unit & integration test suite (94 tests)
 python -m unittest tests/test_system.py -v
 ```
 
@@ -73,23 +73,22 @@ python -m unittest tests/test_system.py -v
 ├── ARCHITECTURE.md            # High-level architecture & pipeline diagrams
 ├── requirements.txt           # Minimal Python dependencies
 ├── calibrate.py               # 4-module interactive car calibration CLI
-├── run_sim.py                 # Legacy & Realistic Sim-to-Real simulator CLI
+├── run_sim.py                 # Realistic Sim-to-Real simulator CLI (pink/white/dark)
 ├── run_video.py               # Offline FPV video overlay & telemetry exporter
 ├── manual_drive.py            # Standalone Hold-to-Drive manual controller
 ├── docs/
 │   ├── SRS.md                 # Code-faithful Software Requirements Specification (v3.1)
-│   ├── SIMULATION_REVIEW.md   # Legacy & Realistic simulator design review
+│   ├── SIMULATION_REVIEW.md   # External simulator review & Realistic Sim-to-Real architecture
 │   ├── TESTING_STRATEGY.md    # Verification pyramid & benchmark matrix
 │   ├── HARDWARE_INTERFACE.md  # WiFi UDP protocol, RTSP stream & calibration guide
 │   └── media/                 # Compressed GitHub-ready 60s 3-lap demo clips (.mp4)
 ├── src/
 │   ├── vision_core.py         # Metric BEV vision, Blur Gate, 3-layer control & Wall-Hold
-│   ├── simulator.py           # Legacy RCVehicle kinematics & 3 procedural tracks
-│   ├── realistic_sim.py       # Realistic tracks, 200 ms FIFO, dim/uneven lighting & faults
+│   ├── realistic_sim.py       # Realistic tracks (pink/white/dark), 200 ms FIFO, lighting & faults
 │   ├── app.py                 # FastAPI + MJPEG 3-tab Web Dashboard
 │   └── hardware/              # car_config.py, calibration.py, car_control.py, video_stream.py
 ├── tests/
-│   └── test_system.py         # 98 automated unit & FastAPI integration tests
+│   └── test_system.py         # 94 automated unit & FastAPI integration tests
 ├── data/                      # Local recordings, Golden Suite & reports (gitignored)
 └── runs/                      # Generated raw.mp4, overlay.mp4, telemetry.csv (gitignored)
 ```

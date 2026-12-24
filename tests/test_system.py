@@ -15,7 +15,6 @@ import numpy as np
 
 import src.app as app_module
 from src.app import app
-from src.simulator import RCVehicle, TrackEnvironment, VehicleConfig, WhiteLabTrackEnvironment
 from src.vision_core import LaneController, VisionConfig
 
 
@@ -39,28 +38,6 @@ def _make_synthetic_fpv(dash_x_offset_px: int = 0, slope_px_per_y: float = 0.0) 
         x1 = 320 + dash_x_offset_px + int((315 - y1) * slope_px_per_y)
         cv2.line(img, (x0, y0), (x1, y1), (255, 255, 255), 6)
     return img
-
-
-class TestRCVehicle(unittest.TestCase):
-    """Unit tests for the Ackermann kinematic bicycle model."""
-
-    def test_straight_motion(self) -> None:
-        car = RCVehicle(x=0.0, y=0.0, theta=0.0, v=0.0, config=VehicleConfig(steer_noise_std_pct=0.0))
-        for _ in range(10):
-            car.update(wheel_pct=50.0, speed_pct=100.0, dt=0.033)
-        self.assertGreater(car.x, 0.2)
-        self.assertAlmostEqual(car.y, 0.0, places=5)
-        self.assertAlmostEqual(car.theta, 0.0, places=5)
-
-    def test_steering_direction_and_clamping(self) -> None:
-        cfg = VehicleConfig(steer_noise_std_pct=0.0)
-        car_left = RCVehicle(config=cfg)
-        car_right = RCVehicle(config=cfg)
-        for _ in range(10):
-            car_left.update(wheel_pct=-20.0, speed_pct=80.0, dt=0.033)
-            car_right.update(wheel_pct=150.0, speed_pct=80.0, dt=0.033)
-        self.assertLess(car_left.theta, 0.0)
-        self.assertGreater(car_right.theta, 0.0)
 
 
 class TestLaneController(unittest.TestCase):
@@ -104,22 +81,22 @@ class TestLaneController(unittest.TestCase):
         self.assertGreater(res.wheel, 68.0)
 
     def test_dynamic_polarity_auto_detection(self) -> None:
-        dark_env = TrackEnvironment()
-        dark_fpv = dark_env.render_fpv(*dark_env.spawn_pose())
-        ctrl_dark = LaneController(VisionConfig())
-        for _ in range(3):
-            res_d = ctrl_dark.process_frame(dark_fpv, dt=0.033, draw_overlay=False)
-        self.assertEqual(ctrl_dark._detected_polarity, "white_on_dark")
-        self.assertFalse(res_d.track_lost)
+        from src.realistic_sim import RealisticTrackEnvironment
 
-        white_env = WhiteLabTrackEnvironment()
-        white_fpv = white_env.render_fpv(*white_env.spawn_pose())
-        ctrl_white = LaneController(VisionConfig())
-        for _ in range(3):
-            res_w = ctrl_white.process_frame(white_fpv, dt=0.033, draw_overlay=False)
-        self.assertEqual(ctrl_white._detected_polarity, "black_on_white")
-        self.assertFalse(res_w.track_lost)
-        self.assertAlmostEqual(res_w.wheel, 50.0, delta=10.0)
+        vcfg = VisionConfig.for_live_camera(use_calibration=False)
+        for theme, expected_pol in (
+            ("dark_realistic", "white_on_dark"),
+            ("white_realistic", "black_on_white"),
+            ("pink_realistic", "black_on_pink"),
+        ):
+            env = RealisticTrackEnvironment(theme=theme, direction="cw", live_vision_cfg=vcfg)
+            fpv = env.render_fpv(*env.spawn_pose())
+            ctrl = LaneController(vcfg)
+            for _ in range(3):
+                res = ctrl.process_frame(fpv, dt=0.04, draw_overlay=False)
+            self.assertEqual(ctrl._detected_polarity, expected_pol, f"Theme {theme} polarity mismatch")
+            self.assertFalse(res.track_lost, f"Theme {theme} lost track at spawn")
+            self.assertAlmostEqual(res.wheel, 50.0, delta=12.0)
 
     def test_corner_exit_boost_blocked_when_blind(self) -> None:
         ctrl = LaneController(VisionConfig())
@@ -690,68 +667,6 @@ class TestLaneController(unittest.TestCase):
         self.assertEqual(r_blank.speed, 0.0)
 
 
-class TestTrackEnvironment(unittest.TestCase):
-    """Unit tests for procedural geometric track and FPV renderer."""
-
-    def test_spawn_and_fpv_render(self) -> None:
-        env = TrackEnvironment()
-        sx, sy, stheta = env.spawn_pose()
-        on_track, laps = env.check_state(sx, sy)
-        self.assertTrue(on_track)
-        self.assertEqual(laps, 0)
-
-        fpv = env.render_fpv(sx, sy, stheta)
-        self.assertEqual(fpv.shape, (360, 640, 3))
-        self.assertEqual(fpv.dtype, np.uint8)
-
-    def test_lap_counting_arming_and_crossing(self) -> None:
-        env = TrackEnvironment()
-        ppm = env.px_per_meter
-
-        # 1. Local jitter around start/finish line must NOT increment laps
-        for idx in [-2, 2, -1, 1]:
-            px, py = env.centerline_px[idx % len(env.centerline_px)]
-            _, laps = env.check_state(float(px) / ppm, float(py) / ppm)
-            self.assertEqual(laps, 0)
-
-        # 2. Advance > 150 px forward to arm lap detector
-        arm_px, arm_py = env.centerline_px[120]
-        _, laps = env.check_state(float(arm_px) / ppm, float(arm_py) / ppm)
-        self.assertEqual(laps, 0)
-
-        # 3. Approach from behind start line and cross forward -> laps == 1
-        pre_px, pre_py = env.centerline_px[-5]
-        env.check_state(float(pre_px) / ppm, float(pre_py) / ppm)
-        post_px, post_py = env.centerline_px[5]
-        _, laps = env.check_state(float(post_px) / ppm, float(post_py) / ppm)
-        self.assertEqual(laps, 1)
-
-    def test_white_track_and_off_track_foul_counter(self) -> None:
-        env = WhiteLabTrackEnvironment()
-        sx, sy, stheta = env.spawn_pose()
-        on_track, laps = env.check_state(sx, sy)
-        self.assertTrue(on_track)
-        self.assertEqual(laps, 0)
-        self.assertEqual(env.off_track_events, 0)
-
-        fpv = env.render_fpv(sx, sy, stheta)
-        self.assertEqual(fpv.shape, (360, 640, 3))
-
-        # Two consecutive off-track frames count as 1 foul event and 2 off-track frames
-        on1, _ = env.check_state(0.0, 0.0)
-        on2, _ = env.check_state(0.0, 0.0)
-        self.assertFalse(on1)
-        self.assertFalse(on2)
-        self.assertEqual(env.off_track_events, 1)
-        self.assertEqual(env.off_track_frames, 2)
-
-        # Returning on-track and exiting again increments off_track_events to 2
-        env.check_state(sx, sy)
-        env.check_state(0.0, 0.0)
-        self.assertEqual(env.off_track_events, 2)
-        self.assertEqual(env.off_track_frames, 3)
-
-
 class TestRealisticSimulator(unittest.TestCase):
     """Unit tests for Realistic Sim-to-Real mode (latency, asymmetric kinematics, Virtual A4, tracks)."""
 
@@ -1086,11 +1001,26 @@ class TestRealisticSimulator(unittest.TestCase):
     def test_unified_realistic_geometry_and_lap_gate_progress(self) -> None:
         from src.realistic_sim import RealisticTrackEnvironment
 
-        # 1. pink_realistic and white_realistic share exact centerline & lane width
+        # 1. pink_realistic, white_realistic, and dark_realistic share exact centerline & lane width
         env_p = RealisticTrackEnvironment(theme="pink_realistic", direction="cw")
         env_w = RealisticTrackEnvironment(theme="white_realistic", direction="cw")
+        env_d = RealisticTrackEnvironment(theme="dark_realistic", direction="cw")
         self.assertEqual(env_p.road_width_px, env_w.road_width_px)
+        self.assertEqual(env_p.road_width_px, env_d.road_width_px)
         self.assertTrue(np.allclose(env_p.centerline_px, env_w.centerline_px))
+        self.assertTrue(np.allclose(env_p.centerline_px, env_d.centerline_px))
+
+        # Off-track foul event & frame counter check
+        sx, sy, _ = env_d.spawn_pose()
+        self.assertTrue(env_d.check_state(sx, sy)[0])
+        self.assertFalse(env_d.check_state(0.0, 0.0)[0])
+        self.assertFalse(env_d.check_state(0.0, 0.0)[0])
+        self.assertEqual(env_d.off_track_events, 1)
+        self.assertEqual(env_d.off_track_frames, 2)
+        env_d.check_state(sx, sy)
+        env_d.check_state(0.0, 0.0)
+        self.assertEqual(env_d.off_track_events, 2)
+        self.assertEqual(env_d.off_track_frames, 3)
 
         # 2. Oscillating around spawn does NOT count a lap; completing a full loop DOES (in both CW & CCW)
         for direction in ("cw", "ccw"):
@@ -1112,12 +1042,7 @@ class TestRealisticSimulator(unittest.TestCase):
     def test_interactive_sim_mode_switching_and_state_isolation(self) -> None:
         import run_sim
 
-        # Legacy [1] -> Realistic [4] CW -> Realistic [4] CCW (D toggle) -> Legacy [3]
-        s_leg = run_sim._create_sim_session("lab")
-        self.assertFalse(s_leg["is_realistic"])
-        self.assertIsNone(s_leg["cmd_queue"])
-        self.assertEqual(s_leg["controller"].cfg.min_turn_radius_right_m, 0.0)
-
+        # Realistic [1] Pink CW -> [1] Pink CCW (D toggle) -> [2] White -> [3] Dark
         s_p_cw = run_sim._create_sim_session("pink_realistic", direction="cw")
         self.assertTrue(s_p_cw["is_realistic"])
         self.assertIsNotNone(s_p_cw["cmd_queue"])
@@ -1136,11 +1061,14 @@ class TestRealisticSimulator(unittest.TestCase):
         _, _, th_ccw = s_p_ccw["env"].spawn_pose()
         self.assertGreater(abs(th_cw - th_ccw), 2.5)
 
-        # Switching back to legacy [3] restores default simulator VisionConfig cleanly
-        s_back = run_sim._create_sim_session("white")
-        self.assertFalse(s_back["is_realistic"])
-        self.assertIsNone(s_back["cmd_queue"])
-        self.assertEqual(s_back["controller"].cfg.min_turn_radius_right_m, 0.0)
+        # Switching to [2] white_realistic and [3] dark_realistic preserves isolated 200ms realistic sessions
+        s_w = run_sim._create_sim_session("white_realistic", direction="cw")
+        s_d = run_sim._create_sim_session("dark_realistic", direction="ccw")
+        self.assertEqual(s_w["env"].theme, "white_realistic")
+        self.assertEqual(s_d["env"].theme, "dark_realistic")
+        self.assertIn("3: Dark | REALISTIC | CCW | 200ms", s_d["track_label"])
+        with self.assertRaises(ValueError):
+            run_sim._create_sim_session("lab")
 
 
 class TestWebAPI(unittest.TestCase):
@@ -1198,7 +1126,7 @@ class TestWebAPI(unittest.TestCase):
 
     def test_pause_snapshot_options_and_live_modes(self) -> None:
         client = TestClient(app)
-        self.assertEqual(client.post("/api/mode", json={"mode": "simulator:white"}).status_code, 200)
+        self.assertEqual(client.post("/api/mode", json={"mode": "simulator:white_realistic"}).status_code, 200)
         self.assertEqual(client.post("/api/start").status_code, 200)
         time.sleep(0.3)
 
@@ -2498,18 +2426,18 @@ class TestWebAPI(unittest.TestCase):
         """run_sim defaults corner_floor to 14.5% (matching live) when no calibration is passed."""
         import run_sim
 
-        st_real = run_sim._create_sim_session(
+        st_pink = run_sim._create_sim_session(
             "pink_realistic", direction="cw",
             latency_ms=200.0, glare=False, speed_cap=16.0,
             use_calibration=None, steering_bias=0.0, steer_noise=0.0,
         )
-        st_legacy = run_sim._create_sim_session(
-            "lab", direction="cw",
-            latency_ms=0.0, glare=False, speed_cap=16.0,
+        st_dark = run_sim._create_sim_session(
+            "dark_realistic", direction="cw",
+            latency_ms=200.0, glare=False, speed_cap=16.0,
             use_calibration=None, steering_bias=0.0, steer_noise=0.0,
         )
-        self.assertAlmostEqual(st_real["corner_floor"], 14.5, places=3)
-        self.assertAlmostEqual(st_legacy["corner_floor"], 14.5, places=3)
+        self.assertAlmostEqual(st_pink["corner_floor"], 14.5, places=3)
+        self.assertAlmostEqual(st_dark["corner_floor"], 14.5, places=3)
 
     def test_app_copy_raw_async_tracked_and_joined(self) -> None:
         """_copy_raw_async tracks the copy thread and _wait_raw_copy joins until file is ready."""
@@ -2714,18 +2642,14 @@ class TestWebAPI(unittest.TestCase):
         self.assertEqual(client.get("/api/status").status_code, 200)
 
     def test_vehicle_update_guards_dt_and_stderr_drain_catches_runtime_error(self) -> None:
-        """RCVehicle/RealisticVehicle ignore dt<=0/NaN, and VideoStream._drain_stderr handles RuntimeError."""
+        """RealisticVehicle ignores dt<=0/NaN, and VideoStream._drain_stderr handles RuntimeError."""
         from src.hardware.video_stream import VideoStream
         from src.realistic_sim import RealisticVehicle
-
-        veh = RCVehicle(x=10.0, y=20.0, theta=0.5, v=0.4)
-        veh.update(100.0, 80.0, -0.1)
-        veh.update(100.0, 80.0, float("nan"))
-        self.assertEqual((veh.x, veh.y, veh.theta, veh.v), (10.0, 20.0, 0.5, 0.4))
 
         rveh = RealisticVehicle(x=1.0, y=2.0, theta=0.3, v=0.2)
         rveh.update(100.0, 18.0, 0.0)
         rveh.update(100.0, 18.0, -0.04)
+        rveh.update(100.0, 18.0, float("nan"))
         self.assertEqual((rveh.x, rveh.y, rveh.theta, rveh.v), (1.0, 2.0, 0.3, 0.2))
 
         class _ReentrantPipe:
@@ -2744,6 +2668,31 @@ class TestWebAPI(unittest.TestCase):
         s42["car"].update(50.0, 16.0, 0.04)
         s99["car"].update(50.0, 16.0, 0.04)
         self.assertNotAlmostEqual(s42["car"].delta_rad, s99["car"].delta_rad, places=6)
+
+    def test_white_on_dark_walls_mask_captures_curbs_and_excludes_dashes(self) -> None:
+        """white_on_dark produces a non-empty curb walls_mask on dark_realistic while excluding interior dashes."""
+        from src.realistic_sim import RealisticTrackEnvironment
+
+        vcfg = VisionConfig.for_live_camera(use_calibration=False)
+        env = RealisticTrackEnvironment(theme="dark_realistic", direction="cw", live_vision_cfg=vcfg)
+        fpv = env.render_fpv(*env.spawn_pose())
+        ctrl = LaneController(vcfg)
+        for _ in range(3):
+            res = ctrl.process_frame(fpv, dt=0.04, draw_overlay=False)
+        self.assertEqual(ctrl._detected_polarity, "white_on_dark")
+        self.assertFalse(res.track_lost)
+
+        bev_bgr = cv2.warpPerspective(
+            fpv, ctrl._M, (vcfg.bev_width, vcfg.bev_height), flags=cv2.INTER_LINEAR
+        )
+        bev_lab = cv2.cvtColor(bev_bgr, cv2.COLOR_BGR2LAB)
+        dash_mask, corridor, _corridor_raw, walls_mask = ctrl._lab_masks(bev_lab)
+        self.assertIsNotNone(walls_mask)
+        self.assertGreaterEqual(int(np.count_nonzero(walls_mask)), vcfg.wall_hold_min_walls_px)
+        # Interior white dashes (inside eroded asphalt corridor) must never overlap walls_mask
+        interior_dashes = cv2.bitwise_and(dash_mask, corridor)
+        self.assertGreater(int(np.count_nonzero(interior_dashes)), 0)
+        self.assertEqual(int(np.count_nonzero(cv2.bitwise_and(interior_dashes, walls_mask))), 0)
 
 
 if __name__ == "__main__":

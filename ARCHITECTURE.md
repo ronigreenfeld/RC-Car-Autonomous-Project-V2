@@ -22,8 +22,7 @@ flowchart LR
     end
 
     subgraph Sim ["Offline & Sim-to-Real Validation"]
-        LSIM["Legacy Simulator<br/>[1] Lab [2] Original [3] White"]
-        RSIM["Realistic Sim-to-Real<br/>[4] Pink [5] White (200 ms FIFO)"]
+        RSIM["Realistic Sim-to-Real<br/>[1] Pink [2] White [3] Dark (200 ms FIFO)"]
         VID["Offline Replay<br/>run_video.py / Web Upload"]
     end
 
@@ -35,7 +34,6 @@ flowchart LR
     APP -->|UDP drive cmd| CC
     CC -->|16-byte UDP| UDP
 
-    LSIM --> VC
     RSIM --> VC
     VID --> VC
 ```
@@ -105,7 +103,7 @@ stateDiagram-v2
 
 ## 4. Live Configuration Parameters (`VisionConfig.for_live_camera()`)
 
-| Parameter | Live Default | Simulator Legacy | Purpose |
+| Parameter | Live Default (`for_live_camera()`) | Base `VisionConfig()` | Purpose |
 | :--- | :---: | :---: | :--- |
 | `bev_width × bev_height` | `400 × 251` | `320 × 240` | Expanded metric BEV (`k = 1.25`, `y_bot = 0.96`) |
 | `ipm_top_y / bot_y` | `0.60 / 0.96` | `0.58 / 0.90` | Live camera horizon vs. simulator horizon |
@@ -138,9 +136,8 @@ Per-car physical calibration is managed by `calibrate.py` and loaded centrally b
 
 ## 6. Sim-to-Real Validation Architecture
 
-| Mode | Tracks | Vehicle Model | Latency | Vision Profile |
+| Simulator | Tracks | Vehicle Model | Latency | Vision Profile |
 | :--- | :--- | :--- | :---: | :--- |
-| **Legacy Simulator** (`src/simulator.py`) | `[1] lab`, `[2] original`, `[3] white` | Symmetric bicycle | `0 ms` | `VisionConfig()` |
-| **Realistic Sim-to-Real** (`src/realistic_sim.py`) | `[4] pink_realistic`, `[5] white_realistic` (`CW` / `CCW`) | Asymmetric `RealisticVehicle` (`25/36 cm`, servo slew `0.20 s`, inertia) | `200 ms` (`5`-frame FIFO @ 25 FPS) | `VisionConfig.for_live_camera()` |
+| **Realistic Sim-to-Real** (`src/realistic_sim.py`) | `[1] pink_realistic`, `[2] white_realistic`, `[3] dark_realistic` (`CW` / `CCW`) | Asymmetric `RealisticVehicle` (`25/36 cm`, servo slew `0.20 s`, inertia) | `200 ms` (`5`-frame FIFO @ 25 FPS) | `VisionConfig.for_live_camera()` |
 
-Both realistic tracks share an identical C-shaped physical track layout with tight U-turns and closely spaced parallel return lanes so `black_on_pink` vs. `black_on_white` vision behavior can be compared cleanly in controlled A/B tests, backed by a Virtual A4 perspective verification test (`< 5%` scale error, `< 3%` parallelism error).
+All three realistic tracks share an identical C-shaped physical track layout with tight 180° U-turns and closely spaced parallel return lanes so `black_on_pink`, `black_on_white`, and `white_on_dark` vision behavior can be compared cleanly in controlled A/B tests, backed by a Virtual A4 perspective verification test (`< 5%` scale error, `< 3%` parallelism error).

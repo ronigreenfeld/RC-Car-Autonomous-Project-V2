@@ -1,8 +1,8 @@
 # Software Requirements Specification (SRS) — v3.1
 
 **Project:** Real-Time Autonomous Control of RC Cars (Ex4: The Amazing Race)  
-**Automated Suite:** `98/98` unit & integration tests (`tests/test_system.py`)  
-**Scope:** Real-time FPV vision & Pure Pursuit controller (`src/vision_core.py`), Wall-Hold & fail-safe stopping, WiFi UDP/RTSP hardware interface (`src/hardware/`), legacy & realistic Sim-to-Real simulators (`src/simulator.py`, `src/realistic_sim.py`, `run_sim.py`), and FastAPI Web Dashboard (`src/app.py`).
+**Automated Suite:** `94/94` unit & integration tests (`tests/test_system.py`)  
+**Scope:** Real-time FPV vision & Pure Pursuit controller (`src/vision_core.py`), Wall-Hold & fail-safe stopping, WiFi UDP/RTSP hardware interface (`src/hardware/`), unified realistic Sim-to-Real simulator (`src/realistic_sim.py`, `run_sim.py`), and FastAPI Web Dashboard (`src/app.py`).
 
 ---
 
@@ -13,7 +13,7 @@
 | `src/vision_core.py` | 6-stage metric BEV vision pipeline, adaptive CIELAB polarity/segmentation with pink/white locks, `V3` dash anchor, border/dash fusion, LapVar Blur Gate, 3-layer steering controller (center-softening, Bend Guard, Return-Aware Bumper), Wall-Hold state machine, and horizon-guarded speed planner. |
 | `src/app.py` | FastAPI + MJPEG Web Dashboard (`Live Control` + `Logs & Downloads` tabs with `Live Drive`, `Simulator`, `Recorded Video` modes), non-blocking atomic E-STOP, live `Ctrl Hz \| Cam Hz` diagnostics, live `Speed Cap` & `Corner Floor % (PWM hex)` sliders, optional `PreCornerCoastBrake` (default `0f`), and tracked async artifact exporter. |
 | `src/hardware/` | Thread-safe 16-byte UDP `CarController` (`40 Hz` heartbeat, atomic `_estop_latched`, `0.5 s` command-age watchdog + `touch_watchdog()`, NaN/Inf & consecutive `OSError` fail-safe), FFmpeg `yuv420p` RTSP `VideoStream`, and clamped JSON `CalibrationProfile` loader. |
-| `src/realistic_sim.py` / `run_sim.py` | 25 FPS Sim-to-Real environment (`pink_realistic`, `white_realistic`, `200 ms` 5-frame FIFO latency, asymmetric kinematics, calibrated `dim`/`uneven` lighting + AE lag, deterministic vision fault injection). |
+| `src/realistic_sim.py` / `run_sim.py` | 25 FPS Sim-to-Real environment (`pink_realistic`, `white_realistic`, `dark_realistic`, `200 ms` 5-frame FIFO latency, asymmetric kinematics, calibrated `dim`/`uneven` lighting + AE lag, deterministic vision fault injection). |
 | `calibrate.py` | Interactive 4-module hardware calibration CLI (servo trim, slow kinematic radii + slip check, stall floor, A4 IPM visual verification) writing gitignored `car_calibration.json`. |
 
 ```mermaid
@@ -111,7 +111,7 @@ stateDiagram-v2
 | `use_custom_ipm`, `ipm_top/bot_cx_ratio`, `ipm_top/bot_half_w_ratio`, `bev_px_to_meters` | `False` (default A4) | Clamped per physical bounds | Module 4 (A4 IPM alignment) |
 
 ### 3.3 Realistic Simulator CLI Flags (`run_sim.py`)
-* `--realistic --track {pink_realistic,white_realistic} --direction {cw,ccw} --latency-ms 200 --speed-cap 16.0 --duration 60 --headless --no-video`
+* `--track {pink_realistic,white_realistic,dark_realistic} --direction {cw,ccw} --latency-ms 200 --speed-cap 16.0 --duration 60 --headless --no-video`
 * **Lighting Profiles (`--lighting`):** `normal` (default), `dim` (`L~85, A~141, A-B~17`), `uneven` (world spatial gradient, dim U-turn shadow, glare patch, far-BEV chroma fade `A_top~138`, `0.40s` AE lag).
 * **Deterministic Vision Faults (`--faults` / `--fault-profile standard --seed 42`):** `5–8f` focus blur bursts, `1f` border contrast flickers, `1–2f` top-edge 2-blob noise, and `±1.0°` AR(1) optical pitch micro-jitter.
 
@@ -121,7 +121,7 @@ stateDiagram-v2
 
 | Layer | Suite / Benchmark | Verified Status |
 |---|---|---|
-| **Automated Unit & API Tests** | `python -m unittest tests/test_system.py -v` | **`98/98` PASS** (~15 s, isolated from `car_calibration.json`) |
+| **Automated Unit & API Tests** | `python -m unittest tests/test_system.py -v` | **`94/94` PASS** (~12 s, isolated from `car_calibration.json`) |
 | **Hardware & Thread Safety** | Atomic `_estop_latched`, `0.5 s` command-age watchdog + `touch_watchdog()`, NaN/Inf clamping (`H1`), UDP heartbeat reset (`H2`), `503` stop/manual guards (`H4`), `VideoStream` validation & stats | Verified in `tests/test_system.py` |
-| **Realistic Sim-to-Real Stress** | `pink_realistic` CW `combined_stress` (`uneven` + `--faults`, `seed=42`, `60 s`, `200 ms` FIFO) | `2` laps, **`0` off-track (`0f`)**, **`0.00% TRACK LOST`** |
+| **Realistic Sim-to-Real Matrix** | `pink_realistic` (`CW` clean & `combined_stress`), `white_realistic` (`CW`), `dark_realistic` (`CW` & `CCW`) (`seed=42`, `60 s`, `200 ms` FIFO) | `2–3` laps each, **`0` off-track (`0f`)**, **`0.00% TRACK LOST`** |
 | **Live Track Milestones** | Golden Regression Suite (`data/runs/`, 18 archived files) | `~8` consecutive laps (`run_45`), `60.7 s` 3 laps `0.00% LOST` (`run61`), `~3.8` laps/min `0.00% LOST` (`run_flr148_3p8laps_0lost`), `0.00% LOST` (`ref29`), gray-floor stop verified (`run68`/`run69`) |

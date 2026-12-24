@@ -1,10 +1,12 @@
 """Realistic Sim-to-Real RC Car Simulator (25 FPS, FIFO Latency, Asymmetric Kinematics, Live Camera Parity).
 
-Models our physical 1:64 WiFi FPV RC car and two real-world tracks:
+Models our physical 1:64 WiFi FPV RC car and three real-world track themes on a unified C-track:
   - `pink_realistic`:  Compact pink vinyl mat ("black_on_pink") with tight U-turns,
                        closely spaced parallel return lanes, and surrounding wood table.
   - `white_realistic`: Compact white Bristol-paper lab track ("black_on_white") with
                        tight corners, adjacent S-bend/parallel lanes, and lab tile floor.
+  - `dark_realistic`:  Dark charcoal asphalt track ("white_on_dark") with white dashed
+                       centerline, alternating red/white border curbs, and green surround.
 
 Runs directly against `VisionConfig.for_live_camera()` with zero vision/control divergence.
 """
@@ -224,7 +226,8 @@ class RealisticTrackEnvironment:
 
         # Exact live camera IPM reference parameters
         self._vcfg = live_vision_cfg or VisionConfig.for_live_camera(use_calibration=False)
-        self._pano = _build_panorama_strip(1920, self.horizon_y, style="pink" if "pink" in theme else "white")
+        pano_style = "pink" if "pink" in theme else ("dark" if "dark" in theme else "white")
+        self._pano = _build_panorama_strip(1920, self.horizon_y, style=pano_style)
 
         self._mat_rect_px: tuple[int, int, int, int] = (200, 120, 1200, 1280)
         self.centerline_px = self._generate_track_centerline()
@@ -261,7 +264,7 @@ class RealisticTrackEnvironment:
         return np.column_stack([xs, ys]).astype(np.float32)
 
     def _generate_track_centerline(self) -> np.ndarray:
-        """Build unified C1-continuous physical-scale closed track shared by pink & white realistic modes.
+        """Build unified C1-continuous physical-scale closed track shared by all realistic themes.
 
         Modeled directly from the pink C-track overhead photo (CW = Track B):
         Left long straight (x=0.72), top-right 180 deg U-turn (R=0.20m), inner C-bends,
@@ -303,62 +306,95 @@ class RealisticTrackEnvironment:
         return self._build_loop_from_segments(segments, num_samples=1200)
 
     def _render_topdown_map(self) -> np.ndarray:
-        """Render textured outer table/floor, mat/paper surface, black borders & center dashes."""
+        """Render textured outer table/floor, mat/asphalt surface, borders/curbs & center dashes."""
         h, w = self.map_h_px, self.map_w_px
         img = np.zeros((h, w, 3), dtype=np.uint8)
         mx0, my0, mx1, my1 = self._mat_rect_px
 
-        if self.theme == "pink_realistic":
-            # Textured warm wood-grain table outside the pink mat (BGR ~ (78, 102, 124), LAB A~132, B~141)
-            base_wood = np.array([76, 101, 124], dtype=np.float32)
-            xs = np.arange(w, dtype=np.float32)[None, :]
-            ys = np.arange(h, dtype=np.float32)[:, None]
-            grain = 9.0 * np.sin(xs * 0.08 + 2.0 * np.sin(ys * 0.015)) + 5.0 * np.sin(xs * 0.23)
-            plank = ((xs.astype(np.int32) % 140) < 3).astype(np.float32) * (-18.0)
-            wood = np.clip(base_wood[None, None, :] + (grain + plank)[:, :, None], 0, 255).astype(np.uint8)
-            img[:] = wood
-
-            # Subtle drop shadow around mat edge
-            cv2.rectangle(img, (mx0 - 6, my0 - 6), (mx1 + 6, my1 + 6), (52, 70, 88), -1)
-            # Pink vinyl mat surface (BGR=(148, 88, 186) -> LAB L~124, A~165, B~114)
-            cv2.rectangle(img, (mx0, my0), (mx1, my1), (148, 88, 186), -1)
-        else:
-            # Medium-dark lab tile floor outside the white Bristol paper
-            img[:] = (92, 98, 95)
-            for gx in range(0, w, 120):
-                cv2.line(img, (gx, 0), (gx, h - 1), (74, 80, 78), 2)
-            for gy in range(0, h, 120):
-                cv2.line(img, (0, gy), (w - 1, gy), (74, 80, 78), 2)
-            # Subtle edge shadow + crisp white Bristol paper mat
-            cv2.rectangle(img, (mx0 - 6, my0 - 6), (mx1 + 6, my1 + 6), (62, 66, 65), -1)
-            cv2.rectangle(img, (mx0, my0), (mx1, my1), (196, 188, 184), -1)
-
-        # Draw crisp black outer/inner track borders & black dashed centerline
         pts = self.centerline_px
         n = len(pts)
         tangents = np.roll(pts, -1, axis=0) - np.roll(pts, 1, axis=0)
         norms = np.linalg.norm(tangents, axis=1, keepdims=True) + 1e-9
         tangents /= norms
         normals = np.column_stack([-tangents[:, 1], tangents[:, 0]])
-
         half_w = self.road_width_px * 0.5
         left_edge = np.round(pts - normals * half_w).astype(np.int32)
         right_edge = np.round(pts + normals * half_w).astype(np.int32)
-        border_col = (20, 16, 24) if self.theme == "pink_realistic" else (18, 18, 20)
-        # Physical Sharpie/tape thickness: ~4mm border (2px @ 500px/m), ~6mm dashes (3px @ 500px/m)
-        cv2.polylines(img, [left_edge], True, border_col, 2, cv2.LINE_AA)
-        cv2.polylines(img, [right_edge], True, border_col, 2, cv2.LINE_AA)
 
-        # Centerline dashes: physical dash ~3.0 cm, gap ~4.0 cm -> 7.0 cm pitch (~35 px @ 500 px/m)
         step_dists = np.linalg.norm(np.diff(pts, axis=0, append=pts[:1]), axis=1)
         cum_px = np.concatenate([[0.0], np.cumsum(step_dists[:-1])])
         dash_len_px = 0.030 * self.px_per_meter
         pitch_px = 0.070 * self.px_per_meter
-        for i in range(n):
-            if (cum_px[i] % pitch_px) < dash_len_px:
-                p0 = tuple(np.round(pts[i]).astype(int))
-                p1 = tuple(np.round(pts[(i + 1) % n]).astype(int))
-                cv2.line(img, p0, p1, border_col, 3, cv2.LINE_AA)
+
+        if self.theme == "dark_realistic":
+            # Dark-green lab turf / floor surround (outside neutral LAB A/B so asphalt segments cleanly)
+            img[:] = (26, 94, 30)
+            for gx in range(0, w, 120):
+                cv2.line(img, (gx, 0), (gx, h - 1), (20, 78, 24), 2)
+            for gy in range(0, h, 120):
+                cv2.line(img, (0, gy), (w - 1, gy), (20, 78, 24), 2)
+
+            # Alternating red/white border curbs along outer & inner edges of the asphalt band
+            curb_thick = 5
+            curb_pitch = 0.050 * self.px_per_meter
+            curb_off = half_w + 2.0
+            left_curb = np.round(pts - normals * curb_off).astype(np.int32)
+            right_curb = np.round(pts + normals * curb_off).astype(np.int32)
+            for i in range(n):
+                j = (i + 1) % n
+                is_red = (int(cum_px[i] / curb_pitch) % 2) == 0
+                curb_col = (28, 32, 196) if is_red else (232, 232, 232)
+                cv2.line(img, tuple(left_curb[i]), tuple(left_curb[j]), curb_col, curb_thick, cv2.LINE_AA)
+                cv2.line(img, tuple(right_curb[i]), tuple(right_curb[j]), curb_col, curb_thick, cv2.LINE_AA)
+
+            # Dark charcoal-blue asphalt road surface (BGR=(62, 54, 48) -> LAB L~59 < 95, neutral A/B)
+            cv2.polylines(img, [pts.astype(np.int32)], True, (62, 54, 48), self.road_width_px, cv2.LINE_AA)
+
+            # Crisp white dashed centerline (4px thickness so dashes survive BEV morph-open cleanly)
+            dash_col = (245, 245, 245)
+            for i in range(n):
+                if (cum_px[i] % pitch_px) < dash_len_px:
+                    p0 = tuple(np.round(pts[i]).astype(int))
+                    p1 = tuple(np.round(pts[(i + 1) % n]).astype(int))
+                    cv2.line(img, p0, p1, dash_col, 4, cv2.LINE_AA)
+        else:
+            if self.theme == "pink_realistic":
+                # Textured warm wood-grain table outside the pink mat (BGR ~ (78, 102, 124), LAB A~132, B~141)
+                base_wood = np.array([76, 101, 124], dtype=np.float32)
+                xs = np.arange(w, dtype=np.float32)[None, :]
+                ys = np.arange(h, dtype=np.float32)[:, None]
+                grain = 9.0 * np.sin(xs * 0.08 + 2.0 * np.sin(ys * 0.015)) + 5.0 * np.sin(xs * 0.23)
+                plank = ((xs.astype(np.int32) % 140) < 3).astype(np.float32) * (-18.0)
+                wood = np.clip(base_wood[None, None, :] + (grain + plank)[:, :, None], 0, 255).astype(np.uint8)
+                img[:] = wood
+
+                # Subtle drop shadow around mat edge
+                cv2.rectangle(img, (mx0 - 6, my0 - 6), (mx1 + 6, my1 + 6), (52, 70, 88), -1)
+                # Pink vinyl mat surface (BGR=(148, 88, 186) -> LAB L~124, A~165, B~114)
+                cv2.rectangle(img, (mx0, my0), (mx1, my1), (148, 88, 186), -1)
+            else:
+                # Medium-dark lab tile floor outside the white Bristol paper
+                img[:] = (92, 98, 95)
+                for gx in range(0, w, 120):
+                    cv2.line(img, (gx, 0), (gx, h - 1), (74, 80, 78), 2)
+                for gy in range(0, h, 120):
+                    cv2.line(img, (0, gy), (w - 1, gy), (74, 80, 78), 2)
+                # Subtle edge shadow + crisp white Bristol paper mat
+                cv2.rectangle(img, (mx0 - 6, my0 - 6), (mx1 + 6, my1 + 6), (62, 66, 65), -1)
+                cv2.rectangle(img, (mx0, my0), (mx1, my1), (196, 188, 184), -1)
+
+            # Draw crisp black outer/inner track borders & black dashed centerline
+            border_col = (20, 16, 24) if self.theme == "pink_realistic" else (18, 18, 20)
+            # Physical Sharpie/tape thickness: ~4mm border (2px @ 500px/m), ~6mm dashes (3px @ 500px/m)
+            cv2.polylines(img, [left_edge], True, border_col, 2, cv2.LINE_AA)
+            cv2.polylines(img, [right_edge], True, border_col, 2, cv2.LINE_AA)
+
+            # Centerline dashes: physical dash ~3.0 cm, gap ~4.0 cm -> 7.0 cm pitch (~35 px @ 500 px/m)
+            for i in range(n):
+                if (cum_px[i] % pitch_px) < dash_len_px:
+                    p0 = tuple(np.round(pts[i]).astype(int))
+                    p1 = tuple(np.round(pts[(i + 1) % n]).astype(int))
+                    cv2.line(img, p0, p1, border_col, 3, cv2.LINE_AA)
 
         if self.lighting == "uneven":
             img = self._apply_uneven_world_lighting(img)
@@ -542,7 +578,12 @@ class RealisticTrackEnvironment:
         self.last_fault_flags["pitch_deg"] = pitch_deg
 
         H = self._ground_to_fpv_homography(x, y, theta, pitch_deg=pitch_deg)
-        border_bgr = (76, 101, 124) if self.theme == "pink_realistic" else (92, 98, 95)
+        if self.theme == "pink_realistic":
+            border_bgr = (76, 101, 124)
+        elif self.theme == "dark_realistic":
+            border_bgr = (26, 94, 30)
+        else:
+            border_bgr = (92, 98, 95)
         fpv = cv2.warpPerspective(
             self.map_img,
             H,

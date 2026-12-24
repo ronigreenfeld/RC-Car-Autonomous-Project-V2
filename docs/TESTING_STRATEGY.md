@@ -48,7 +48,43 @@ Every vision or control change must keep **all 5 realistic configurations at `0`
 
 ---
 
-## 4. Tier 3 — Offline Recorded-Video Regression
+## 4. Closed-Loop Tuning & Benchmark Methodology
+
+Rather than ad-hoc parameter tweaking on the floor, every perception or control change follows a disciplined **5-step closed-loop iteration cycle** with strict rollback on any regression:
+
+1. **Physical Calibration (`calibrate.py` -> `car_calibration.json`):** Measure per-car servo trim, slow kinematic turning radii (`R_right`, `R_left`), full-lock stall floor (`live_corner_floor`), and A4 IPM geometry before tuning control logic.
+2. **Tier 1 — Fast Deterministic Unit & API Gate (`tests/test_system.py`):** Verify all `94/94` unit/integration tests pass (`~12 s`, isolated from local `car_calibration.json`).
+3. **Tier 2 — 60s Realistic Simulator Matrix (`run_sim.py`, `seed=42`):** Run headless `60 s` benchmarks across all 3 polarities + `combined_stress` (`200 ms` FIFO); require `0` off-track frames and `0.00% TRACK LOST`.
+4. **Tier 3 — Offline A/B Golden-Video Replay:** Replay candidate changes against archived real FPV recordings (`raw.mp4` + `telemetry.csv`) to verify straight-line smoothness (`Str |ΔW|`), mode stability, and zero regressions before touching hardware.
+5. **Live Floor Verification & Rollback Discipline:** Run on the physical track with `telemetry.csv` + synchronized overhead video; if live closed-loop behavior regresses (e.g., `PreCornerCoastBrake` stiction stalls or reduced `kd_cte` oscillation), immediately revert to the last golden checkpoint.
+
+---
+
+## 5. Quantitative Benchmark KPIs & Verified Results
+
+### Target KPIs
+- **Tier 2 Simulator Safety:** `0` off-track frames and `0.00% TRACK LOST` across all 5 `60 s` realistic scenarios (`seed=42`, `200 ms` FIFO).
+- **Real-Time CPU Budget:** `< 10 ms/frame` average vision/control time (`> 100 FPS` headroom for a `25 Hz` RTSP stream).
+- **Steering Smoothness & Polarity Safety:** Low straightaway jitter (`Str |ΔW| < 1.5%` in sim), zero false polarity flips on off-mat frames (`wood` / `gray floor`).
+
+### Verified 5-Scenario 60s Realistic Simulator Results (`seed=42`, `run_sim.py` defaults `CAP 16.0% / FLR 14.5%`)
+
+| Track | Direction | Profile | Detected Polarity | Laps | Off-Track (ev / f) | `TRACK LOST %` (f) | `Str \|ΔW\|` | Status |
+| :--- | :---: | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| `pink_realistic` | `CW` | clean | `black_on_pink` | `3` | `0 (0f)` | `0.00% (0f)` | `0.92` | **PASS** |
+| `pink_realistic` | `CW` | `combined_stress` (`uneven` + `--faults`) | `black_on_pink` | `2` | `0 (0f)` | `0.00% (0f)` | `1.16` | **PASS** |
+| `white_realistic` | `CW` | clean | `black_on_white` | `2` | `0 (0f)` | `0.00% (0f)` | `0.87` | **PASS** |
+| `dark_realistic` | `CW` | clean | `white_on_dark` | `3` | `0 (0f)` | `0.00% (0f)` | `0.88` | **PASS** |
+| `dark_realistic` | `CCW` | clean | `white_on_dark` | `3` | `0 (0f)` | `0.00% (0f)` | `1.14` | **PASS** |
+
+### Offline A/B Ablation Highlights (Real FPV Recordings)
+- **EMA vs. 2D Kalman Filter:** Keeping lightweight EMA reduced straight-line steering jitter (`Str |ΔW|`) by `12%–20%` across `4/4` real recordings compared to a 2D Kalman filter.
+- **Adaptive `LapVar` Blur Gate:** Reduced blur-induced steering spikes by `~11.7%` on motion-blurred frames while keeping sharp frames `100%` unchanged.
+- **Per-Frame `L ↔ R` Border Swap Lock:** Reduced left/right border identity swaps by `63%–80%` across tight turns and parallel-lane transitions.
+
+---
+
+## 6. Tier 3 — Offline Recorded-Video Regression
 
 Validate any live-profile change against recorded FPV runs before putting the physical car on the floor:
 
@@ -56,7 +92,9 @@ Validate any live-profile change against recorded FPV runs before putting the ph
 python run_video.py --video data\original.mp4
 ```
 
-Key checks on real recordings (e.g., `data/milestone_run28/`):
+*(Note: `data/original.mp4` and `data/milestone_run28/` are local gitignored recordings kept off GitHub for repository size; compressed GitHub-tracked 60 s demo clips live under `docs/media/`.)*
+
+Key checks on real recordings:
 - Zero false polarity flips on off-surface frames (`wood` / `gray floor`).
 - Zero glare-induced fake border dashes or backward-chaining steering reversals.
 - Clean straight-line smoothness (`mean |dw|`) without Virtual Bumper chatter.

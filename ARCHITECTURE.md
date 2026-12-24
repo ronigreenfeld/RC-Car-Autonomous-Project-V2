@@ -80,6 +80,11 @@ flowchart TD
    - Evaluates forward offset across a `>= 40 px` vertical span (`max(y_far, y_far_min) <= 0.42 * bh`, relaxing to `0.48 * bh` when all 4 straightness gates pass), locks `min_speed` when crooked (`|wheel - 50| > 15%`) or in Bend Guard (`guard_alpha >= 0.5`), and modulates speed from curvature and steering angle.
    - In live mode (`src/app.py`), maps normalized speed onto `[corner_floor, LIVE_SPEED_CAP]` (default `14.8% (0x93)–17.0%`, adjustable live via dashboard sliders), except `TRACK LOST` which unconditionally outputs `0.0%`. Includes a `4-frame Same-Side Sharp-Turn Memory` for Wall-Hold arming and an optional `PreCornerCoastBrake` (disabled by default, `0` frames).
 
+### Key Design Decisions & Empirical Trade-Offs
+- **Classic CV (IPM + CIELAB + Pure Pursuit) vs. End-to-End Deep Learning:** Runs in `~4–7 ms/frame` on CPU only (`>140 FPS` capacity), requires zero per-track dataset labeling or retraining, provides deterministic frame-level debuggability via overlay HUD/telemetry, and generalizes automatically across all 3 track polarities (`black_on_pink`, `black_on_white`, `white_on_dark`).
+- **EMA Smoothing vs. 2D Kalman Filter (A/B Verified):** Controlled offline A/B replay across 4 real FPV recordings showed that replacing lightweight EMA with a 2D Kalman filter increased straight-line steering jitter (`Str |ΔW|`) by `12%–20%` (`4/4` videos); it was therefore rejected in favor of simple asymmetric EMA (KISS).
+- **Glare-Immune Morphology & Blur Gate:** `7×7` elliptical closing is strictly isolated to connected-component border-vs-dash classification so un-closed dash centroids and border edges remain geometrically sharp, while the adaptive `LapVar` Blur Gate scales down `D-term` derivative noise only on blurred frames (leaving sharp frames `100%` unchanged).
+
 ---
 
 ## 3. Unified Wall-Hold & `TRACK LOST` Safety State Machine
@@ -103,10 +108,10 @@ stateDiagram-v2
 
 ## 4. Live Configuration Parameters (`VisionConfig.for_live_camera()`)
 
-| Parameter | Live Default (`for_live_camera()`) | Base `VisionConfig()` | Purpose |
+| Parameter | Live Default (`for_live_camera()`) | Base `VisionConfig()` (internal fallback) | Purpose |
 | :--- | :---: | :---: | :--- |
 | `bev_width × bev_height` | `400 × 251` | `320 × 240` | Expanded metric BEV (`k = 1.25`, `y_bot = 0.96`) |
-| `ipm_top_y / bot_y` | `0.60 / 0.96` | `0.58 / 0.90` | Live camera horizon vs. simulator horizon |
+| `ipm_top_y / bot_y` | `0.60 / 0.96` | `0.58 / 0.90` | Live camera horizon vs. base fallback horizon |
 | `ipm_top_cx / bot_cx` | `0.5137 / 0.4755` | `0.50 / 0.50` | A4-calibrated camera yaw alignment |
 | `bev_px_to_meters` | `1 / 880` | `1 / 320` | Isotropic metric BEV scale |
 | `wheelbase_m` | `0.040 m` | `0.100 m` | Rear-to-front axle distance |

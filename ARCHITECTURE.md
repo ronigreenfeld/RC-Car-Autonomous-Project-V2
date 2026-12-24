@@ -59,6 +59,9 @@ flowchart TD
     S1 --> S2 --> S3 --> S4 --> S5 --> S6
 ```
 
+![Six-Stage Vision & Control Pipeline](docs/media/pipeline_stages.png)
+*Real onboard FPV frame (`640×360`) transformed into the calibrated `400×251` metric Bird's-Eye View (road corridor, walls, dashes, and fitted trajectory) and projected back as the final Pure Pursuit control HUD.*
+
 ### Stage-by-Stage Summary
 1. **Expanded Metric BEV (`process_frame()` IPM warp):**
    - Projects `640×360` FPV frames onto a calibrated `400×251` Bird's-Eye View (`k = 1.25` horizontal FOV expansion, `y_bot = 0.96` bottom extension, isotropic `1/880 m/px`) preserving the A4-calibrated `3.91×` perspective ratio.

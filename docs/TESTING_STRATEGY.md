@@ -82,6 +82,16 @@ Rather than ad-hoc parameter tweaking on the floor, every perception or control 
 - **Adaptive `LapVar` Blur Gate:** Reduced blur-induced steering spikes by `~11.7%` on motion-blurred frames while keeping sharp frames `100%` unchanged.
 - **Per-Frame `L ↔ R` Border Swap Lock:** Reduced left/right border identity swaps by `63%–80%` across tight turns and parallel-lane transitions.
 
+### Tier 3 — Verified Live Physical Track Milestones (Golden Regression Suite)
+
+| Milestone Run | Settings | Verified Result |
+| :--- | :--- | :--- |
+| **`run_45`** (`8`-lap endurance) | `CAP 16%`, `FLR 14.5%` | `~8` consecutive autonomous laps (`~3.0 laps/min`), synchronized overhead + FPV |
+| **`run61`** (`60.7 s` benchmark) | `CAP 16%`, `FLR 14.5%` | `3` clean laps in `60.7 s`, **`0.00% TRACK LOST`** |
+| **`run_flr148_3p8laps_0lost`** | `CAP 18%`, `FLR 14.8% (0x93)` | `~3.8` laps/min, **`0.00% TRACK LOST`**, verified with overhead video |
+| **`ref29`** (baseline reference) | `CAP 16%`, `FLR 14.5%` | Smooth closed-loop tracking, **`0.00% TRACK LOST`** |
+| **`run68` / `run69`** (off-mat safety) | Live pink polarity lock | Immediate **`TRACK LOST` (`0.0%` throttle)** verified upon exiting onto bright gray lab floor |
+
 ---
 
 ## 6. Tier 3 — Offline Recorded-Video Regression

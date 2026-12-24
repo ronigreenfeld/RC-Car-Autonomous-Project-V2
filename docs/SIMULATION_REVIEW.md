@@ -37,6 +37,9 @@ flowchart LR
     VEH -->|Pose x,y,θ| ENV
 ```
 
+![Unified Realistic Simulator Tracks & Stress Profile](media/sim_tracks_comparison.png)
+*Identical curved-bend pose across all three controlled A/B polarities (`pink_realistic`, `white_realistic`, `dark_realistic`) plus calibrated `uneven` lighting & deterministic `--faults` (`seed=42`).*
+
 ### Key Realistic Fidelity Features
 1. **Unified Controlled A/B Track Geometry (`[1] pink_realistic`, `[2] white_realistic`, `[3] dark_realistic`):**
    - All three tracks share the **exact same C-shaped centerline, lane width (`17.2 cm`), tight 180° U-turns (`R = 0.20 m`), and adjacent parallel return-lane spacing** so neighboring lanes genuinely enter the camera FOV and BEV during turns.

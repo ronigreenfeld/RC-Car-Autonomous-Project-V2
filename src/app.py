@@ -18,6 +18,7 @@ Architecture (Decoupled Producer-Consumer + Async Disk Writer):
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import csv
 import glob
 import io
@@ -32,7 +33,7 @@ from typing import AsyncGenerator, Optional
 import zipfile
 
 import cv2
-from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
 import numpy as np
 from pydantic import BaseModel
@@ -113,6 +114,7 @@ def _wait_next_jpeg(last_seq: int, timeout_s: float = 0.25) -> tuple[int, Option
 _state_lock = threading.Lock()
 _manual_dispatch_lock = threading.Lock()
 _stop_event = threading.Event()
+_shutdown_event = threading.Event()
 _worker_thread: Optional[threading.Thread] = None
 _raw_copy_thread: Optional[threading.Thread] = None
 _active_car: Optional[CarController] = None
@@ -931,7 +933,28 @@ def run_simulation_loop() -> None:
             _state["paused"] = False
 
 
-app = FastAPI(title="Autonomous RC Control — KISS Dashboard", version="1.3.0")
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    """Guarantee hardware E-STOP, FFmpeg/VideoWriter flush, and MJPEG wake on server shutdown."""
+    _shutdown_event.clear()
+    try:
+        yield
+    finally:
+        _shutdown_event.set()
+        with _jpeg_cond:
+            _jpeg_cond.notify_all()
+        try:
+            await api_emergency_stop()
+        except Exception:
+            pass
+        await asyncio.to_thread(_wait_raw_copy, 5.0)
+
+
+app = FastAPI(
+    title="Autonomous RC Control — KISS Dashboard",
+    version="1.3.0",
+    lifespan=_lifespan,
+)
 
 
 DASHBOARD_HTML = """<!DOCTYPE html>
@@ -2311,12 +2334,16 @@ async def index() -> HTMLResponse:
 
 
 @app.get("/video_feed")
-async def video_feed() -> StreamingResponse:
+async def video_feed(request: Request) -> StreamingResponse:
     """Event-driven MJPEG Consumer streaming each new `latest_jpeg_frame` immediately."""
     async def frame_generator() -> AsyncGenerator[bytes, None]:
         last_seq = -1
-        while True:
-            seq, frame_bytes = await asyncio.to_thread(_wait_next_jpeg, last_seq, 0.25)
+        while not _shutdown_event.is_set():
+            if await request.is_disconnected():
+                break
+            seq, frame_bytes = await asyncio.to_thread(_wait_next_jpeg, last_seq, 0.5)
+            if _shutdown_event.is_set() or await request.is_disconnected():
+                break
             if frame_bytes is not None:
                 last_seq = seq
                 yield (

@@ -39,6 +39,8 @@ flowchart LR
 
 ## Quick Start
 
+**Prerequisites:** Python 3.10+ (pure Python dependencies). FFmpeg on PATH is only needed for low-latency live RTSP streaming from the physical RC car—not for the simulator, offline video replay, or unit tests.
+
 ```powershell
 # 1. Install dependencies (pure Python — no GPU or Unity/Unreal binaries)
 pip install -r requirements.txt
@@ -46,8 +48,10 @@ pip install -r requirements.txt
 # 2. Launch the Web Dashboard (open http://localhost:8000 in your browser)
 python -m uvicorn src.app:app --host 0.0.0.0 --port 8000
 
-# 3. Run the Realistic Simulator (tracks: pink_realistic | white_realistic | dark_realistic)
-python run_sim.py --track pink_realistic --direction cw --lighting uneven --faults --seed 42
+# 3. Run the Realistic Simulator (default: pink_realistic; press [1]/[2]/[3] to switch pink/white/dark)
+python run_sim.py
+# Optional lighting & vision-fault stress test:
+# python run_sim.py --track pink_realistic --direction cw --lighting uneven --faults --seed 42
 
 # 4. Calibrate a physical car (4 guided steps; add --dry-run to preview offline)
 python calibrate.py

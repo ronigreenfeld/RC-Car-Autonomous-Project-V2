@@ -232,15 +232,17 @@ def _render_referee_overlay(
             cv2.polylines(out, [poly], isClosed=True, color=(0, 220, 255), thickness=2, lineType=cv2.LINE_AA)
         return out
 
-    # Top-down view overlays
+    # Top-down view overlays (use RETR_CCOMP so BOTH outer border AND inner island hole are drawn!)
     if track_mask is not None and track_mask.shape[:2] == (h, w):
         tint = np.zeros_like(out)
         tint[track_mask > 0] = (60, 190, 70)
         cv2.addWeighted(tint, 0.16, out, 1.0, 0, out)
+        t_contours, _ = cv2.findContours(track_mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(out, t_contours, -1, (70, 230, 120), 1, cv2.LINE_AA)
 
     if legal_mask is not None and legal_mask.shape[:2] == (h, w):
-        contours, _ = cv2.findContours(legal_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        cv2.drawContours(out, contours, -1, (80, 220, 160), 1, cv2.LINE_AA)
+        contours, _ = cv2.findContours(legal_mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(out, contours, -1, (60, 220, 235), 1, cv2.LINE_AA)
 
     # Subtle derived centerline loop guide (cyan dotted polyline) + optional drive direction arrows
     if centerline_waypoints and len(centerline_waypoints) >= 12:

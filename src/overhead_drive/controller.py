@@ -73,6 +73,7 @@ class OverheadPurePursuitController:
         self._path_pts: np.ndarray = np.zeros((0, 2), dtype=np.float64)
         self._path_tangents: np.ndarray = np.zeros((0, 2), dtype=np.float64)
         self._path_curvatures: np.ndarray = np.zeros((0,), dtype=np.float64)
+        self._path_signed_curvatures: np.ndarray = np.zeros((0,), dtype=np.float64)
         self._path_cum_s: np.ndarray = np.zeros((0,), dtype=np.float64)
         self._path_total_len: float = 0.0
         self._path_sig: Optional[tuple[int, str, float, float]] = None
@@ -249,19 +250,22 @@ class OverheadPurePursuitController:
         norms = np.linalg.norm(diff, axis=1, keepdims=True)
         tangents = diff / np.maximum(norms, 1e-6)
 
-        # Local unsigned curvature |dtheta / ds| over +/- 5 waypoint window
+        # Local signed & unsigned curvature dtheta / ds over +/- 5 waypoint window
+        # (in Y-down coords: > 0 = turning right/CW, < 0 = turning left/CCW)
         k_win = max(3, min(6, n // 15))
         t_prev = np.roll(tangents, k_win, axis=0)
         t_next = np.roll(tangents, -k_win, axis=0)
         cross = t_prev[:, 0] * t_next[:, 1] - t_prev[:, 1] * t_next[:, 0]
         dot = np.clip(t_prev[:, 0] * t_next[:, 0] + t_prev[:, 1] * t_next[:, 1], -1.0, 1.0)
-        dtheta = np.abs(np.arctan2(cross, dot))
+        signed_dtheta = np.arctan2(cross, dot)
         ds = np.maximum(2.0 * k_win * (total_len / max(1, n)), 1e-3)
-        curvatures = dtheta / ds
+        signed_curvatures = signed_dtheta / ds
+        curvatures = np.abs(signed_curvatures)
 
         self._path_pts = pts
         self._path_tangents = tangents
         self._path_curvatures = curvatures
+        self._path_signed_curvatures = signed_curvatures
         self._path_cum_s = cum_s
         self._path_total_len = total_len
         self._path_sig = sig
@@ -529,6 +533,7 @@ class OverheadPurePursuitController:
         kappa_ahead = self._max_curvature_ahead(idx_near, self.cfg.lookahead_px * 1.75)
 
         # Curvature-aware lookahead shortening to prevent inner-border chord-cutting
+        # Live mode keeps a calmer lookahead (10.0 vs 18.0 in sim) for smooth steering without zigzag.
         kappa_scale = 10.0 if self.cfg.live_mode else 18.0
         l_eff = float(
             np.clip(

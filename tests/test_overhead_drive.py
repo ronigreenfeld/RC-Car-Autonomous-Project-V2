@@ -1751,6 +1751,76 @@ class TestOverheadAutonomousDriving(unittest.TestCase):
             svc.disconnect()
             auth.force_release_all()
 
+    # ------------------------------------------------------------------
+    # D31: Inner Island Border Rendering, Inner Off-Track Foul & Anti-Chord-Cutting
+    # ------------------------------------------------------------------
+    def test_d31_inner_island_border_foul_and_anti_chord_cutting(self) -> None:
+        from src.referee.calibration import build_legal_mask
+        from src.referee.detector_tracker import compute_off_track_pct
+        from src.referee.race_engine import RaceEngine
+        from src.referee.types import RefereeConfig
+        from src.referee.worker import _render_referee_overlay
+
+        # 1. Build ring track_mask with a clear inner island hole at (320, 180)
+        track_mask = np.zeros((360, 640), dtype=np.uint8)
+        cv2.ellipse(track_mask, (320, 180), (200, 110), 0, 0, 360, 255, 42)
+        legal_mask = build_legal_mask(track_mask, parallax_margin_px=8)
+
+        # Car centered inside the inner island (320, 180) MUST be >= 80% off-track!
+        off_pct = compute_off_track_pct(
+            cx=320.0,
+            cy=180.0,
+            heading_rad=0.0,
+            has_heading=True,
+            legal_mask=legal_mask,
+            car_length_px=34.0,
+            car_width_px=18.0,
+        )
+        self.assertGreaterEqual(off_pct, 0.80, f"Car inside inner island must count as off-track, got {off_pct:.2f}")
+
+        # _render_referee_overlay must draw the inner legal_mask border contour around the inner island
+        base = np.full((360, 640, 3), (40, 40, 40), dtype=np.uint8)
+        cfg = RefereeConfig(participant_mode="solo")
+        ov = _render_referee_overlay(
+            frame_bgr=base,
+            view_mode="topdown",
+            corners_src=[],
+            track_mask=track_mask,
+            legal_mask=legal_mask,
+            sector_gates=[],
+            shared_finish=None,
+            car_colors={},
+            detections={},
+            telemetry={},
+            engine=RaceEngine(cfg),
+            cfg=cfg,
+        )
+        # Inner legal boundary around (320, 180) sits at y ~ 180 - (110 - 21 - 8) = 99..110;
+        # verify bright cyan/yellow legal contour pixels exist inside the inner ring region!
+        inner_slice = ov[90:120, 315:325]
+        contour_px = int(((inner_slice[:, :, 1] > 180) & (inner_slice[:, :, 2] > 180)).sum())
+        self.assertGreater(contour_px, 3, "Inner island legal_mask contour was not drawn on overlay")
+
+        # 2. Verify live mode retains smooth lookahead floor (>= 50 px) on a tight CW circle
+        r_circle = 55.0
+        cl = _make_circle_waypoints(320.0, 180.0, r_circle, n=120, cw=True)
+        ctrl = OverheadPurePursuitController(
+            OverheadDriveConfig(
+                live_mode=True,
+                direction="cw",
+                wheelbase_px=20.0,
+                lookahead_px=75.0,
+                min_lookahead_px=50.0,
+                steering_gain=0.65,
+                latency_comp_s=0.0,
+            )
+        )
+        ws0 = _make_world_state(cl, 320.0, 180.0 - r_circle, frame_id=1, ts=1.0, axis_angle_rad=0.0)
+        self.assertTrue(ctrl.start(ws0)[0])
+        out = ctrl.step(_make_world_state(cl, 322.0, 180.0 - r_circle, frame_id=2, ts=1.05, vx=40.0, vy=0.0), now_s=1.05)
+        self.assertIsNotNone(out.lookahead_point)
+        self.assertGreaterEqual(out.l_eff, 50.0)
+
 
 if __name__ == "__main__":
     unittest.main()

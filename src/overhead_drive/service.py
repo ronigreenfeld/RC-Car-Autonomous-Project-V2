@@ -147,7 +147,7 @@ def render_sim_drive_overlay(
         tint = np.zeros_like(img)
         tint[track_mask > 0] = (55, 175, 70)
         cv2.addWeighted(tint, 0.14, img, 1.0, 0, img)
-        contours, _ = cv2.findContours(track_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        contours, _ = cv2.findContours(track_mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
         cv2.drawContours(img, contours, -1, (70, 215, 150), 1, cv2.LINE_AA)
 
     if world_state is not None and world_state.track.has_centerline:

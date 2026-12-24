@@ -57,6 +57,8 @@ class RCVehicle:
 
     def update(self, wheel_pct: float, speed_pct: float, dt: float) -> None:
         """Advance vehicle state by dt seconds given normalized [0..100] commands."""
+        if not math.isfinite(dt) or dt <= 0.0:
+            return
         noise = (
             float(self._rng.normal(0.0, self.cfg.steer_noise_std_pct))
             if self.cfg.steer_noise_std_pct > 0.0
@@ -147,7 +149,7 @@ class TrackEnvironment:
 
         Topology matches the physical lab mat: outer loop with folded inner
         S-curves and hairpins. Minimum arc radius is 160 px (>= 85 px) so the
-        kinematic bicycle (max steer 30 deg) can physically clear every turn.
+        kinematic bicycle (max steer 19 deg) can physically clear every turn.
         """
         segments: list[np.ndarray] = []
 

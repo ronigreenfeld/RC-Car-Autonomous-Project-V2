@@ -21,7 +21,7 @@ Autonomous closed-loop runs on the physical pink vinyl race track (`CAP 16%`, `l
 
 ---
 
-## Key Verified Capabilities (`86/86` Tests Passing)
+## Key Verified Capabilities (`98/98` Tests Passing)
 
 * **Illumination-Adaptive Metric BEV Vision (`src/vision_core.py`):**
   * `400×251` metric BEV (`k = 1.25`, `y_bot = 0.96`, `1/880 m/px`) with eroded `valid_bev_mask`.
@@ -30,12 +30,12 @@ Autonomous closed-loop runs on the physical pink vinyl race track (`CAP 16%`, `l
   * Geometry & noise guards: `7×7` glare-crack closing, calibrated `min_half_w` (`47.12 px` live) + `_lane_half_width_ema` outlier rejection (`<= 1.25×`) and `[0.75, 1.15]×` clamping, per-frame `L ↔ R` border swap lock, `V3` dash-anchor rule for dual-edge `d == 0` corridors, `3-clique` sign rejection, forward-only wall-bounded dash chaining, and adaptive `LapVar` Blur Gate.
 * **Latency-Aware 3-Layer Control & State Hygiene (`src/vision_core.py`):**
   * Asymmetric rear-axle Pure Pursuit (`R_right = 0.125 m`, `R_left = 0.180 m`, `steer_gain = 1.25`, $C^1$ `alpha = 3.0`, localized $C^1$ center-softening `c = 0.70` for `|u| < 0.35`), cliff-free smooth straightaway `la_ratio` (`>= 0.45`, `alpha_up = 0.30`), blur-damped `D-term` (`kd_cte = 6.5`, `±14%`), and Return-Aware Virtual Bumper (`±18%`, smoothly suppressed when returning toward center).
-  * Directional Heading-Invariant **Bend Guard** (`d >= 3`) clamping `eff_tx` onto the bend side, zeroing opposing bumper/`D-term`, and locking corner floor before sharp turns.
-  * Full state reset (`_smooth_poly`, `_smooth_target_x`, `_smooth_d_cte`) on every `HOLD`/`LOST -> PP` exit, plus `40 px`-span forward-horizon speed planner with crooked-car floor gate (`|W - 50| > 15%`).
+  * Continuous $C^0$ Heading-Invariant **Bend Guard** (`d >= 3`, `guard_alpha` over `30..52 px`) smoothly blending lookahead, attenuating opposing bumper/`D-term`, and locking corner floor before sharp turns.
+  * Full state reset (`_smooth_poly`, `_smooth_target_x`, `_smooth_d_cte`) on every `HOLD`/`LOST -> PP` exit, `4-frame Same-Side Sharp-Turn Memory` for Wall-Hold arming, plus `40 px`-span forward-horizon speed planner (`0.42 * bh` default, gated `0.48 * bh` on verified straights) with crooked-car floor gate (`|W - 50| > 15%`).
   * Unified Wall-Hold (`|lastW - 50| >= 25%`, `38.0°` slope guard with `h <= 19` cap, `H6` `d == 2` reversal guard, `3`-frame `walls_px < 800` debounce on `40f -> 20f` cap) + Frame-1 `TRACK LOST` (`0.0%` throttle).
-* **Hardware Safety & 3-Tab Web Dashboard (`src/hardware/`, `src/app.py`, `calibrate.py`):**
+* **Hardware Safety & Web Dashboard (`src/hardware/`, `src/app.py`, `calibrate.py`):**
   * Thread-safe `40 Hz` UDP `CarController` with atomic `_estop_latched`, `0.5 s` command-age watchdog + `touch_watchdog()` keepalive, NaN/Inf clamping, and consecutive `OSError` neutral reset.
-  * Low-latency FFmpeg RTSP `VideoStream`, live `Ctrl Hz | Cam Hz | dt_ms` dashboard badge, 4-module `calibrate.py` -> gitignored `car_calibration.json`, and downloadable run artifacts (`raw.mp4`, `overlay.mp4`, `telemetry.csv`, `rc_run_artifacts.zip`).
+  * Low-latency FFmpeg RTSP `VideoStream`, live `Ctrl Hz | Cam Hz | dt_ms` dashboard badge, live `CAP %` (default `17%`) and `Flr %` (default `14.8% (0x93)`) sliders with hardware PWM hex display, 4-module `calibrate.py` -> gitignored `car_calibration.json`, and downloadable run artifacts (`raw.mp4`, `overlay.mp4`, `telemetry.csv`, `rc_run_artifacts.zip`).
 * **Sim-to-Real Stress Simulator (`src/realistic_sim.py`, `run_sim.py`):**
   * `pink_realistic` & `white_realistic` (`CW`/`CCW`, `200 ms` 5-frame FIFO latency, asymmetric kinematics) with calibrated `--lighting {normal,dim,uneven}` and deterministic `--faults` (`GaussianBlur` bursts, border flicker, top-edge 2-blob noise, `±1.0°` optical pitch jitter).
 
@@ -59,7 +59,7 @@ python run_sim.py --realistic --track pink_realistic --direction cw --lighting u
 # 4. Calibrate a physical car (Modules 1-4; add --dry-run to test offline)
 python calibrate.py
 
-# 5. Run the full automated unit & integration test suite (86 tests)
+# 5. Run the full automated unit & integration test suite (98 tests)
 python -m unittest tests/test_system.py -v
 ```
 
@@ -89,7 +89,7 @@ python -m unittest tests/test_system.py -v
 │   ├── app.py                 # FastAPI + MJPEG 3-tab Web Dashboard
 │   └── hardware/              # car_config.py, calibration.py, car_control.py, video_stream.py
 ├── tests/
-│   └── test_system.py         # 86 automated unit & FastAPI integration tests
+│   └── test_system.py         # 98 automated unit & FastAPI integration tests
 ├── data/                      # Local recordings, Golden Suite & reports (gitignored)
 └── runs/                      # Generated raw.mp4, overlay.mp4, telemetry.csv (gitignored)
 ```

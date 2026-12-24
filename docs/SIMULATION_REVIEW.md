@@ -6,7 +6,7 @@ This document summarizes the two simulation tiers in the repository: the **Legac
 
 ## 1. Legacy Kinematic Simulator (`src/simulator.py`)
 
-Provides three fast, deterministic C2-smoothed closed-loop tracks with a symmetric Ackermann bicycle model (`RCVehicle`), `0 ms` latency, and the default `VisionConfig()` (`320×220` BEV, `0.44` horizon):
+Provides three fast, deterministic C2-smoothed closed-loop tracks with a symmetric Ackermann bicycle model (`RCVehicle`), `0 ms` latency, and the default `VisionConfig()` (`320×240` BEV, `0.58` horizon):
 
 | Key | Track ID | Surface / Polarity | Layout Highlights |
 | :---: | :--- | :--- | :--- |
@@ -25,7 +25,7 @@ Built directly from real FPV and overhead recordings to reproduce physical live-
 ```mermaid
 flowchart LR
     ENV["Realistic Track Renderer<br/>pink_realistic / white_realistic<br/>(640×360 FPV + Room Horizon)"] -->|Frame t| FIFO["200 ms FIFO Delay<br/>(5 frames @ 25 FPS)"]
-    FIFO -->|Delayed Frame t-5| VC["VisionConfig.for_live_camera()<br/>AutonomousVisionController"]
+    FIFO -->|Delayed Frame t-5| VC["VisionConfig.for_live_camera()<br/>LaneController"]
     VC -->|wheel%, speed%| VEH["RealisticVehicle<br/>25 cm R / 36 cm L, Slew 0.20s, Inertia"]
     VEH -->|Pose x,y,θ| ENV
 ```

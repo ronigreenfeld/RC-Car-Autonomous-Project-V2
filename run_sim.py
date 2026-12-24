@@ -126,7 +126,7 @@ def _create_sim_session(
         "dt": dt,
         "env": env_r,
         "track_label": label,
-        "car": RealisticVehicle(x=sx, y=sy, theta=stheta, v=0.0, config=veh_cfg),
+        "car": RealisticVehicle(x=sx, y=sy, theta=stheta, v=0.0, config=veh_cfg, seed=seed),
         "controller": LaneController(vcfg),
         "cmd_queue": LatencyQueue(delay_frames),
         "corner_floor": corner_floor,
@@ -525,7 +525,7 @@ def run_realistic_simulation(
         seed=seed,
     )
     sx, sy, stheta = env.spawn_pose()
-    car = RealisticVehicle(x=sx, y=sy, theta=stheta, v=0.0, config=veh_cfg)
+    car = RealisticVehicle(x=sx, y=sy, theta=stheta, v=0.0, config=veh_cfg, seed=seed)
     controller = LaneController(vcfg)
     cmd_queue: LatencyQueue[tuple[float, float]] = LatencyQueue(delay_frames)
 

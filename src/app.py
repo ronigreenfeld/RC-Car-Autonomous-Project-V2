@@ -8,7 +8,7 @@ Architecture (Decoupled Producer-Consumer + Async Disk Writer):
 1. Producer: Dedicated daemon threading.Thread running `run_simulation_loop()`
    for Simulator (5 tracks: 3 legacy + 2 realistic), Recorded Video, or Live WiFi
    FPV RC Car (Manual with Watchdog + optional Real-Time Vision Overlay, or
-   Autonomous with adjustable Speed Cap, default 16%, max 40%).
+   Autonomous with adjustable Speed Cap [default 17%, max 40%] and Corner Floor [default 14.8%]).
 2. Disk Writer: Dedicated background Queue thread for MP4/CSV logging so
    video encoding never stalls the live loop.
 3. Consumer: Event-driven async `/video_feed` StreamingResponse waking on
@@ -755,7 +755,6 @@ def run_simulation_loop() -> None:
             next_tick = t_start
             fps_t0 = t_start
             fps_frames = 0
-            coast_brake = PreCornerCoastBrake()
             measured_fps = fps
 
             try:
@@ -2368,7 +2367,16 @@ async def api_set_mode(req: ModeRequest) -> dict:
 
 @app.post("/api/options")
 async def api_set_options(req: OptionsRequest) -> dict:
-    """Toggle real-time vision overlay, recording, and live speed cap (5%-40%)."""
+    """Toggle real-time vision overlay, recording, and live speed cap/floor."""
+    for field_name, val in (
+        ("speed_cap", req.speed_cap),
+        ("corner_floor", req.corner_floor),
+        ("manual_speed", req.manual_speed),
+        ("sim_speed_mult", req.sim_speed_mult),
+    ):
+        if val is not None and not math.isfinite(float(val)):
+            raise HTTPException(status_code=400, detail=f"Non-finite value for {field_name}")
+
     with _state_lock:
         if req.show_overlay is not None:
             _state["show_overlay"] = bool(req.show_overlay)

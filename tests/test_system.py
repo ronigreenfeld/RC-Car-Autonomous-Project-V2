@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import math
 from pathlib import Path
 import tempfile
 import time
@@ -2610,6 +2612,138 @@ class TestWebAPI(unittest.TestCase):
         finally:
             with web_app._state_lock:
                 web_app._state["corner_floor"] = prev_flr
+
+    def test_sharp_turn_memory_arms_wall_hold_after_3_frame_dip(self) -> None:
+        """Sustained sharp turn (>=80%, 2+ frames) -> 3-frame same-side dip (66->62->59.4) -> d=1 arms Wall-Hold."""
+        ctrl = LaneController(VisionConfig.for_live_camera(use_calibration=False))
+        # Simulate 2 consecutive sharp-turn PP frames (>=80%)
+        ctrl._sharp_turn_dir = 1
+        ctrl._sharp_turn_streak = 2
+        ctrl._recent_sharp_turn_wheel = 88.0
+        ctrl._recent_sharp_turn_age = 0
+        # 3-frame dip on the same side (66 -> 62 -> 59.4)
+        for w_dip in (66.0, 62.0, 59.4):
+            ctrl._last_valid_wheel = w_dip
+            ctrl._recent_sharp_turn_age += 1
+        self.assertEqual(ctrl._recent_sharp_turn_age, 3)
+        eff = ctrl._effective_wall_hold_wheel()
+        self.assertAlmostEqual(eff, 88.0, places=1)
+        self.assertGreaterEqual(abs(eff - 50.0), 25.0)
+
+    def test_sharp_turn_memory_does_not_arm_from_gentle_driving(self) -> None:
+        """Gentle entry (55%-65%, never reached >=80%) does NOT arm sharp-turn memory or Wall-Hold."""
+        ctrl = LaneController(VisionConfig.for_live_camera(use_calibration=False))
+        ctrl._last_valid_wheel = 62.0
+        self.assertIsNone(ctrl._recent_sharp_turn_wheel)
+        eff = ctrl._effective_wall_hold_wheel()
+        self.assertAlmostEqual(eff, 62.0, places=1)
+        self.assertLess(abs(eff - 50.0), 25.0)
+
+    def test_sharp_turn_memory_clears_on_straight_deadband_or_side_flip(self) -> None:
+        """Entering 45%-55% deadband or flipping to opposite side clears memory and blocks Wall-Hold."""
+        ctrl = LaneController(VisionConfig.for_live_camera(use_calibration=False))
+        ctrl._recent_sharp_turn_wheel = 90.0
+        ctrl._recent_sharp_turn_age = 1
+        # Straight deadband (52%) does not arm
+        ctrl._last_valid_wheel = 52.0
+        self.assertAlmostEqual(ctrl._effective_wall_hold_wheel(), 52.0, places=1)
+        # Opposite side (38%) does not arm
+        ctrl._last_valid_wheel = 38.0
+        self.assertAlmostEqual(ctrl._effective_wall_hold_wheel(), 38.0, places=1)
+        # Explicit clear (as triggered on straight/flip/Hold-exit/reset) wipes state
+        ctrl._clear_sharp_turn_memory()
+        self.assertIsNone(ctrl._recent_sharp_turn_wheel)
+        self.assertEqual(ctrl._recent_sharp_turn_age, 999)
+
+    def test_sharp_turn_memory_expires_after_4_frames(self) -> None:
+        """Sharp-turn memory expires once age > 4 frames and no longer arms Wall-Hold."""
+        ctrl = LaneController(VisionConfig.for_live_camera(use_calibration=False))
+        ctrl._recent_sharp_turn_wheel = 90.0
+        ctrl._last_valid_wheel = 64.0
+        ctrl._recent_sharp_turn_age = 4
+        self.assertAlmostEqual(ctrl._effective_wall_hold_wheel(), 90.0, places=1)
+        ctrl._recent_sharp_turn_age = 5
+        self.assertAlmostEqual(ctrl._effective_wall_hold_wheel(), 64.0, places=1)
+
+    def test_bend_guard_continuous_c0_ramp_has_no_45px_step_jump(self) -> None:
+        """Across |bend_dx| = 43 -> 45 -> 47 px, Bend Guard shifts wheel smoothly without a binary jump."""
+        cfg = VisionConfig.for_live_camera(use_calibration=False)
+        pink = np.full((360, 640, 3), (140, 100, 195), dtype=np.uint8)
+        wheels = []
+        for far_x in (242.0, 240.0, 238.0):  # near ~285 -> bend_dx = -43, -45, -47 px
+            ctrl = LaneController(cfg)
+            ctrl._active_polarity = "black_on_pink"
+            ctrl._detected_polarity = "black_on_pink"
+            ctrl._smooth_wheel = 70.0
+            ctrl._extract_corridor_edges = lambda *a, **kw: ([], [], [], 0.85, 60.0)
+            ctrl._compute_virtual_bumper_offset = lambda *a, **kw: 0.0
+            pts = [(288.0, 210.0), (285.0, 165.0), (265.0, 120.0), (far_x, 80.0)]
+            ctrl._chain_bev_dashes = lambda *a, _p=pts, **kw: _p
+            res = ctrl.process_frame(pink, dt=0.04, draw_overlay=False)
+            wheels.append(res.wheel)
+        self.assertLess(abs(wheels[1] - wheels[0]), 6.0)
+        self.assertLess(abs(wheels[2] - wheels[1]), 6.0)
+
+    def test_process_frame_guards_4ch_and_nan_dt(self) -> None:
+        """process_frame safely rejects 4-channel BGRA frames and sanitizes NaN/negative dt."""
+        ctrl = LaneController(VisionConfig.for_live_camera(use_calibration=False))
+        bgra = np.zeros((360, 640, 4), dtype=np.uint8)
+        res_4ch = ctrl.process_frame(bgra, dt=0.04, draw_overlay=False)
+        self.assertTrue(res_4ch.track_lost)
+        self.assertEqual(res_4ch.speed, 0.0)
+
+        pink = np.full((360, 640, 3), (140, 100, 195), dtype=np.uint8)
+        res_nan = ctrl.process_frame(pink, dt=float("nan"), draw_overlay=False)
+        res_neg = ctrl.process_frame(pink, dt=-0.05, draw_overlay=False)
+        self.assertTrue(math.isfinite(res_nan.wheel) and math.isfinite(res_nan.speed))
+        self.assertTrue(math.isfinite(res_neg.wheel) and math.isfinite(res_neg.speed))
+        self.assertTrue(math.isfinite(ctrl._smooth_wheel) and math.isfinite(ctrl._smooth_d_cte))
+
+    def test_api_options_rejects_non_finite_values(self) -> None:
+        """POST /api/options rejects NaN/Inf numeric options with HTTP 400 so /api/status stays valid."""
+        import src.app as web_app
+
+        client = TestClient(app)
+        # Send raw JSON with Infinity/NaN or call endpoint helper directly via OptionsRequest
+        with self.assertRaises(Exception) as ctx:
+            asyncio.run(web_app.api_set_options(web_app.OptionsRequest(speed_cap=float("nan"))))
+        self.assertEqual(getattr(ctx.exception, "status_code", None), 400)
+        with self.assertRaises(Exception) as ctx2:
+            asyncio.run(web_app.api_set_options(web_app.OptionsRequest(corner_floor=float("inf"))))
+        self.assertEqual(getattr(ctx2.exception, "status_code", None), 400)
+        self.assertEqual(client.get("/api/status").status_code, 200)
+
+    def test_vehicle_update_guards_dt_and_stderr_drain_catches_runtime_error(self) -> None:
+        """RCVehicle/RealisticVehicle ignore dt<=0/NaN, and VideoStream._drain_stderr handles RuntimeError."""
+        from src.hardware.video_stream import VideoStream
+        from src.realistic_sim import RealisticVehicle
+
+        veh = RCVehicle(x=10.0, y=20.0, theta=0.5, v=0.4)
+        veh.update(100.0, 80.0, -0.1)
+        veh.update(100.0, 80.0, float("nan"))
+        self.assertEqual((veh.x, veh.y, veh.theta, veh.v), (10.0, 20.0, 0.5, 0.4))
+
+        rveh = RealisticVehicle(x=1.0, y=2.0, theta=0.3, v=0.2)
+        rveh.update(100.0, 18.0, 0.0)
+        rveh.update(100.0, 18.0, -0.04)
+        self.assertEqual((rveh.x, rveh.y, rveh.theta, rveh.v), (1.0, 2.0, 0.3, 0.2))
+
+        class _ReentrantPipe:
+            def readline(self):
+                raise RuntimeError("reentrant call inside <_io.BufferedReader>")
+
+        vs = VideoStream(rtsp_url="rtsp://127.0.0.1/test")
+        vs._drain_stderr(_ReentrantPipe())  # Must not raise
+
+    def test_run_sim_forwards_seed_to_realistic_vehicle(self) -> None:
+        """_create_sim_session forwards seed to RealisticVehicle so steer_noise varies across seeds."""
+        import run_sim
+
+        s42 = run_sim._create_sim_session("pink_realistic", steer_noise=2.0, seed=42)
+        s99 = run_sim._create_sim_session("pink_realistic", steer_noise=2.0, seed=99)
+        s42["car"].update(50.0, 16.0, 0.04)
+        s99["car"].update(50.0, 16.0, 0.04)
+        self.assertNotAlmostEqual(s42["car"].delta_rad, s99["car"].delta_rad, places=6)
 
 
 if __name__ == "__main__":

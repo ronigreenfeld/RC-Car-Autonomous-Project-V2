@@ -1,7 +1,7 @@
 # Software Requirements Specification (SRS) — v3.1
 
 **Project:** Real-Time Autonomous Control of RC Cars (Ex4: The Amazing Race)  
-**Automated Suite:** `86/86` unit & integration tests (`tests/test_system.py`)  
+**Automated Suite:** `98/98` unit & integration tests (`tests/test_system.py`)  
 **Scope:** Real-time FPV vision & Pure Pursuit controller (`src/vision_core.py`), Wall-Hold & fail-safe stopping, WiFi UDP/RTSP hardware interface (`src/hardware/`), legacy & realistic Sim-to-Real simulators (`src/simulator.py`, `src/realistic_sim.py`, `run_sim.py`), and FastAPI Web Dashboard (`src/app.py`).
 
 ---
@@ -11,7 +11,7 @@
 | Module | Responsibility |
 |---|---|
 | `src/vision_core.py` | 6-stage metric BEV vision pipeline, adaptive CIELAB polarity/segmentation with pink/white locks, `V3` dash anchor, border/dash fusion, LapVar Blur Gate, 3-layer steering controller (center-softening, Bend Guard, Return-Aware Bumper), Wall-Hold state machine, and horizon-guarded speed planner. |
-| `src/app.py` | FastAPI + MJPEG 3-tab Web Dashboard (`Live Drive`, `Simulator`, `Recorded Video`), non-blocking atomic E-STOP, live `Ctrl Hz \| Cam Hz` diagnostics, `Speed Cap` control, and run artifact exporter. |
+| `src/app.py` | FastAPI + MJPEG Web Dashboard (`Live Control` + `Logs & Downloads` tabs with `Live Drive`, `Simulator`, `Recorded Video` modes), non-blocking atomic E-STOP, live `Ctrl Hz \| Cam Hz` diagnostics, live `Speed Cap` & `Corner Floor % (PWM hex)` sliders, optional `PreCornerCoastBrake` (default `0f`), and tracked async artifact exporter. |
 | `src/hardware/` | Thread-safe 16-byte UDP `CarController` (`40 Hz` heartbeat, atomic `_estop_latched`, `0.5 s` command-age watchdog + `touch_watchdog()`, NaN/Inf & consecutive `OSError` fail-safe), FFmpeg `yuv420p` RTSP `VideoStream`, and clamped JSON `CalibrationProfile` loader. |
 | `src/realistic_sim.py` / `run_sim.py` | 25 FPS Sim-to-Real environment (`pink_realistic`, `white_realistic`, `200 ms` 5-frame FIFO latency, asymmetric kinematics, calibrated `dim`/`uneven` lighting + AE lag, deterministic vision fault injection). |
 | `calibrate.py` | Interactive 4-module hardware calibration CLI (servo trim, slow kinematic radii + slip check, stall floor, A4 IPM visual verification) writing gitignored `car_calibration.json`. |
@@ -67,14 +67,14 @@ flowchart LR
 * **3-Layer Steering Controller (`process_frame()`):**
   1. **Asymmetric Rear-Axle Pure Pursuit:** `kappa = 2·x_v / L_d²`, `r_min = 0.125 m` (right) / `0.180 m` (left), `steer_gain = 1.25`, $C^1$ quadratic boost `alpha = 3.0` above `|steer_norm| = 0.50`, localized $C^1$ smoothstep center-softening `pp_center_soft_gain = 0.70` for `|u| < 0.35` (exact `1.0×` for `|u| >= 0.35`).
   2. **Cliff-Free Adaptive Lookahead (`_compute_lookahead_ratio()`):** Smoothly ramps straightaway `la` (`0.60 -> 0.45` over `far_dx ∈ [14, 35] px`, then smoothly into `corner_ratio` over `[35, 70] px`, blended continuously by `curvature_a`), with asymmetric EMA (`alpha_down = 0.80`, `alpha_up = 0.30`).
-  3. **Directional Heading-Invariant Bend Guard (`PP`, `d >= 3`):** Clamps `y_far >= min_obs_y` and `x_far ∈ [-40, bw + 40]`. When `x_far` crosses center or bends `>= 35 px` opposite `target_x`, blends lookahead upward (`cross_w` up to `1.0`), clamps `eff_tx` onto the bend side (`>= cx` / `<= cx`) when `|bend_dx| >= 45 px`, zeros opposing bumper and `D-term`, and locks speed to corner floor.
+  3. **Continuous $C^0$ Heading-Invariant Bend Guard (`PP`, `d >= 3`):** Clamps `y_far >= min_obs_y` and `x_far ∈ [-40, bw + 40]`. Ramps `guard_alpha ∈ [0.0, 1.0]` smoothly over `|bend_dx| ∈ [30.0, 52.0] px` (or cross-center `|far_err| ∈ [10.0, 32.0] px`), blending `eff_tx`/`eff_y` toward the clamped bend target, attenuating opposing `d_term` and `bumper_offset` by `(1.0 - guard_alpha)`, and locking speed to corner floor once `guard_alpha >= 0.5`.
   4. **Blur-Damped Derivative Term:** `d_term = clip(6.5 * d_cte, -14.0, 14.0) * d_scale`.
   5. **Return-Aware Virtual Bumper:** Lowest-observed-row repulsion (`y ∈ [0.85·bh, 0.96·bh]`, `margin = 0.62 * half_w`, `k = 2.2`, max `±18.0%`, `edge_conf >= 0.45`), smoothly suppressed over `|d_cte| ∈ [0.15, 0.55]` when `bumper_offset * d_cte < 0` (already returning toward center), and suppressed (`0.0%`) during Wall-Hold.
-* **State Hygiene on Recovery:** Exiting `Wall-Hold` (`prev_hold > 0 -> PP`) or `TRACK LOST` (`-> PP`) across all branches (including `d >= 2`) resets `_smooth_poly = None`, `_smooth_target_x = None`, `_has_prev_cte = False`, and `_smooth_d_cte = 0.0`.
+* **4-Frame Same-Side Sharp-Turn Memory & State Hygiene:** Sustaining `|W - 50| >= 30%` for `>= 2` consecutive `PP` frames stores `_recent_sharp_turn_wheel` for up to `4` frames on the same side (cleared on `45..55%` straight deadband, side flip, `Wall-Hold` exit, or `reset()`), allowing `Wall-Hold` to arm cleanly across 1–3 weak `d=2` dip frames before `d <= 1`. Exiting `Wall-Hold` (`prev_hold > 0 -> PP`) or `TRACK LOST` (`-> PP`) across all branches (including `d >= 2`) resets `_smooth_poly = None`, `_smooth_target_x = None`, `_has_prev_cte = False`, and `_smooth_d_cte = 0.0`.
 * **Horizon-Guarded Speed Planner (`_compute_speed()`):**
-  * Evaluates bend/offset across a guaranteed `>= 40 px` vertical span (`y_spd_ref = min(bh - 1, max(la_y, y_far + 40))`) and requires forward reach `max(y_far, y_far_min) <= 0.42 * bh`.
-  * Locks `min_speed` (`45.0` -> `14.5%` live floor) when `|wheel - 50.0| > 15.0` (`crooked_speed_floor_wheel_pct = 15.0`) or when Bend Guard is active; asymmetric slew (immediate braking, `0.22` acceleration).
-  * Live throttle maps `[45.0, 95.0]` onto `[live_corner_floor, LIVE_SPEED_CAP]` (default `14.5%–16.0%`).
+  * Evaluates bend/offset across a guaranteed `>= 40 px` vertical span (`y_spd_ref = min(bh - 1, max(la_y, y_far + 40))`) and requires forward reach `max(y_far, y_far_min) <= 0.42 * bh`, relaxing to **`0.48 * bh`** (and `d >= 3, chain_y_span >= 70 px`) ONLY when all 4 straightness gates pass (`|W - 50| <= 15%`, `spd_far_dx < 12 px`, `|a| < 0.0015`, `not is_bend_guard`).
+  * Locks `min_speed` (`45.0` -> live corner floor) when `|wheel - 50.0| > 15.0` (`crooked_speed_floor_wheel_pct = 15.0`) or when `guard_alpha >= 0.5`; asymmetric slew (immediate braking, `0.22` acceleration).
+  * Live throttle maps `[45.0, 95.0]` onto `[corner_floor, LIVE_SPEED_CAP]` (defaults `14.8% (0x93)–17.0%`, adjustable live via dashboard sliders; `PreCornerCoastBrake` is wired in `src/app.py` with default `0` frames / disabled).
 
 ```mermaid
 stateDiagram-v2
@@ -94,19 +94,19 @@ stateDiagram-v2
 ### 3.1 FastAPI Web Dashboard Endpoints (`src/app.py`)
 | Method & Path | Purpose |
 |---|---|
-| `GET /`, `GET /video_feed` | 3-tab HTML dashboard & zero-poll MJPEG stream. |
-| `GET /api/status` | Live telemetry (`mode`, `running`, `paused`, `wheel`, `speed`, `laps`, `off_track`, `fps`, `ctrl_fps`, `stream_fps`, `dt_ms`, `rtsp_status`, `speed_cap`). |
-| `POST /api/mode`, `/api/options`, `/api/upload_video` | Switch mode (`live:manual`, `live:auto`, `sim:*`, `video`), update options (`speed_cap`, `direction`, `playback_speed`), upload `.mp4` (`<= 500 MB`). |
-| `POST /api/start`, `/api/stop`, `/api/pause`, `/api/snapshot` | Session lifecycle (`503` guard if worker thread fails to join in `6.0 s`). |
+| `GET /`, `GET /video_feed` | Web dashboard (`Live Control` + `Logs & Downloads` tabs) & zero-poll MJPEG stream. |
+| `GET /api/status` | Live telemetry (`mode`, `running`, `paused`, `wheel`, `speed`, `laps`, `off_track`, `fps`, `ctrl_fps`, `stream_fps`, `dt_ms`, `rtsp_status`, `speed_cap`, `corner_floor`, `corner_floor_raw_hex`). |
+| `POST /api/mode`, `/api/options`, `/api/upload_video` | Switch mode (`live:manual`, `live:auto`, `simulator`, `simulator:*`, `video:<filename>`), update finite-checked options (`show_overlay`, `record_live`, `speed_cap`, `corner_floor`, `manual_speed`, `sim_direction`, `sim_speed_mult`), upload `.mp4` (`<= 500 MB`). |
+| `POST /api/start`, `/api/stop`, `/api/pause`, `/api/snapshot` | Session lifecycle (`503` guard if worker thread fails to join in `6.0 s`; joins `_raw_copy_thread` before starting a new run). |
 | `POST /api/emergency_stop`, `POST /api/manual`, `WS /ws/manual` | Immediate atomic E-STOP (`0.0%` throttle, `50.0%` steer), NaN-guarded manual control (`503` on UDP `OSError`), and `touch_watchdog()` keepalive. |
-| `GET /download/all.zip`, `GET /download/{filename}` | Download `raw.mp4`, `overlay.mp4`, `telemetry.csv`, `snapshot.jpg` (`409` guard on active run except `snapshot.jpg`), or bundled `rc_run_artifacts.zip`. |
+| `GET /download/all.zip`, `GET /download/{filename}` | Joins `_raw_copy_thread`, then downloads `raw.mp4`, `overlay.mp4`, `telemetry.csv`, `snapshot.jpg` (`409` guard on active run except `snapshot.jpg`), or bundled `rc_run_artifacts.zip`. |
 
 ### 3.2 Calibration Profile Schema (`src/hardware/calibration.py` -> `car_calibration.json`)
 | Field | Default | Clamped Bounds | Module |
 |---|---:|---|---|
 | `steering_trim_raw` | `-2` | `[-20, 20]` | Module 1 (straight trim) |
 | `min_turn_radius_right_m` / `_left_m` | `0.125` / `0.180` | `[0.08, 0.50]` m | Module 2 (slow kinematic circles) |
-| `live_corner_floor` | `14.5` | `[9.0, 15.0]` % | Module 3 (full-lock stall floor) |
+| `live_corner_floor` | `14.8` | `[9.0, 15.0]` % (`[14.0, 16.0]` UI slider) | Module 3 (full-lock stall floor) |
 | `wheelbase_m` / `camera_blind_spot_m` | `0.040` / `0.088` | `[0.02, 0.30]` m | Geometry |
 | `use_custom_ipm`, `ipm_top/bot_cx_ratio`, `ipm_top/bot_half_w_ratio`, `bev_px_to_meters` | `False` (default A4) | Clamped per physical bounds | Module 4 (A4 IPM alignment) |
 
@@ -121,7 +121,7 @@ stateDiagram-v2
 
 | Layer | Suite / Benchmark | Verified Status |
 |---|---|---|
-| **Automated Unit & API Tests** | `python -m unittest tests/test_system.py -v` | **`86/86` PASS** (~19 s, isolated from `car_calibration.json`) |
+| **Automated Unit & API Tests** | `python -m unittest tests/test_system.py -v` | **`98/98` PASS** (~15 s, isolated from `car_calibration.json`) |
 | **Hardware & Thread Safety** | Atomic `_estop_latched`, `0.5 s` command-age watchdog + `touch_watchdog()`, NaN/Inf clamping (`H1`), UDP heartbeat reset (`H2`), `503` stop/manual guards (`H4`), `VideoStream` validation & stats | Verified in `tests/test_system.py` |
 | **Realistic Sim-to-Real Stress** | `pink_realistic` CW `combined_stress` (`uneven` + `--faults`, `seed=42`, `60 s`, `200 ms` FIFO) | `2` laps, **`0` off-track (`0f`)**, **`0.00% TRACK LOST`** |
-| **Live Track Milestones** | Golden Regression Suite (`data/runs/`, 15 archived files) | `~8` consecutive laps (`run_45`), `60.7 s` 3 laps `0.00% LOST` (`run61`), `0.00% LOST` (`ref29`), gray-floor off-mat stop verified (`run68`/`run69`) |
+| **Live Track Milestones** | Golden Regression Suite (`data/runs/`, 18 archived files) | `~8` consecutive laps (`run_45`), `60.7 s` 3 laps `0.00% LOST` (`run61`), `~3.8` laps/min `0.00% LOST` (`run_flr148_3p8laps_0lost`), `0.00% LOST` (`ref29`), gray-floor stop verified (`run68`/`run69`) |

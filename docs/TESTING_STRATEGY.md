@@ -10,7 +10,7 @@ Our verification strategy combines fast deterministic unit/API tests with a 7-co
 flowchart TD
     L3["Tier 3: Real-Video & Live-Track Regression<br/>data/milestone_run28, pink/white FPV logs + overhead sync"]
     L2["Tier 2: 7-Config 60s Headless Simulator Matrix<br/>3 Legacy (0 ms) + 4 Realistic Sim-to-Real (200 ms FIFO, CW/CCW)"]
-    L1["Tier 1: 86 Automated Unit & FastAPI Integration Tests<br/>python -m unittest tests/test_system.py -v (~19s, 100% deterministic)"]
+    L1["Tier 1: 98 Automated Unit & FastAPI Integration Tests<br/>python -m unittest tests/test_system.py -v (~15s, 100% deterministic)"]
 
     L1 --> L2 --> L3
 ```
@@ -24,7 +24,7 @@ Run with:
 python -m unittest tests/test_system.py -v
 ```
 
-Currently **86 automated tests** covering:
+Currently **98 automated tests** covering:
 - **Vision & Polarity:** `white_on_dark`, `black_on_white` (locked via `lock_white_polarity=True`), and `black_on_pink` (adaptive CIELAB/blackhat thresholds, locked via `lock_pink_polarity=True` so bright gray floor immediately triggers `TRACK LOST` with `speed = 0.0`).
 - **Expanded BEV & Geometry:** Virtual A4 scale/parallelism invariance under `400×251` (`k = 1.25`, `y_bot = 0.96`), `valid_bev_mask`, rear-axle `y_v = wheelbase_m + camera_blind_spot_m + dy_bev_m`, calibrated `min_half_w` island rejection, `_lane_half_width_ema` outlier rejection & `[0.75, 1.15]` clamp, per-frame `L ↔ R` swap lock, and `V3` dual-edge `d == 0` dash anchor.
 - **Glare, Blur & Chaining:** `7×7` elliptical glare-crack closing, `3-clique` + `pink_halo` sign filters, forward-only wall-bounded dash chaining, geometric tangent projection, and adaptive `LapVar` Blur Gate (`D-term` damping + `d == 0` Hold blur guard).

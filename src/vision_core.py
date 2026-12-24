@@ -329,6 +329,10 @@ class LaneController:
         self._corridor_jump_strikes: int = 0
         self._corridor_jump_dir: int = 0
         self._wall_fallback_hold_frames: int = 0
+        self._sharp_turn_streak: int = 0
+        self._sharp_turn_dir: int = 0
+        self._recent_sharp_turn_wheel: Optional[float] = None
+        self._recent_sharp_turn_age: int = 999
         self._low_walls_streak: int = 0
         self._d0_dual_streak: int = 0
         self._has_dash_anchor: bool = False
@@ -340,6 +344,33 @@ class LaneController:
     def _is_dark_lines(polarity: str) -> bool:
         """Return True for dark-markings-on-bright/colored-mat tracks (white or pink)."""
         return polarity in ("black_on_white", "black_on_pink")
+
+    def _clear_sharp_turn_memory(self) -> None:
+        """Clear the short 4-frame same-side sharp-turn memory."""
+        self._sharp_turn_streak = 0
+        self._sharp_turn_dir = 0
+        self._recent_sharp_turn_wheel = None
+        self._recent_sharp_turn_age = 999
+
+    def _effective_wall_hold_wheel(self) -> float:
+        """Return the wheel angle used to check Wall-Hold arming at d<=1 without dual edges.
+
+        Uses `_last_valid_wheel` normally; if it dipped below the 25% arming threshold
+        for <=4 frames while remaining on the same side as a sustained sharp turn
+        (|W-50| >= 30% for >=2 frames), returns `_recent_sharp_turn_wheel`.
+        """
+        if abs(self._last_valid_wheel - 50.0) >= 25.0:
+            return self._last_valid_wheel
+        mem = self._recent_sharp_turn_wheel
+        if (
+            mem is not None
+            and self._recent_sharp_turn_age <= 4
+            and abs(mem - 50.0) >= 30.0
+            and abs(self._last_valid_wheel - 50.0) > 5.0
+            and (self._last_valid_wheel - 50.0) * (mem - 50.0) > 0.0
+        ):
+            return mem
+        return self._last_valid_wheel
 
     def _reset_polarity_tracking_state(self) -> None:
         """Clear temporal tracking state after a polarity switch."""
@@ -358,6 +389,7 @@ class LaneController:
         self._has_prev_cte = False
         self._smooth_d_cte = 0.0
         self._wall_fallback_hold_frames = 0
+        self._clear_sharp_turn_memory()
         self._low_walls_streak = 0
         self._d0_dual_streak = 0
         self._has_dash_anchor = False
@@ -531,7 +563,14 @@ class LaneController:
         """Process one raw BGR frame and return Wheel, Speed, and Overlay."""
         t0 = time.perf_counter()
 
-        if frame is None or not isinstance(frame, np.ndarray) or frame.ndim != 3 or frame.shape[0] == 0 or frame.shape[1] == 0:
+        if (
+            frame is None
+            or not isinstance(frame, np.ndarray)
+            or frame.ndim != 3
+            or frame.shape[0] == 0
+            or frame.shape[1] == 0
+            or frame.shape[2] != 3
+        ):
             blank = np.zeros((self.cfg.proc_height, self.cfg.proc_width, 3), dtype=np.uint8)
             return FrameResult(
                 wheel=float(self._smooth_wheel),
@@ -542,6 +581,9 @@ class LaneController:
                 processing_ms=(time.perf_counter() - t0) * 1000.0,
                 cte=self._last_cte,
             )
+
+        if not math.isfinite(dt) or dt <= 0.0:
+            dt = 1.0 / 25.0
 
         orig_h, orig_w = frame.shape[:2]
         pw, ph = self.cfg.proc_width, self.cfg.proc_height
@@ -752,7 +794,12 @@ class LaneController:
             ec_dx = float(edge_center_pts[-1][0] - edge_center_pts[0][0])
             ec_dy = max(1e-6, float(edge_center_pts[0][1] - edge_center_pts[-1][1]))
             ec_angle_deg = math.degrees(math.atan2(ec_dx, ec_dy))
-            hold_turn = self._last_valid_wheel - 50.0
+            hold_wheel = (
+                self._effective_wall_hold_wheel()
+                if (self._wall_fallback_hold_frames == 0 and (single_border or not has_dual_border_lock))
+                else self._last_valid_wheel
+            )
+            hold_turn = hold_wheel - 50.0
             still_angled_into_hold_turn = (
                 self._wall_fallback_hold_frames > 0
                 and abs(hold_turn) >= 25.0
@@ -778,6 +825,7 @@ class LaneController:
                 # Symmetric single-wall Hold: coming from a sharp turn (>=25% from center),
                 # a weak single-border/1-dash estimate must NOT straighten steering or
                 # overwrite _last_valid_wheel; hold cleanly within the max_hold cap.
+                self._last_valid_wheel = hold_wheel
                 self._wall_fallback_hold_frames += 1
                 use_wall_turn_hold = True
             elif self._wall_fallback_hold_frames >= max_hold:
@@ -806,7 +854,12 @@ class LaneController:
             ec_dx = float(edge_center_pts[-1][0] - edge_center_pts[0][0])
             ec_dy = max(1e-6, float(edge_center_pts[0][1] - edge_center_pts[-1][1]))
             ec_angle_deg = math.degrees(math.atan2(ec_dx, ec_dy))
-            hold_turn = self._last_valid_wheel - 50.0
+            hold_wheel = (
+                self._effective_wall_hold_wheel()
+                if (self._wall_fallback_hold_frames == 0 and (single_border or not has_dual_border_lock))
+                else self._last_valid_wheel
+            )
+            hold_turn = hold_wheel - 50.0
             still_angled_into_hold_turn = (
                 self._wall_fallback_hold_frames > 0
                 and abs(hold_turn) >= 25.0
@@ -831,6 +884,7 @@ class LaneController:
             ):
                 # Symmetric single-wall Hold (and dual-border Hold while centerline still
                 # angles >=38 deg into the turn): hold cleanly within max_hold cap.
+                self._last_valid_wheel = hold_wheel
                 self._wall_fallback_hold_frames += 1
                 use_wall_turn_hold = True
             elif self._wall_fallback_hold_frames >= max_hold:
@@ -854,7 +908,12 @@ class LaneController:
             # Asphalt Center-of-Mass fallback before going blind
             asphalt_center_x = self._asphalt_mass_center(asphalt_corridor)
             if asphalt_center_x is not None:
-                last_turn = self._last_valid_wheel - 50.0
+                hold_wheel = (
+                    self._effective_wall_hold_wheel()
+                    if (self._wall_fallback_hold_frames == 0 and dash_count <= 1)
+                    else self._last_valid_wheel
+                )
+                last_turn = hold_wheel - 50.0
                 # Wall-Fallback Turn Hold (asphalt fallback, conf=0.25, d<=1): when facing a
                 # horizontal blocking wall immediately after a sharp turn (|last_valid_wheel-50| >= 25%),
                 # hold turn direction for at most max_hold consecutive frames (40f w/ clear wall, 20f otherwise)
@@ -864,6 +923,7 @@ class LaneController:
                     and abs(last_turn) >= 25.0
                     and self._wall_fallback_hold_frames < max_hold
                 ):
+                    self._last_valid_wheel = hold_wheel
                     self._wall_fallback_hold_frames += 1
                     use_wall_turn_hold = True
                 elif self._wall_fallback_hold_frames >= max_hold:
@@ -1023,38 +1083,33 @@ class LaneController:
                 self._last_bumper_offset = 0.0
                 raw_wheel = float(np.clip(self._last_valid_wheel, 0.0, 100.0))
             else:
-                # Symmetric Heading-Invariant Bend / Cross-Center Entry Guard (PP mode, d >= 3):
-                # when low lookahead target_x is on one side of center while the upper confirmed
-                # centerline either crosses center OR bends strongly (>=35 px) toward the opposite
-                # direction (e.g. run60 f=156..165), blend lookahead upward, zero opposing bumper,
-                # and lock speed to corner floor.
+                # Symmetric Continuous C0 Bend / Cross-Center Entry Guard (PP mode, d >= 3):
+                # smoothly ramps guard_alpha in [0.0, 1.0] across |bend_dx| in [30, 52] px
+                # (or cross-center |far_err| in [10, 32] px) so there is zero step chatter
+                # while strong opposite bends (>=52 px) clamp eff_tx to center, zero opposing
+                # dT/bumper, and lock speed to corner floor (guard_alpha >= 0.5).
                 near_err = target_x - bev_center_x
                 far_err = x_far - bev_center_x
                 bend_dx = x_far - target_x
-                is_cross_center = abs(far_err) >= 14.0 and (near_err * far_err) < 0.0
-                is_heading_inv_bend = abs(bend_dx) >= 35.0 and (bend_dx * near_err) < 0.0
-                is_bend_guard = (
-                    not using_asphalt_fallback
-                    and dash_count >= 3
-                    and abs(near_err) >= 8.0
-                    and (is_cross_center or is_heading_inv_bend)
-                )
-                if is_bend_guard:
-                    bend_mag = max(
-                        abs(far_err) if is_cross_center else 0.0,
-                        max(0.0, abs(bend_dx) - 10.0) if is_heading_inv_bend else 0.0,
+                guard_alpha = 0.0
+                if not using_asphalt_fallback and dash_count >= 3 and abs(near_err) >= 8.0:
+                    if (bend_dx * near_err) < 0.0:
+                        guard_alpha = max(
+                            guard_alpha,
+                            float(np.clip((abs(bend_dx) - 30.0) / 22.0, 0.0, 1.0)),
+                        )
+                    if (near_err * far_err) < 0.0:
+                        guard_alpha = max(
+                            guard_alpha,
+                            float(np.clip((abs(far_err) - 10.0) / 22.0, 0.0, 1.0)),
+                        )
+                is_bend_guard = guard_alpha >= 0.5
+                if guard_alpha > 0.0:
+                    bend_target_x = (
+                        max(x_far, bev_center_x) if bend_dx > 0.0 else min(x_far, bev_center_x)
                     )
-                    cross_w = float(np.clip((bend_mag - 10.0) / 25.0, 0.35, 1.0))
-                    eff_tx = (1.0 - cross_w) * target_x + cross_w * x_far
-                    eff_y = (1.0 - cross_w) * la_y + cross_w * y_far
-                    # Strong opposite bend (|x_far - tx| >= 45 px, e.g. tx~130, x_far~195 right bend):
-                    # clamp eff_tx to at least bev_center_x on the bend side so pp_wheel never
-                    # steers against the upcoming turn.
-                    if abs(bend_dx) >= 45.0:
-                        if bend_dx > 0.0:
-                            eff_tx = max(eff_tx, bev_center_x)
-                        else:
-                            eff_tx = min(eff_tx, bev_center_x)
+                    eff_tx = (1.0 - guard_alpha) * target_x + guard_alpha * bend_target_x
+                    eff_y = (1.0 - guard_alpha) * la_y + guard_alpha * y_far
                     pp_wheel = self._apply_pp_center_softening(
                         self._compute_pure_pursuit_wheel(eff_tx, eff_y)
                     )
@@ -1063,8 +1118,8 @@ class LaneController:
                         self._compute_pure_pursuit_wheel(target_x, la_y)
                     )
                 d_term = float(np.clip(self.cfg.kd_cte * d_cte, -14.0, 14.0)) * d_scale
-                if is_bend_guard and abs(bend_dx) >= 45.0 and (d_term * bend_dx) < 0.0:
-                    d_term = 0.0
+                if guard_alpha > 0.0 and (d_term * bend_dx) < 0.0:
+                    d_term *= (1.0 - guard_alpha)
                 bumper_offset = self._compute_virtual_bumper_offset(bw, bh, edge_conf)
                 # Return-aware Virtual Bumper: keep full wall repulsion while drifting
                 # toward a border, but smoothly suppress it when d_cte shows the car is
@@ -1075,8 +1130,8 @@ class LaneController:
                     if ret_rate > 0.15:
                         bmp_scale = float(np.clip((0.55 - ret_rate) / 0.40, 0.0, 1.0))
                         bumper_offset *= bmp_scale
-                if is_bend_guard and (bumper_offset * near_err) > 0.0:
-                    bumper_offset = 0.0
+                if guard_alpha > 0.0 and (bumper_offset * near_err) > 0.0:
+                    bumper_offset *= (1.0 - guard_alpha)
                 self._last_bumper_offset = bumper_offset
 
                 raw_wheel = float(
@@ -1182,6 +1237,44 @@ class LaneController:
         self._smooth_wheel = slew_wheel
         wheel = float(np.clip(self._smooth_wheel, 0.0, 100.0))
         speed = float(np.clip(speed, 0.0, 100.0))
+
+        # Update conservative 4-frame same-side sharp-turn memory (PP mode only)
+        if (prev_hold > 0 and not use_wall_turn_hold) or track_lost:
+            self._clear_sharp_turn_memory()
+        elif not use_wall_turn_hold:
+            if not using_asphalt_fallback and confidence >= 0.45:
+                if 45.0 <= wheel <= 55.0:
+                    self._clear_sharp_turn_memory()
+                elif abs(wheel - 50.0) >= 30.0:
+                    cur_dir = 1 if wheel > 50.0 else -1
+                    if cur_dir != self._sharp_turn_dir:
+                        self._sharp_turn_dir = cur_dir
+                        self._sharp_turn_streak = 1
+                        self._recent_sharp_turn_wheel = None
+                        self._recent_sharp_turn_age = 999
+                    else:
+                        self._sharp_turn_streak += 1
+                    if self._sharp_turn_streak >= 2:
+                        self._recent_sharp_turn_wheel = wheel
+                        self._recent_sharp_turn_age = 0
+                else:
+                    cur_dir = 1 if wheel > 50.0 else -1
+                    if self._recent_sharp_turn_wheel is not None:
+                        mem_dir = 1 if self._recent_sharp_turn_wheel > 50.0 else -1
+                        if cur_dir != mem_dir:
+                            self._clear_sharp_turn_memory()
+                        else:
+                            self._sharp_turn_streak = 0
+                            self._recent_sharp_turn_age += 1
+                            if self._recent_sharp_turn_age > 4:
+                                self._clear_sharp_turn_memory()
+                    else:
+                        self._sharp_turn_streak = 0
+                        self._sharp_turn_dir = 0
+            elif self._recent_sharp_turn_wheel is not None:
+                self._recent_sharp_turn_age += 1
+                if self._recent_sharp_turn_age > 4:
+                    self._clear_sharp_turn_memory()
 
         # 5. Store lightweight overlay context so live callers can actuate before drawing
         self._last_overlay_ctx = {
@@ -2375,7 +2468,7 @@ class LaneController:
         far_turn_severity = float(np.clip(max(curv_sev, offset_sev, slope_sev), 0.0, 1.0))
 
         # Steering-based safety floor: sharp steering (|wheel-50| >= 30% -> <=20% or >=80%)
-        # brakes all the way down to min_speed (14.5% live corner floor).
+        # brakes all the way down to min_speed (live corner floor, default 14.8%).
         # Corner-Exit Boost: only relax steering brake penalty when genuine forward visibility
         # exists (far_dy >= 30 px), not in fallback, and both curvature and far slope are low.
         turn_ratio = min(1.0, abs(wheel - 50.0) / 30.0)

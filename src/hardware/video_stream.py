@@ -279,7 +279,7 @@ class VideoStream:
                 with self._lock:
                     self._stderr_lines.append(line)
                     self._last_error = line
-        except (OSError, ValueError):
+        except (OSError, ValueError, RuntimeError):
             pass
 
     def _run_ffmpeg_loop(self) -> None:

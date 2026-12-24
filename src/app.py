@@ -1577,6 +1577,112 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       gap: 6px;
       margin-bottom: 5px;
     }
+    /* Mechanical vertical gated D / R gear shifter */
+    .od-dir-gear-row {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 6px;
+      align-items: stretch;
+    }
+    .od-dir-col {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      justify-content: space-between;
+    }
+    .od-shifter {
+      position: relative;
+      width: 68px;
+      height: 56px;
+      background: linear-gradient(180deg, #0d1320 0%, #151e30 50%, #0b101b 100%);
+      border: 1px solid #2b3952;
+      border-radius: 8px;
+      box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.72);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: 3px 4px;
+      user-select: none;
+      transition: border-color 0.18s ease, box-shadow 0.18s ease, opacity 0.15s ease;
+    }
+    .od-shifter.gear-d {
+      border-color: rgba(34, 211, 238, 0.55);
+      box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.72), 0 0 8px rgba(34, 211, 238, 0.18);
+    }
+    .od-shifter.gear-r {
+      border-color: rgba(245, 158, 11, 0.85);
+      box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.72), 0 0 10px rgba(239, 68, 68, 0.32);
+    }
+    .od-shifter.locked {
+      opacity: 0.62;
+      cursor: not-allowed;
+    }
+    .od-shifter-track {
+      position: absolute;
+      left: 11px;
+      top: 9px;
+      bottom: 9px;
+      width: 6px;
+      border-radius: 3px;
+      background: #05080f;
+      box-shadow: inset 0 0 3px rgba(0, 0, 0, 0.95);
+      pointer-events: none;
+    }
+    .od-shifter-knob {
+      position: absolute;
+      left: 6px;
+      top: 6px;
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      background: radial-gradient(circle at 35% 30%, #f8fafc 0%, #94a3b8 55%, #334155 100%);
+      border: 1.5px solid #22d3ee;
+      box-shadow: 0 2px 5px rgba(0, 0, 0, 0.85), 0 0 6px rgba(34, 211, 238, 0.6);
+      transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.18s ease, box-shadow 0.18s ease;
+      pointer-events: none;
+    }
+    .od-shifter.gear-r .od-shifter-knob {
+      transform: translateY(26px);
+      border-color: #f59e0b;
+      box-shadow: 0 2px 5px rgba(0, 0, 0, 0.85), 0 0 8px rgba(239, 68, 68, 0.78);
+    }
+    .od-gear-slot {
+      background: transparent;
+      border: 0;
+      margin-left: 22px;
+      padding: 2px 4px;
+      border-radius: 4px;
+      font-size: 0.72rem;
+      font-weight: 800;
+      letter-spacing: 0.04em;
+      color: #64748b;
+      text-align: center;
+      cursor: pointer;
+      transition: color 0.15s ease, background 0.15s ease, text-shadow 0.15s ease;
+    }
+    .od-shifter.locked .od-gear-slot { cursor: not-allowed; }
+    .od-gear-slot.active-d {
+      color: #34d399;
+      background: rgba(34, 211, 238, 0.14);
+      text-shadow: 0 0 6px rgba(52, 211, 153, 0.75);
+    }
+    .od-gear-slot.active-r {
+      color: #fbbf24;
+      background: rgba(239, 68, 68, 0.24);
+      text-shadow: 0 0 6px rgba(245, 158, 11, 0.85);
+    }
+    .od-rev-badge {
+      display: inline-block;
+      margin-left: 4px;
+      padding: 1px 4px;
+      border-radius: 3px;
+      font-size: 0.60rem;
+      font-weight: 800;
+      letter-spacing: 0.05em;
+      color: #fff;
+      background: linear-gradient(135deg, #f59e0b, #ef4444);
+      vertical-align: middle;
+    }
     @media (max-width: 820px) { .od-top-grid { grid-template-columns: 1fr; } }
   </style>
 </head>
@@ -1937,10 +2043,23 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <button class="ref-btn" style="flex:0 0 auto; padding:2px 7px; font-size:0.69rem;" onclick="odJumpToCalibration()">Calibration →</button>
         </div>
 
-        <div class="ref-row">
-          <button id="odBtnCw" class="ref-btn mode-applied" onclick="odSetDirection('cw')">↻ CW</button>
-          <button id="odBtnCcw" class="ref-btn" onclick="odSetDirection('ccw')">↺ CCW</button>
-          <span id="odFsmBadge" class="badge" style="flex:0 0 auto; font-size:0.70rem; padding:3px 8px;">IDLE</span>
+        <div class="od-dir-gear-row">
+          <div class="od-dir-col">
+            <div class="ref-row">
+              <button id="odBtnCw" class="ref-btn mode-applied" onclick="odSetDirection('cw')">↻ CW</button>
+              <button id="odBtnCcw" class="ref-btn" onclick="odSetDirection('ccw')">↺ CCW</button>
+            </div>
+            <div class="ref-row" style="align-items:center; justify-content:space-between;">
+              <span id="odFsmBadge" class="badge" style="flex:0 0 auto; font-size:0.70rem; padding:3px 8px;">IDLE</span>
+              <span style="font-size:0.65rem; color:var(--muted);">Gear: <kbd style="font-size:0.63rem;">G</kbd></span>
+            </div>
+          </div>
+          <div id="odGearShifter" class="od-shifter gear-d" title="Mechanical Gear Shifter (D = Drive, R = Reverse; Key G; shift only while stopped)">
+            <div class="od-shifter-track"></div>
+            <div id="odGearKnob" class="od-shifter-knob"></div>
+            <button id="odBtnGearD" class="od-gear-slot active-d" onclick="odSetGear('D')">D</button>
+            <button id="odBtnGearR" class="od-gear-slot" onclick="odSetGear('R')">R</button>
+          </div>
         </div>
 
         <div class="ref-slider-row" title="Max throttle % sent to the car (Keys +/- adjust ±1%)">
@@ -2004,7 +2123,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="stat"><div class="label">Time</div><div id="odTimeVal" class="val">0.0s</div></div>
 
       <div class="gauge-card">
-        <div class="gauge-title">Speed</div>
+        <div class="gauge-title">Speed <span id="odRevBadge" class="od-rev-badge" style="display:none;">REV</span></div>
         <svg viewBox="0 0 120 76" width="76" height="44" aria-label="Overhead Speed">
           <path d="M 14 66 A 46 46 0 0 1 106 66" fill="none" stroke="#263042" stroke-width="10" stroke-linecap="round" />
           <path d="M 14 66 A 46 46 0 0 1 106 66" fill="none" stroke="url(#spdGrad)" stroke-width="8" stroke-linecap="round" opacity="0.9" />
@@ -2031,6 +2150,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <span><kbd>SPACE</kbd> E-STOP/Clear</span>
         <span><kbd>R</kbd> Reset</span>
         <span><kbd>ESC</kbd> Finish</span>
+        <span><kbd>G</kbd> Gear (D/R)</span>
         <span><kbd>+</kbd>/<kbd>-</kbd> Speed Cap (±1%)</span>
         <span><kbd>X</kbd> 1x/2x (Sim)</span>
         <span><kbd>D</kbd> CW/CCW</span>
@@ -2766,6 +2886,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     let odMode = 'sim';
     let odFsmState = 'IDLE';
     let odDirection = 'cw';
+    let odGear = 'D';
     let odSimMult = 1;
     let odLastExportId = null;
     let odExportReady = false;
@@ -2847,12 +2968,94 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       if (sl) sl.disabled = isLive;
     }
 
+    function odSyncGearUi(gearOverride, fsmOverride) {
+      const g = (String(gearOverride || odGear).toUpperCase() === 'R') ? 'R' : 'D';
+      odGear = g;
+      const isRev = g === 'R';
+      const fsm = fsmOverride || odFsmState;
+      const locked = fsm === 'DRIVING' || fsm === 'SAFETY_PAUSE';
+      const sh = document.getElementById('odGearShifter');
+      const bD = document.getElementById('odBtnGearD');
+      const bR = document.getElementById('odBtnGearR');
+      const revBadge = document.getElementById('odRevBadge');
+      if (sh) {
+        sh.classList.toggle('gear-d', !isRev);
+        sh.classList.toggle('gear-r', isRev);
+        sh.classList.toggle('locked', locked);
+      }
+      if (bD) bD.classList.toggle('active-d', !isRev);
+      if (bR) bR.classList.toggle('active-r', isRev);
+      if (revBadge) revBadge.style.display = isRev ? 'inline-block' : 'none';
+    }
+
+    function odSyncSlidersFromCfg(cfg) {
+      if (!cfg) return;
+      const slCap = document.getElementById('odSlSpeedCap');
+      const slLa = document.getElementById('odSlLookahead');
+      const slGain = document.getElementById('odSlGain');
+      const slLat = document.getElementById('odSlLatency');
+      if (slCap && cfg.speed_cap != null) {
+        const cap = Math.round(Number(cfg.speed_cap));
+        slCap.value = String(cap);
+        document.getElementById('odValSpeedCap').textContent = cap + '%';
+        document.getElementById('odCapSub').textContent = 'Cap ' + cap + '%';
+      }
+      if (slLa && cfg.lookahead_px != null) {
+        const la = Math.round(Number(cfg.lookahead_px));
+        slLa.value = String(la);
+        document.getElementById('odValLookahead').textContent = la + ' px';
+      }
+      if (slGain && cfg.steering_gain != null) {
+        const gn = Number(cfg.steering_gain);
+        slGain.value = gn.toFixed(2);
+        document.getElementById('odValGain').textContent = gn.toFixed(2);
+      }
+      if (slLat && cfg.sim_latency_ms != null) {
+        const lat = Math.round(Number(cfg.sim_latency_ms));
+        slLat.value = String(lat);
+        document.getElementById('odValLatency').textContent = lat + ' ms';
+      }
+    }
+
+    async function odSetGear(gear) {
+      const target = String(gear).toUpperCase() === 'R' ? 'R' : 'D';
+      const data = await odPost('/api/overhead_drive/config', { config: { gear: target } });
+      if (data && data.rejected) {
+        const msgEl = document.getElementById('odStatusMsg');
+        if (msgEl && data.message) {
+          msgEl.textContent = data.message;
+          msgEl.className = 'ref-cal-feedback warn';
+        }
+        return data;
+      }
+      if (data && data.config) {
+        odSyncGearUi(data.config.gear || target, odFsmState);
+        if (data.config.direction) {
+          odDirection = data.config.direction === 'ccw' ? 'ccw' : 'cw';
+          const btnCw = document.getElementById('odBtnCw');
+          const btnCcw = document.getElementById('odBtnCcw');
+          if (btnCw) btnCw.classList.toggle('mode-applied', odDirection === 'cw');
+          if (btnCcw) btnCcw.classList.toggle('mode-applied', odDirection === 'ccw');
+        }
+        odSyncSlidersFromCfg(data.config);
+      }
+      return data;
+    }
+
     function odResetDefaults() {
       const isSim = odMode === 'sim';
-      document.getElementById('odSlSpeedCap').value = isSim ? '56' : '16';
-      document.getElementById('odSlLookahead').value = isSim ? '44' : '75';
-      document.getElementById('odSlGain').value = isSim ? '1.70' : '0.65';
-      document.getElementById('odSlLatency').value = '150';
+      const isRev = odGear === 'R';
+      if (isSim) {
+        document.getElementById('odSlSpeedCap').value = isRev ? '46' : '56';
+        document.getElementById('odSlLookahead').value = isRev ? '34' : '44';
+        document.getElementById('odSlGain').value = isRev ? '1.05' : '1.70';
+        document.getElementById('odSlLatency').value = '150';
+      } else {
+        document.getElementById('odSlSpeedCap').value = isRev ? '17' : '16';
+        document.getElementById('odSlLookahead').value = isRev ? '70' : '75';
+        document.getElementById('odSlGain').value = isRev ? '0.60' : '0.65';
+        document.getElementById('odSlLatency').value = '150';
+      }
       odApplyConfig();
     }
 
@@ -2882,6 +3085,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         odIsRunning = true;
         _setOdStreamVisible(true);
         const cfg = data.config || {};
+        odSyncGearUi(cfg.gear || 'D', 'IDLE');
         const slCap = document.getElementById('odSlSpeedCap');
         const slLa = document.getElementById('odSlLookahead');
         const slGain = document.getElementById('odSlGain');
@@ -3014,6 +3218,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         odIsRunning = !!st.running;
         odFsmState = st.fsm_state || 'IDLE';
         odDirection = st.direction || 'cw';
+        odSyncGearUi(st.gear || (st.config && st.config.gear) || 'D', odFsmState);
         if (st.running && st.mode) {
           odSimMult = Number(st.sim_speed_mult || 1);
           odSyncModeUi(st.mode);
@@ -3022,16 +3227,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
         const meta = document.getElementById('odPerfMeta');
         meta.textContent = st.running
-          ? `${st.mode.toUpperCase()} | ${st.control_fps} Hz | ${Number(st.vision_latency_ms || 0).toFixed(0)}ms`
+          ? `${st.mode.toUpperCase()} | ${odGear} | ${st.control_fps} Hz | ${Number(st.vision_latency_ms || 0).toFixed(0)}ms`
           : 'OFFLINE';
 
         const hint = document.getElementById('odStageHint');
         if (hint) {
           hint.textContent = st.fsm_state === 'DRIVING'
-            ? `DRIVING (${odDirection.toUpperCase()}) | ${Number(st.lpm || 0).toFixed(1)} LPM | Owner: ${st.control_owner}`
+            ? `DRIVING [${odGear}] (${odDirection.toUpperCase()}) | ${Number(st.lpm || 0).toFixed(1)} LPM | Owner: ${st.control_owner}`
             : st.stop_reason
               ? `${st.fsm_state}: ${st.stop_reason}`
-              : `Mode: ${st.fsm_state} — Verify ${odDirection.toUpperCase()} arrows, press Enter to Start`;
+              : `Mode: ${st.fsm_state} [${odGear}] — Verify ${odDirection.toUpperCase()} arrows, press Enter to Start`;
         }
 
         // 5 KPIs: Steering, Laps, Off-Track, Time, Speed
@@ -3044,10 +3249,23 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
         const ndl = document.getElementById('odSpeedNeedle');
         if (ndl) {
-          const ndeg = -90.0 + (Math.max(0, Math.min(100, spd)) / 100.0) * 180.0;
+          const ndeg = -90.0 + (Math.max(0, Math.min(100, Math.abs(spd))) / 100.0) * 180.0;
           ndl.style.transform = `rotate(${ndeg.toFixed(1)}deg)`;
         }
-        document.getElementById('odSpeedVal').textContent = Math.round(spd) + '%';
+        const spdEl = document.getElementById('odSpeedVal');
+        if (spdEl) {
+          const capNow = st.config && st.config.speed_cap != null ? Math.round(Number(st.config.speed_cap)) : null;
+          if (odGear === 'R') {
+            spdEl.textContent = (spd < 0 ? spd.toFixed(1) : '0.0') + '%';
+            spdEl.style.color = '#fbbf24';
+          } else {
+            spdEl.textContent = Math.round(spd) + '%';
+            spdEl.style.color = '';
+          }
+          if (capNow !== null) {
+            document.getElementById('odCapSub').textContent = (odGear === 'R' ? 'REV Cap ' : 'Cap ') + capNow + '%';
+          }
+        }
 
         document.getElementById('odLapsVal').textContent = String(st.laps ?? 0);
         document.getElementById('odOffVal').textContent = String(st.off_track_events ?? 0);
@@ -3161,6 +3379,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         if (odFsmState === 'IDLE' || odFsmState === 'E_STOP') {
           odSetDirection(odDirection === 'cw' ? 'ccw' : 'cw');
         }
+      } else if (code === 'KeyG' || key === 'g') {
+        e.preventDefault();
+        e.stopPropagation();
+        odSetGear(odGear === 'R' ? 'D' : 'R');
       }
     }, true);
 

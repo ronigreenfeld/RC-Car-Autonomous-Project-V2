@@ -207,6 +207,8 @@ class RaceArtifactRecorder:
                 "finished",
                 "finish_time_s",
             ]
+            if "gear" in payload:
+                fieldnames.append("gear")
             with csv_path.open("w", newline="", encoding="utf-8") as fh:
                 writer = csv.DictWriter(fh, fieldnames=fieldnames)
                 writer.writeheader()
@@ -214,6 +216,8 @@ class RaceArtifactRecorder:
                     c = cars[cid]
                     row = {k: c.get(k) for k in fieldnames}
                     row["car_id"] = c.get("car_id") or cid
+                    if "gear" in fieldnames:
+                        row["gear"] = c.get("gear") or payload.get("gear", "D")
                     writer.writerow(row)
 
             return out_dir

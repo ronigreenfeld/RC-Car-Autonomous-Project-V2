@@ -1821,6 +1821,670 @@ class TestOverheadAutonomousDriving(unittest.TestCase):
         self.assertIsNotNone(out.lookahead_point)
         self.assertGreaterEqual(out.l_eff, 50.0)
 
+    # ------------------------------------------------------------------
+    # D32: Reverse Steering Sign, Negative Throttle & Inverted Yaw Rate
+    # ------------------------------------------------------------------
+    def test_d32_reverse_steering_sign_negative_throttle_and_yaw_rate(self) -> None:
+        # CW circle in Y-down image coords: at top (320, 80), CW travel tangent is +x (0 rad)
+        # and the road curves RIGHT (+y, alpha_travel > 0).
+        # In Reverse (R), turning rear path right/CW requires steering LEFT (wheel_pct < 50).
+        cl_cw = _make_circle_waypoints(320.0, 180.0, 100.0, n=120, cw=True)
+        cfg_cw = OverheadDriveConfig(
+            gear="R",
+            direction="cw",
+            speed_cap=20.0,
+            corner_speed_floor=10.0,
+            lookahead_px=40.0,
+            min_lookahead_px=24.0,
+            steering_gain=1.1,
+            wheelbase_px=14.0,
+            latency_comp_s=0.0,
+        )
+        ctrl_cw = OverheadPurePursuitController(cfg_cw)
+        ws0 = _make_world_state(cl_cw, 320.0, 80.0, frame_id=1, ts=0.0, axis_angle_rad=0.0)
+        ok, msg = ctrl_cw.start(ws0)
+        self.assertTrue(ok, msg)
+        out_cw = ctrl_cw.step(_make_world_state(cl_cw, 322.0, 80.0, frame_id=2, ts=0.05, vx=30.0, vy=0.0, axis_angle_rad=0.0), now_s=0.05)
+        self.assertEqual(out_cw.gear, "R")
+        self.assertLess(out_cw.wheel_pct, 50.0, f"Reverse CW right turn must steer LEFT (<50), got {out_cw.wheel_pct}")
+        self.assertLess(out_cw.speed_pct, 0.0, "Reverse throttle must be negative")
+        self.assertGreaterEqual(out_cw.speed_pct, -cfg_cw.speed_cap - 1e-6)
+
+        # CCW circle: at top (320, 80), CCW travel tangent is -x (pi rad) and road curves LEFT
+        # relative to travel (alpha_travel < 0) -> Reverse must steer RIGHT (wheel_pct > 50).
+        cfg_ccw = OverheadDriveConfig(
+            gear="R",
+            direction="ccw",
+            speed_cap=20.0,
+            corner_speed_floor=10.0,
+            lookahead_px=40.0,
+            min_lookahead_px=24.0,
+            steering_gain=1.1,
+            wheelbase_px=14.0,
+            latency_comp_s=0.0,
+        )
+        ctrl_ccw = OverheadPurePursuitController(cfg_ccw)
+        ws0_ccw = _make_world_state(cl_cw, 320.0, 80.0, frame_id=1, ts=0.0, axis_angle_rad=0.0)
+        ok2, msg2 = ctrl_ccw.start(ws0_ccw)
+        self.assertTrue(ok2, msg2)
+        out_ccw = ctrl_ccw.step(_make_world_state(cl_cw, 318.0, 80.0, frame_id=2, ts=0.05, vx=-30.0, vy=0.0, axis_angle_rad=0.0), now_s=0.05)
+        self.assertGreater(out_ccw.wheel_pct, 50.0, f"Reverse CCW left turn must steer RIGHT (>50), got {out_ccw.wheel_pct}")
+        self.assertLess(out_ccw.speed_pct, 0.0)
+        self.assertGreaterEqual(out_ccw.speed_pct, -cfg_ccw.speed_cap - 1e-6)
+
+        # Verify inverted bicycle yaw rate in ClosedLoopOverheadSim with negative speed:
+        # wheel_pct < 50 (delta < 0) + speed_pct < 0 (v < 0) => dtheta/dt = (v/L)*tan(delta) > 0 (CW!)
+        sim = ClosedLoopOverheadSim(latency_ms=0, lighting_perturb=False, direction="cw", gear="R", seed=42)
+        th0 = sim.car.theta
+        for _ in range(10):
+            sim.step(wheel_pct=20.0, speed_pct=-30.0, dt=1.0 / 22.0)
+        self.assertLess(sim.car.v, -0.1, "Reverse sim velocity must be negative")
+        dtheta = wrap_pi(sim.car.theta - th0)
+        self.assertGreater(dtheta, 0.05, f"Reverse + left wheel must rotate CW (dtheta > 0), got {dtheta:.4f}")
+
+    # ------------------------------------------------------------------
+    # D33: Closed-Loop Reverse Tight-Hairpin Benchmark — CW (>= 2.5 LPM, 0 Off-Track)
+    # ------------------------------------------------------------------
+    def test_d33_closed_loop_reverse_sim_cw_benchmark(self) -> None:
+        sim = ClosedLoopOverheadSim(
+            latency_ms=150,
+            lighting_perturb=True,
+            perspective_tilt=False,
+            draw_aruco_corners=True,
+            direction="cw",
+            gear="R",
+            seed=42,
+        )
+        ws = sim.last_world_state
+        self.assertIsNotNone(ws)
+        assert ws is not None
+        self.assertTrue(ws.track.has_centerline)
+
+        cfg = OverheadDriveConfig(
+            gear="R",
+            direction="cw",
+            live_mode=False,
+            speed_cap=46.0,
+            corner_speed_floor=28.0,
+            lookahead_px=34.0,
+            min_lookahead_px=22.0,
+            steering_gain=1.05,
+            wheelbase_px=sim.wheelbase_td_px,
+            max_steer_deg=19.0,
+            latency_comp_s=0.12,
+            sim_latency_ms=150,
+        )
+        ctrl = OverheadPurePursuitController(cfg)
+        ok, msg = ctrl.start(ws)
+        self.assertTrue(ok, msg)
+
+        dt = 1.0 / 22.0
+        n_steps = int(round(60.0 / dt))
+        for _ in range(n_steps):
+            out = ctrl.step(ws, now_s=sim.sim_time_s)
+            self.assertEqual(out.fsm_state, "DRIVING", f"Unexpected stop in R CW: {out.stop_reason}")
+            self.assertEqual(out.gear, "R")
+            self.assertLessEqual(out.speed_pct, 0.0)
+            self.assertGreaterEqual(out.speed_pct, -cfg.speed_cap - 1e-6)
+            ws = sim.step(out.wheel_pct, out.speed_pct, dt=dt)
+
+        self.assertGreaterEqual(sim.lpm, 2.5, f"Expected >= 2.5 LPM in R CW, got {sim.lpm}")
+        self.assertEqual(sim.off_track_events, 0, f"Expected 0 off-track in R CW, got {sim.off_track_events}")
+
+    # ------------------------------------------------------------------
+    # D34: Closed-Loop Reverse Tight-Hairpin Benchmark — CCW (>= 2.5 LPM, 0 Off-Track)
+    # ------------------------------------------------------------------
+    def test_d34_closed_loop_reverse_sim_ccw_benchmark(self) -> None:
+        sim = ClosedLoopOverheadSim(
+            latency_ms=150,
+            lighting_perturb=True,
+            perspective_tilt=False,
+            draw_aruco_corners=True,
+            direction="ccw",
+            gear="R",
+            seed=42,
+        )
+        ws = sim.last_world_state
+        self.assertIsNotNone(ws)
+        assert ws is not None
+        self.assertTrue(ws.track.has_centerline)
+
+        cfg = OverheadDriveConfig(
+            gear="R",
+            direction="ccw",
+            live_mode=False,
+            speed_cap=46.0,
+            corner_speed_floor=28.0,
+            lookahead_px=34.0,
+            min_lookahead_px=22.0,
+            steering_gain=1.05,
+            wheelbase_px=sim.wheelbase_td_px,
+            max_steer_deg=19.0,
+            latency_comp_s=0.12,
+            sim_latency_ms=150,
+        )
+        ctrl = OverheadPurePursuitController(cfg)
+        ok, msg = ctrl.start(ws)
+        self.assertTrue(ok, msg)
+
+        dt = 1.0 / 22.0
+        n_steps = int(round(60.0 / dt))
+        for _ in range(n_steps):
+            out = ctrl.step(ws, now_s=sim.sim_time_s)
+            self.assertEqual(out.fsm_state, "DRIVING", f"Unexpected stop in R CCW: {out.stop_reason}")
+            self.assertEqual(out.gear, "R")
+            self.assertLessEqual(out.speed_pct, 0.0)
+            self.assertGreaterEqual(out.speed_pct, -cfg.speed_cap - 1e-6)
+            ws = sim.step(out.wheel_pct, out.speed_pct, dt=dt)
+
+        self.assertGreaterEqual(sim.lpm, 2.5, f"Expected >= 2.5 LPM in R CCW, got {sim.lpm}")
+        self.assertEqual(sim.off_track_events, 0, f"Expected 0 off-track in R CCW, got {sim.off_track_events}")
+
+    # ------------------------------------------------------------------
+    # D35: Reverse Backwards-Placement Guard & Controller Gear Interlock
+    # ------------------------------------------------------------------
+    def test_d35_reverse_backwards_guard_and_controller_gear_interlock(self) -> None:
+        from src.overhead_drive.controller import BACKWARDS_WARNING_REV
+
+        # Part A: In ClosedLoopOverheadSim with gear="R", backwards=True spawns car nose-first along CW arrows;
+        # reversing moves opposite to CW arrows -> must latch E_STOP with BACKWARDS_WARNING_REV!
+        sim = ClosedLoopOverheadSim(latency_ms=0, lighting_perturb=False, direction="cw", gear="R", seed=42)
+        ws = sim.reset(direction="cw", gear="R", backwards=True)
+        cfg = OverheadDriveConfig(
+            gear="R",
+            direction="cw",
+            speed_cap=28.0,
+            corner_speed_floor=18.0,
+            wheelbase_px=sim.wheelbase_td_px,
+            backwards_guard_dist_px=10.0,
+            latency_comp_s=0.0,
+        )
+        ctrl = OverheadPurePursuitController(cfg)
+        ok, msg = ctrl.start(ws)
+        self.assertTrue(ok, msg)
+
+        estop_hit = False
+        dt = 1.0 / 22.0
+        for _ in range(45):
+            out = ctrl.step(ws, now_s=sim.sim_time_s)
+            if out.fsm_state == "E_STOP":
+                estop_hit = True
+                self.assertEqual(out.stop_reason, BACKWARDS_WARNING_REV)
+                self.assertEqual(out.speed_pct, 0.0)
+                self.assertEqual(out.wheel_pct, 50.0)
+                break
+            ws = sim.step(out.wheel_pct, out.speed_pct, dt=dt)
+        self.assertTrue(estop_hit, "Expected reverse backwards-placement guard to latch E_STOP")
+
+        # Part B: Jitter (< backwards_guard_dist_px) must NOT false-trigger E_STOP, and gear interlock
+        # must reject D <-> R shifts while DRIVING or SAFETY_PAUSE, while allowing shifts in IDLE / E_STOP.
+        cl = _make_circle_waypoints(320.0, 180.0, 100.0, n=120, cw=True)
+        ctrl2 = OverheadPurePursuitController(OverheadDriveConfig(gear="R", direction="cw", backwards_guard_dist_px=10.0))
+        ctrl2.start(_make_world_state(cl, 320.0, 80.0, frame_id=1, ts=0.0, axis_angle_rad=0.0))
+        out_jit = ctrl2.step(_make_world_state(cl, 318.0, 80.0, frame_id=2, ts=0.05, axis_angle_rad=0.0), now_s=0.05)
+        self.assertEqual(out_jit.fsm_state, "DRIVING")
+
+        # Attempt to shift R -> D while DRIVING -> MUST be blocked
+        ctrl2.update_config(OverheadDriveConfig(gear="D", direction="cw"))
+        self.assertEqual(ctrl2.cfg.gear, "R", "Gear shift must be blocked during DRIVING")
+
+        # Attempt to shift R -> D while SAFETY_PAUSE -> MUST be blocked
+        ctrl2.trigger_safety_pause("LOST")
+        self.assertEqual(ctrl2.fsm_state, "SAFETY_PAUSE")
+        ctrl2.update_config(OverheadDriveConfig(gear="D", direction="cw"))
+        self.assertEqual(ctrl2.cfg.gear, "R", "Gear shift must be blocked during SAFETY_PAUSE")
+
+        # Shift R -> D while E_STOP -> MUST be allowed
+        ctrl2.trigger_estop("Manual")
+        ctrl2.update_config(OverheadDriveConfig(gear="D", direction="cw"))
+        self.assertEqual(ctrl2.cfg.gear, "D", "Gear shift must be allowed during E_STOP")
+
+        # Shift D -> R while IDLE -> MUST be allowed
+        ctrl2.clear_estop()
+        self.assertEqual(ctrl2.fsm_state, "IDLE")
+        ctrl2.update_config(OverheadDriveConfig(gear="R", direction="cw"))
+        self.assertEqual(ctrl2.cfg.gear, "R", "Gear shift must be allowed during IDLE")
+
+    # ------------------------------------------------------------------
+    # D36: Service & API Gear Interlock, Default D, Reset Preservation & Per-(mode, gear) Profiles
+    # ------------------------------------------------------------------
+    def test_d36_service_api_gear_interlock_reset_preservation_and_profiles(self) -> None:
+        from fastapi.testclient import TestClient
+        from src.app import app
+        from src.overhead_drive.service import get_overhead_drive_service
+
+        with TestClient(app) as client:
+            svc = get_overhead_drive_service()
+            try:
+                # 1. Connect in sim -> always defaults to D with sim+D defaults
+                r_conn = client.post("/api/overhead_drive/connect", json={"mode": "sim"})
+                self.assertEqual(r_conn.status_code, 200)
+                st = client.get("/api/overhead_drive/status").json()
+                self.assertEqual(st["gear"], "D")
+                self.assertEqual(st["config"]["gear"], "D")
+
+                # 2. Shift D -> R while IDLE -> allowed, auto-switches direction to CCW and loads sim+R defaults
+                r_rev = client.post("/api/overhead_drive/config", json={"config": {"gear": "R"}})
+                self.assertEqual(r_rev.status_code, 200)
+                j_rev = r_rev.json()
+                self.assertTrue(j_rev["ok"])
+                self.assertFalse(j_rev["rejected"])
+                self.assertEqual(j_rev["config"]["gear"], "R")
+                self.assertEqual(j_rev["config"]["direction"], "ccw")
+                self.assertAlmostEqual(j_rev["config"]["speed_cap"], 46.0, places=1)
+                self.assertAlmostEqual(j_rev["config"]["lookahead_px"], 34.0, places=1)
+                self.assertAlmostEqual(j_rev["config"]["steering_gain"], 1.05, places=2)
+
+                # 3. Start driving in R -> attempt to shift R -> D while DRIVING MUST be rejected
+                r_st = client.post("/api/overhead_drive/start")
+                self.assertTrue(r_st.json()["ok"])
+                time.sleep(0.10)
+                r_rej = client.post("/api/overhead_drive/config", json={"config": {"gear": "D"}})
+                j_rej = r_rej.json()
+                self.assertFalse(j_rej["ok"])
+                self.assertTrue(j_rej["rejected"])
+                self.assertEqual(j_rej["config"]["gear"], "R")
+
+                # 4. Reset MUST preserve active gear R (while returning to IDLE)
+                r_rst = client.post("/api/overhead_drive/reset")
+                self.assertTrue(r_rst.json()["ok"])
+                st_rst = client.get("/api/overhead_drive/status").json()
+                self.assertEqual(st_rst["fsm_state"], "IDLE")
+                self.assertEqual(st_rst["gear"], "R", "Reset must preserve active gear R")
+
+                # 5. Reconnect in live -> always resets gear back to D and loads live+D, then shift to live+R
+                r_live = client.post("/api/overhead_drive/connect", json={"mode": "live"})
+                self.assertTrue(r_live.json()["ok"])
+                st_live_d = client.get("/api/overhead_drive/status").json()
+                self.assertEqual(st_live_d["gear"], "D")
+                self.assertAlmostEqual(st_live_d["config"]["lookahead_px"], 75.0, places=1)
+                self.assertAlmostEqual(st_live_d["config"]["steering_gain"], 0.65, places=2)
+
+                r_live_r = client.post("/api/overhead_drive/config", json={"config": {"gear": "R"}})
+                j_lr = r_live_r.json()
+                self.assertTrue(j_lr["ok"])
+                self.assertEqual(j_lr["config"]["gear"], "R")
+                self.assertEqual(j_lr["config"]["direction"], "ccw")
+                self.assertAlmostEqual(j_lr["config"]["speed_cap"], 17.0, places=1)
+                self.assertAlmostEqual(j_lr["config"]["live_corner_floor"], 15.2, places=1)
+                self.assertAlmostEqual(j_lr["config"]["lookahead_px"], 70.0, places=1)
+                self.assertAlmostEqual(j_lr["config"]["steering_gain"], 0.60, places=2)
+                self.assertGreaterEqual(j_lr["config"]["wheelbase_px"], 14.0)
+
+                # Shift R -> D auto-switches direction back to CW; explicit direction override is preserved
+                r_back_d = client.post("/api/overhead_drive/config", json={"config": {"gear": "D"}})
+                self.assertEqual(r_back_d.json()["config"]["direction"], "cw")
+                r_exp = client.post("/api/overhead_drive/config", json={"config": {"gear": "R", "direction": "cw"}})
+                self.assertEqual(r_exp.json()["config"]["gear"], "R")
+                self.assertEqual(r_exp.json()["config"]["direction"], "cw")
+            finally:
+                svc.disconnect()
+
+    # ------------------------------------------------------------------
+    # D37: Reverse Safety Parity (Watchdog SAFETY_PAUSE, >=4 Frames Auto-Resume, E-STOP <=50ms, Non-Flooding UDP)
+    # ------------------------------------------------------------------
+    def test_d37_reverse_safety_parity_and_non_flooding_udp(self) -> None:
+        from src.overhead_drive.service import OverheadDriveService
+
+        cl = _make_circle_waypoints(320.0, 180.0, 100.0, n=80, cw=True)
+        cmds: list[tuple[float, float, float]] = []
+        state = {"fid": 1, "ts": time.perf_counter(), "status": "TRACKING", "x": 320.0, "y": 80.0}
+
+        def _ws_provider() -> OverheadWorldState:
+            return _make_world_state(
+                cl,
+                state["x"],
+                state["y"],
+                frame_id=state["fid"],
+                ts=state["ts"],
+                status=state["status"],
+                axis_angle_rad=0.0,
+            )
+
+        def _act(w: float, s: float) -> None:
+            cmds.append((time.perf_counter(), w, s))
+
+        auth = ControlAuthorityLock()
+        svc = OverheadDriveService(
+            authority=auth,
+            world_state_provider=_ws_provider,
+            actuator_callback=_act,
+            live_source_starter=lambda: "Mock Live Rev",
+        )
+        try:
+            svc.connect(mode="live")
+            svc.update_config({"gear": "R", "direction": "cw", "record_fpv_video": False, "fpv_stream_enabled": False})
+            ok, msg = svc.start_driving()
+            self.assertTrue(ok, msg)
+
+            # Feed 5 distinct fresh frames -> expect <= 6 driving commands (non-flooding!) and negative speed
+            cmds.clear()
+            for i in range(5):
+                state["fid"] += 1
+                state["ts"] = time.perf_counter()
+                state["x"] = 320.0 + i * 2.0
+                time.sleep(0.045)
+            rev_cmds = [c for c in cmds if c[2] < 0.0]
+            self.assertGreaterEqual(len(rev_cmds), 3)
+            self.assertLessEqual(len(rev_cmds), 7, f"UDP flood detected in Reverse: {len(rev_cmds)} cmds for 5 frames")
+            for _, _, sp in rev_cmds:
+                self.assertGreaterEqual(sp, -17.0 - 1e-6)
+
+            # Inject LOST -> SAFETY_PAUSE with zero throttle within <= 50 ms
+            state["fid"] += 1
+            state["ts"] = time.perf_counter()
+            state["status"] = "LOST"
+            time.sleep(0.06)
+            self.assertEqual(svc.get_status()["fsm_state"], "SAFETY_PAUSE")
+            self.assertEqual(cmds[-1][2], 0.0)
+
+            # Recover with 4 distinct valid frames -> auto-resumes DRIVING in R
+            state["status"] = "TRACKING"
+            for _ in range(5):
+                state["fid"] += 1
+                state["ts"] = time.perf_counter()
+                time.sleep(0.04)
+            self.assertEqual(svc.get_status()["fsm_state"], "DRIVING")
+
+            # Trigger E-STOP -> <= 50 ms immediate zero throttle & latched
+            t0 = time.perf_counter()
+            out = svc.trigger_estop("Reverse SPACE test")
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertLessEqual(dt_ms, 50.0)
+            self.assertEqual(out.fsm_state, "E_STOP")
+            self.assertEqual(out.speed_pct, 0.0)
+            self.assertEqual(cmds[-1][2], 0.0)
+        finally:
+            svc.disconnect()
+            auth.force_release_all()
+
+    # ------------------------------------------------------------------
+    # D38: Post-Finish Reverse ZIP Export (summary.json, summary.csv, telemetry.csv & MP4s)
+    # ------------------------------------------------------------------
+    def test_d38_reverse_post_finish_zip_export(self) -> None:
+        import csv
+        import io
+        import json
+        import shutil
+        import zipfile
+        from fastapi.testclient import TestClient
+        from src.app import app
+        from src.overhead_drive.service import OVERHEAD_EXPORTS_ROOT, TELEMETRY_CSV_HEADER, get_overhead_drive_service
+
+        created_dir = None
+        with TestClient(app) as client:
+            svc = get_overhead_drive_service()
+            try:
+                client.post("/api/overhead_drive/connect", json={"mode": "sim"})
+                client.post("/api/overhead_drive/config", json={"config": {"gear": "R", "record_fpv_video": True}})
+                client.post("/api/overhead_drive/start")
+                time.sleep(0.55)
+                r_fin = client.post("/api/overhead_drive/finish")
+                jf = r_fin.json()
+                self.assertTrue(jf["ok"] and jf["export_ready"] and jf["last_export_id"])
+                run_id = jf["last_export_id"]
+                created_dir = OVERHEAD_EXPORTS_ROOT / run_id
+
+                dl = client.get(f"/api/overhead_drive/exports/{run_id}/download")
+                self.assertEqual(dl.status_code, 200)
+                with zipfile.ZipFile(io.BytesIO(dl.content), "r") as zf:
+                    names = set(zf.namelist())
+                    for req_name in ("summary.json", "summary.csv", "telemetry.csv", "raw_overhead.mp4", "overlay_overhead.mp4"):
+                        self.assertIn(req_name, names)
+                    sj = json.loads(zf.read("summary.json").decode("utf-8"))
+                    self.assertEqual(sj.get("gear"), "R")
+
+                    scsv = list(csv.DictReader(io.StringIO(zf.read("summary.csv").decode("utf-8"))))
+                    self.assertTrue(len(scsv) >= 1 and scsv[0].get("gear") == "R")
+
+                    trows = list(csv.reader(io.StringIO(zf.read("telemetry.csv").decode("utf-8"))))
+                    self.assertEqual(trows[0], TELEMETRY_CSV_HEADER)
+                    self.assertEqual(trows[0][-1], "gear")
+                    self.assertGreaterEqual(len(trows), 3)
+                    spd_idx = trows[0].index("speed_pct")
+                    gear_idx = trows[0].index("gear")
+                    self.assertTrue(all(r[gear_idx] == "R" for r in trows[1:]))
+                    self.assertTrue(any(float(r[spd_idx]) < 0.0 for r in trows[1:]))
+
+                for mp4_name in ("raw_overhead.mp4", "overlay_overhead.mp4"):
+                    cap = cv2.VideoCapture(str(created_dir / mp4_name))
+                    try:
+                        ok_fr, fr = cap.read()
+                        self.assertTrue(ok_fr and fr is not None and fr.size > 0, f"{mp4_name} unreadable")
+                    finally:
+                        cap.release()
+            finally:
+                svc.disconnect()
+                if created_dir is not None and created_dir.exists():
+                    shutil.rmtree(created_dir, ignore_errors=True)
+
+    # ------------------------------------------------------------------
+    # D39: Zero Forward D Regression After D->R->D Cycle & Mechanical Shifter UI Contract
+    # ------------------------------------------------------------------
+    def test_d39_zero_forward_regression_and_mechanical_shifter_ui_contract(self) -> None:
+        from fastapi.testclient import TestClient
+        from src.app import app
+        from src.overhead_drive.service import get_overhead_drive_service
+
+        with TestClient(app) as client:
+            svc = get_overhead_drive_service()
+            try:
+                # Verify D -> R -> D restores exact untouched Forward D defaults
+                client.post("/api/overhead_drive/connect", json={"mode": "live"})
+                d_before = client.get("/api/overhead_drive/status").json()["config"]
+                client.post("/api/overhead_drive/config", json={"config": {"gear": "R"}})
+                client.post("/api/overhead_drive/config", json={"config": {"gear": "D"}})
+                d_after = client.get("/api/overhead_drive/status").json()["config"]
+                self.assertEqual(d_after["gear"], "D")
+                self.assertAlmostEqual(d_after["lookahead_px"], d_before["lookahead_px"], places=1)
+                self.assertAlmostEqual(d_after["min_lookahead_px"], d_before["min_lookahead_px"], places=1)
+                self.assertAlmostEqual(d_after["steering_gain"], d_before["steering_gain"], places=2)
+                self.assertAlmostEqual(d_after["live_corner_floor"], d_before["live_corner_floor"], places=2)
+
+                # Verify mechanical shifter UI contract in HTML/JS
+                html = client.get("/").text
+                for token in (
+                    'id="odGearShifter"',
+                    'id="odGearKnob"',
+                    'id="odBtnGearD"',
+                    'id="odBtnGearR"',
+                    'id="odRevBadge"',
+                    "KeyG",
+                    "Math.abs(spd)",
+                    "Gear (D/R)",
+                ):
+                    self.assertIn(token, html, f"Missing mechanical shifter UI token: {token}")
+            finally:
+                svc.disconnect()
+
+    # ------------------------------------------------------------------
+    # D40: Slow-Creep Reverse Turning (8-12 px/s) Continuously Updates Heading Without Freezing
+    # ------------------------------------------------------------------
+    def test_d40_slow_creep_reverse_heading_never_freezes(self) -> None:
+        # Simulate a slow reverse car crawling at ~10 px/s (~0.45 px/frame @ 22 FPS)
+        # around a 90-degree CCW arc (R=80 px) over ~2.5s in live_mode=True.
+        # Previously, a 4-frame ring buffer (< 2 px in 4 frames) froze heading_rad completely!
+        cx, cy, r = 320.0, 180.0, 80.0
+        cl = _make_circle_waypoints(cx, cy, r, n=120, cw=True)
+        cfg = OverheadDriveConfig(
+            gear="R",
+            direction="ccw",
+            live_mode=True,
+            wheelbase_px=20.4,
+            speed_cap=16.0,
+            live_corner_floor=14.2,
+            lookahead_px=70.0,
+            min_lookahead_px=48.0,
+            steering_gain=0.60,
+            latency_comp_s=0.14,
+        )
+        ctrl = OverheadPurePursuitController(cfg)
+
+        # Start at rightmost point (cx + r, cy), CCW tangent is UP (-pi/2 rad in Y-down coords)
+        x0, y0 = cx + r, cy
+        ws0 = _make_world_state(cl, x0, y0, frame_id=1, ts=0.0, vx=0.0, vy=0.0, axis_angle_rad=math.pi / 2.0)
+        ok, msg = ctrl.start(ws0)
+        self.assertTrue(ok, msg)
+
+        # Crawl slowly along CCW circle at ~10 px/s for 60 frames (~2.7s -> ~27 px arc -> ~20 deg turn,
+        # continue to 160 frames ~7.3s -> ~73 px arc -> ~52 deg turn)
+        dt = 1.0 / 22.0
+        v_slow = 10.0  # px/s (~0.45 px/frame, well below old 4.5px/3-frame cutoff!)
+        ang_rate = v_slow / r  # rad/s
+        last_out = None
+        for k in range(1, 160):
+            t_s = k * dt
+            # CCW in Y-down: angle decreases from 0 -> -pi/2
+            phi = -ang_rate * t_s
+            px = cx + r * math.cos(phi)
+            py = cy + r * math.sin(phi)
+            # Instantaneous velocity tangent
+            vx = v_slow * math.sin(phi)
+            vy = -v_slow * math.cos(phi)
+            # Inject noisy axis_angle_rad to confirm it stays ignored while moving
+            ws = _make_world_state(
+                cl, px, py, frame_id=k + 1, ts=t_s, vx=vx, vy=vy, axis_angle_rad=0.25 if k % 2 else 1.35
+            )
+            last_out = ctrl.step(ws, now_s=t_s)
+            self.assertEqual(last_out.fsm_state, "DRIVING")
+
+        assert last_out is not None and last_out.heading_rad is not None
+        # True final travel tangent at phi_end = -ang_rate * (159*dt) is phi_end - pi/2
+        phi_end = -ang_rate * (159 * dt)
+        true_tangent = wrap_pi(phi_end - math.pi / 2.0)
+        init_tangent = -math.pi / 2.0
+        hdg_err_deg = abs(math.degrees(wrap_pi(last_out.heading_rad - true_tangent)))
+        moved_from_init_deg = abs(math.degrees(wrap_pi(last_out.heading_rad - init_tangent)))
+        self.assertGreater(moved_from_init_deg, 30.0, "heading_rad froze instead of tracking slow turn")
+        self.assertLess(hdg_err_deg, 18.0, f"Slow-creep heading_rad lagged/froze: err={hdg_err_deg:.1f} deg")
+
+    # ------------------------------------------------------------------
+    # D41: Speed-Gated Steering-Drag Compensation (live+R ONLY)
+    # ------------------------------------------------------------------
+    def test_d41_live_reverse_speed_gated_steering_drag_compensation(self) -> None:
+        # Tight CCW circle (R=65 px) produces high steering load (>75%) in live+R.
+        cl = _make_circle_waypoints(320.0, 180.0, 65.0, n=120, cw=True)
+        cfg_live_r = OverheadDriveConfig(
+            gear="R",
+            direction="ccw",
+            live_mode=True,
+            wheelbase_px=20.4,
+            speed_cap=17.0,
+            live_corner_floor=15.2,
+            lookahead_px=70.0,
+            min_lookahead_px=48.0,
+            steering_gain=0.60,
+            latency_comp_s=0.0,
+        )
+
+        # Case 1: Bogged down (speed_px_s = 13 px/s) under high steering load -> boosts throttle smoothly <= speed_cap
+        ctrl_bog = OverheadPurePursuitController(cfg_live_r)
+        ctrl_bog.start(_make_world_state(cl, 320.0, 115.0, frame_id=1, ts=0.0, vx=0.0, vy=0.0, axis_angle_rad=0.0))
+        out_bog = None
+        for k in range(1, 10):
+            # Move slightly left (-x, CCW at top of circle) at bogged speed 13 px/s
+            ws = _make_world_state(cl, 320.0 - k * 0.6, 115.0, frame_id=k + 1, ts=k * 0.05, vx=-13.0, vy=0.0)
+            out_bog = ctrl_bog.step(ws, now_s=k * 0.05)
+        assert out_bog is not None
+        self.assertGreater(abs(out_bog.wheel_pct - 50.0), 25.0, "Expected high steering load on tight circle")
+        self.assertGreater(abs(out_bog.speed_pct), 15.6, f"Expected drag boost above floor 15.2%, got {out_bog.speed_pct}")
+        self.assertLessEqual(abs(out_bog.speed_pct), cfg_live_r.speed_cap + 1e-6)
+
+        # Case 2: Same tight turn while already cruising (speed_px_s = 55 px/s >= 45) -> 0.0 extra drag boost
+        ctrl_fast = OverheadPurePursuitController(cfg_live_r)
+        ctrl_fast.start(_make_world_state(cl, 320.0, 115.0, frame_id=1, ts=0.0, vx=0.0, vy=0.0, axis_angle_rad=0.0))
+        out_fast = None
+        for k in range(1, 10):
+            ws = _make_world_state(cl, 320.0 - k * 0.6, 115.0, frame_id=k + 1, ts=k * 0.05, vx=-55.0, vy=0.0)
+            out_fast = ctrl_fast.step(ws, now_s=k * 0.05)
+        assert out_fast is not None
+        self.assertAlmostEqual(ctrl_fast._drag_boost_ema, 0.0, places=5)
+        self.assertLess(abs(out_fast.speed_pct), abs(out_bog.speed_pct) - 0.3)
+
+        # Case 3: live+D and sim+R remain completely unaffected (_drag_boost_ema == 0.0)
+        cfg_live_d = OverheadDriveConfig(
+            gear="D", direction="cw", live_mode=True, wheelbase_px=20.4, speed_cap=16.0, live_corner_floor=14.8
+        )
+        ctrl_d = OverheadPurePursuitController(cfg_live_d)
+        ctrl_d.start(_make_world_state(cl, 320.0, 115.0, frame_id=1, ts=0.0, vx=0.0, vy=0.0, axis_angle_rad=0.0))
+        ctrl_d.step(_make_world_state(cl, 321.0, 115.0, frame_id=2, ts=0.05, vx=10.0, vy=0.0), now_s=0.05)
+        self.assertEqual(ctrl_d._drag_boost_ema, 0.0)
+
+        cfg_sim_r = OverheadDriveConfig(
+            gear="R", direction="ccw", live_mode=False, wheelbase_px=4.0, speed_cap=46.0, corner_speed_floor=28.0
+        )
+        ctrl_sr = OverheadPurePursuitController(cfg_sim_r)
+        ctrl_sr.start(_make_world_state(cl, 320.0, 115.0, frame_id=1, ts=0.0, vx=0.0, vy=0.0, axis_angle_rad=0.0))
+        ctrl_sr.step(_make_world_state(cl, 319.0, 115.0, frame_id=2, ts=0.05, vx=-10.0, vy=0.0), now_s=0.05)
+        self.assertEqual(ctrl_sr._drag_boost_ema, 0.0)
+
+    # ------------------------------------------------------------------
+    # D42: Straightness-Gated Speed-Dynamic Lookahead & Zero d_alpha in live+R
+    # ------------------------------------------------------------------
+    def test_d42_live_reverse_speed_dynamic_lookahead_and_no_d_alpha_jitter(self) -> None:
+        # 1. Build an elongated stadium loop with a true flat straightaway (kappa ~ 0)
+        #    and tight semicircular ends (R=55 px, kappa ~ 0.018 > 0.012).
+        pts: list[tuple[float, float]] = []
+        # Top straight (left -> right): x=180..460, y=100
+        for x in np.linspace(180.0, 460.0, 50, endpoint=False):
+            pts.append((float(x), 100.0))
+        # Right semicircle: center=(460, 155), r=55, -pi/2 -> +pi/2
+        for a in np.linspace(-math.pi / 2.0, math.pi / 2.0, 35, endpoint=False):
+            pts.append((float(460.0 + 55.0 * math.cos(a)), float(155.0 + 55.0 * math.sin(a))))
+        # Bottom straight (right -> left): x=460..180, y=210
+        for x in np.linspace(460.0, 180.0, 50, endpoint=False):
+            pts.append((float(x), 210.0))
+        # Left semicircle: center=(180, 155), r=55, +pi/2 -> +3*pi/2
+        for a in np.linspace(math.pi / 2.0, 1.5 * math.pi, 35, endpoint=False):
+            pts.append((float(180.0 + 55.0 * math.cos(a)), float(155.0 + 55.0 * math.sin(a))))
+
+        cfg_lr = OverheadDriveConfig(
+            gear="R",
+            direction="ccw",
+            live_mode=True,
+            wheelbase_px=20.4,
+            speed_cap=17.0,
+            live_corner_floor=15.2,
+            lookahead_px=70.0,
+            min_lookahead_px=48.0,
+            steering_gain=0.60,
+            latency_comp_s=0.0,
+        )
+
+        # Fast straightaway (bottom straight moving L->R at 90 px/s, kappa ~ 0) -> l_eff extends to ~85..95 px
+        ctrl_str = OverheadPurePursuitController(cfg_lr)
+        ctrl_str.start(_make_world_state(pts, 250.0, 210.0, frame_id=1, ts=0.0, vx=0.0, vy=0.0, axis_angle_rad=0.0))
+        out_fast_str = ctrl_str.step(
+            _make_world_state(pts, 255.0, 210.0, frame_id=2, ts=0.05, vx=90.0, vy=0.0), now_s=0.05
+        )
+        self.assertGreaterEqual(out_fast_str.l_eff, 82.0, f"Expected extended straightaway l_eff, got {out_fast_str.l_eff}")
+        self.assertLessEqual(out_fast_str.l_eff, 96.0)
+
+        # High curvature hairpin (R=55, kappa ~ 0.018 >= 0.012) at 90 px/s -> extra_la == 0, l_eff <= base lookahead_px
+        ctrl_crv = OverheadPurePursuitController(cfg_lr)
+        ctrl_crv.start(_make_world_state(pts, 515.0, 155.0, frame_id=1, ts=0.0, vx=0.0, vy=0.0, axis_angle_rad=math.pi / 2.0))
+        out_fast_crv = ctrl_crv.step(
+            _make_world_state(pts, 515.0, 150.0, frame_id=2, ts=0.05, vx=0.0, vy=-90.0), now_s=0.05
+        )
+        self.assertLess(out_fast_crv.l_eff, cfg_lr.lookahead_px, f"Expected curved l_eff < 70 px, got {out_fast_crv.l_eff}")
+
+        # 2. Verify live+R applies ZERO d_alpha amplification on frame-to-frame alpha step
+        c_zero = OverheadPurePursuitController(cfg_lr)
+        c_zero.start(_make_world_state(pts, 250.0, 210.0, frame_id=1, ts=0.0, vx=0.0, vy=0.0, axis_angle_rad=0.0))
+        c_zero._last_alpha = 0.0
+        o_a = c_zero.step(_make_world_state(pts, 252.0, 222.0, frame_id=2, ts=0.05, vx=20.0, vy=0.0), now_s=0.05)
+
+        c_prev = OverheadPurePursuitController(cfg_lr)
+        c_prev.start(_make_world_state(pts, 250.0, 210.0, frame_id=1, ts=0.0, vx=0.0, vy=0.0, axis_angle_rad=0.0))
+        c_prev._last_alpha = -0.50  # Large artificial prior alpha step -> would shift output if d_alpha were active!
+        o_b = c_prev.step(_make_world_state(pts, 252.0, 222.0, frame_id=2, ts=0.05, vx=20.0, vy=0.0), now_s=0.05)
+        self.assertAlmostEqual(
+            o_a.wheel_pct,
+            o_b.wheel_pct,
+            places=2,
+            msg=f"live+R must not amplify d_alpha jitter ({o_a.wheel_pct} vs {o_b.wheel_pct})",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -26,6 +26,9 @@ from src.overhead_drive.types import DriveControlOutput, OverheadDriveConfig
 from src.referee.types import CarPose, OverheadWorldState
 
 BACKWARDS_WARNING = "Car facing opposite to selected direction — rotate car or flip CW/CCW"
+BACKWARDS_WARNING_REV = (
+    "Car moving opposite to selected direction in Reverse — rotate car 180 deg (rear-first) or flip CW/CCW"
+)
 
 
 def wrap_pi(angle: float) -> float:
@@ -94,12 +97,17 @@ class OverheadPurePursuitController:
         self._last_wheel_pct: float = 50.0
         self._slew_wheel_pct: float = 50.0
         self._last_delta_rad: float = 0.0
+        self._last_alpha: float = 0.0
+        self._drag_boost_ema: float = 0.0
 
     def update_config(self, config: OverheadDriveConfig) -> None:
         old_dir = self.cfg.direction
-        # Prevent mid-drive 180-degree direction reversal while DRIVING or SAFETY_PAUSE
+        old_gear = self.cfg.gear
+        # Prevent mid-drive 180-degree direction reversal or gear shift while DRIVING or SAFETY_PAUSE
         if config.direction != old_dir and self.fsm_state in ("DRIVING", "SAFETY_PAUSE"):
             config.direction = old_dir
+        if config.gear != old_gear and self.fsm_state in ("DRIVING", "SAFETY_PAUSE"):
+            config.gear = old_gear
         self.cfg = config
         if config.direction != old_dir:
             # Invalidate path cache so CW/CCW flips immediately in IDLE / E_STOP
@@ -107,6 +115,10 @@ class OverheadPurePursuitController:
             if self.fsm_state == "IDLE":
                 self._heading_rad = None
                 self._heading_source = "none"
+        if config.gear != old_gear and self.fsm_state == "IDLE":
+            self._heading_rad = None
+            self._heading_source = "none"
+            self._last_alpha = 0.0
 
     def reset_to_idle(self) -> None:
         self.fsm_state = "IDLE"
@@ -123,6 +135,8 @@ class OverheadPurePursuitController:
         self._last_wheel_pct = 50.0
         self._slew_wheel_pct = 50.0
         self._last_delta_rad = 0.0
+        self._last_alpha = 0.0
+        self._drag_boost_ema = 0.0
 
     def trigger_estop(self, reason: str = "Manual E-STOP") -> DriveControlOutput:
         """Strictly latched hard stop (never auto-resumes)."""
@@ -132,9 +146,12 @@ class OverheadPurePursuitController:
         self._last_wheel_pct = 50.0
         self._slew_wheel_pct = 50.0
         self._last_delta_rad = 0.0
+        self._last_alpha = 0.0
+        self._drag_boost_ema = 0.0
         return DriveControlOutput(
             wheel_pct=50.0,
             speed_pct=0.0,
+            gear=self.cfg.gear,
             fsm_state="E_STOP",
             stop_reason=reason,
             heading_rad=self._heading_rad,
@@ -167,6 +184,7 @@ class OverheadPurePursuitController:
         self._last_wheel_pct = 50.0
         self._slew_wheel_pct = 50.0
         self._last_delta_rad = 0.0
+        self._drag_boost_ema = 0.0
         return DriveControlOutput(
             wheel_pct=50.0,
             speed_pct=0.0,
@@ -198,6 +216,7 @@ class OverheadPurePursuitController:
         self._heading_rad, self._heading_source = self._lock_stationary_heading(
             pose.axis_angle_rad, (tx, ty)
         )
+        self._drag_boost_ema = 0.0
         self._launch_xy = (pose.x, pose.y)
         self._launch_tangent = (tx, ty)
         self._launch_verified = False
@@ -352,6 +371,7 @@ class OverheadPurePursuitController:
             return DriveControlOutput(
                 wheel_pct=50.0,
                 speed_pct=0.0,
+                gear=self.cfg.gear,
                 fsm_state="E_STOP",
                 stop_reason=self.stop_reason,
                 heading_rad=self._heading_rad,
@@ -365,6 +385,7 @@ class OverheadPurePursuitController:
             return DriveControlOutput(
                 wheel_pct=50.0,
                 speed_pct=0.0,
+                gear=self.cfg.gear,
                 fsm_state="IDLE",
                 heading_rad=self._heading_rad,
                 heading_source=self._heading_source,
@@ -424,6 +445,7 @@ class OverheadPurePursuitController:
                 return DriveControlOutput(
                     wheel_pct=50.0,
                     speed_pct=0.0,
+                    gear=self.cfg.gear,
                     fsm_state="SAFETY_PAUSE",
                     stop_reason=self.stop_reason,
                     heading_rad=self._heading_rad,
@@ -464,22 +486,26 @@ class OverheadPurePursuitController:
         # Update heading fusion & backwards-placement guard ONLY on new distinct frames
         if is_new_frame and not repositioned:
             self._pos_history.append((float(world_state.timestamp_s), float(pose.x), float(pose.y)))
-            if len(self._pos_history) > 4:
-                self._pos_history = self._pos_history[-4:]
+            max_hist = 30 if self.cfg.live_mode else 4
+            if len(self._pos_history) > max_hist:
+                self._pos_history = self._pos_history[-max_hist:]
 
             speed_px_s = math.hypot(pose.vx, pose.vy)
             vel_hdg = math.atan2(pose.vy, pose.vx) if speed_px_s >= 15.0 else None
 
             if self.cfg.live_mode:
-                # Live mode: ignore noisy LED/shadow axis_angle_rad once moving; fuse strictly
-                # from low-lag multi-frame displacement (falling back to velocity vector).
+                # Live mode: ignore noisy LED/shadow axis_angle_rad once moving; use a
+                # distance-anchored history walk (newest -> oldest, first point >= 5.0 px)
+                # so fast driving stays low-lag (1-2 frames) while slow reverse cornering
+                # (6-15 px/s) never freezes heading_rad.
                 disp_hdg: Optional[float] = None
-                if len(self._pos_history) >= 2:
-                    _, ox, oy = self._pos_history[0]
+                for k in range(len(self._pos_history) - 2, -1, -1):
+                    _, ox, oy = self._pos_history[k]
                     dx_h = float(pose.x) - ox
                     dy_h = float(pose.y) - oy
-                    if math.hypot(dx_h, dy_h) >= 4.5:
+                    if math.hypot(dx_h, dy_h) >= 5.0:
                         disp_hdg = math.atan2(dy_h, dx_h)
+                        break
                 if disp_hdg is not None:
                     err = wrap_pi(disp_hdg - self._heading_rad)
                     self._heading_rad = wrap_pi(self._heading_rad + 0.55 * err)
@@ -514,14 +540,20 @@ class OverheadPurePursuitController:
                     ltx, lty = self._launch_tangent
                     dot = (dx_l * ltx + dy_l * lty) / max(1e-6, disp)
                     if dot < -0.35:
-                        return self.trigger_estop(BACKWARDS_WARNING)
+                        warn = BACKWARDS_WARNING_REV if self.cfg.gear == "R" else BACKWARDS_WARNING
+                        return self.trigger_estop(warn)
                     if dot > 0.35 and disp >= self.cfg.backwards_guard_dist_px * 1.6:
                         self._launch_verified = True
 
-        # Kinematic forward prediction compensating camera+UDP latency + actual frame age
+        is_reverse = self.cfg.gear == "R"
+
+        # Kinematic forward prediction along travel direction compensating camera+UDP latency + frame age
         dt_comp = min(0.32, float(self.cfg.latency_comp_s) + min(0.12, frame_age_s))
         speed_px_s = math.hypot(pose.vx, pose.vy)
         raw_omega = (speed_px_s / max(4.0, float(self.cfg.wheelbase_px))) * math.tan(self._last_delta_rad)
+        if is_reverse:
+            # In reverse (v < 0), Ackermann yaw rate inverts: omega = -(|v| / L) * tan(delta)
+            raw_omega = -raw_omega
         omega = float(np.clip(raw_omega, -6.0, 6.0))
         omega_w = 0.45 if self.cfg.live_mode else 0.65
         pred_heading = wrap_pi(self._heading_rad + omega * dt_comp * omega_w)
@@ -533,30 +565,68 @@ class OverheadPurePursuitController:
         kappa_ahead = self._max_curvature_ahead(idx_near, self.cfg.lookahead_px * 1.75)
 
         # Curvature-aware lookahead shortening to prevent inner-border chord-cutting
-        # Live mode keeps a calmer lookahead (10.0 vs 18.0 in sim) for smooth steering without zigzag.
-        kappa_scale = 10.0 if self.cfg.live_mode else 18.0
-        l_eff = float(
-            np.clip(
-                self.cfg.lookahead_px / (1.0 + kappa_scale * kappa_ahead),
-                self.cfg.min_lookahead_px,
-                self.cfg.lookahead_px,
+        # Forward D keeps exact existing gains; Reverse R uses calmer lookahead shortening to prevent jackknifing.
+        if is_reverse:
+            kappa_scale = 8.0 if self.cfg.live_mode else 12.0
+        else:
+            kappa_scale = 10.0 if self.cfg.live_mode else 18.0
+        if is_reverse and self.cfg.live_mode:
+            # Straightness-gated speed-dynamic lookahead (live+R ONLY): calms fast straightaway hunting
+            # without dulling hairpin entry (extra_la drops to 0.0 when kappa_ahead >= 0.012).
+            straight_factor = max(0.0, 1.0 - kappa_ahead / 0.012)
+            extra_la = min(25.0, 0.40 * max(0.0, speed_px_s - 40.0)) * straight_factor
+            l_eff = float(
+                max(
+                    self.cfg.min_lookahead_px,
+                    (self.cfg.lookahead_px + extra_la) / (1.0 + kappa_scale * kappa_ahead),
+                )
             )
-        )
+        else:
+            l_eff = float(
+                np.clip(
+                    self.cfg.lookahead_px / (1.0 + kappa_scale * kappa_ahead),
+                    self.cfg.min_lookahead_px,
+                    self.cfg.lookahead_px,
+                )
+            )
         _, lookahead_pt = self._point_ahead_by_arc(idx_near, l_eff)
 
         alpha = wrap_pi(math.atan2(lookahead_pt[1] - pred_y, lookahead_pt[0] - pred_x) - pred_heading)
+        d_alpha = wrap_pi(alpha - self._last_alpha)
+        if is_new_frame:
+            self._last_alpha = alpha
 
         # Pure-Pursuit Ackermann steering in Y-down image coords:
-        # alpha > 0 -> target is to driver's right (CW) -> wheel_pct > 50 (Right)
-        # alpha < 0 -> target is to driver's left (CCW) -> wheel_pct < 50 (Left)
+        # Forward D: alpha > 0 -> right (CW) -> wheel_pct > 50 (Right)
+        # Reverse R: alpha > 0 -> rear turns right (CW) -> wheel_pct < 50 (Left, inverted Ackermann sign)
+        # Derivative term (0.18 * d_alpha) stays strictly in sim+R; live+R uses 0.0 to avoid camera jitter amplification.
+        alpha_eff = wrap_pi(alpha + 0.18 * d_alpha) if (is_reverse and not self.cfg.live_mode) else alpha
         delta_rad = math.atan(
-            (2.0 * self.cfg.wheelbase_px * math.sin(alpha)) / max(10.0, l_eff)
+            (2.0 * self.cfg.wheelbase_px * math.sin(alpha_eff)) / max(10.0, l_eff)
         ) * float(self.cfg.steering_gain)
+        if is_reverse:
+            delta_rad = -delta_rad
         max_steer_rad = math.radians(max(5.0, float(self.cfg.max_steer_deg)))
         raw_wheel = float(np.clip(50.0 + (delta_rad / max_steer_rad) * 50.0, 0.0, 100.0))
 
-        # Steering smoothing + per-frame slew-rate limiter in live mode (prevents 0<->100 bang-bang)
-        if self.cfg.live_mode:
+        # Steering smoothing + per-frame slew-rate limiter (tighter in Reverse to damp rear-steer oscillation)
+        if is_reverse:
+            if self.cfg.live_mode:
+                smooth_wheel = 0.50 * raw_wheel + 0.50 * self._last_wheel_pct
+                max_step = 16.0
+            else:
+                smooth_wheel = 0.65 * raw_wheel + 0.35 * self._last_wheel_pct
+                max_step = 18.0
+            wheel_pct = float(
+                np.clip(
+                    smooth_wheel,
+                    self._slew_wheel_pct - max_step,
+                    self._slew_wheel_pct + max_step,
+                )
+            )
+            if is_new_frame:
+                self._slew_wheel_pct = wheel_pct
+        elif self.cfg.live_mode:
             smooth_wheel = 0.55 * raw_wheel + 0.45 * self._last_wheel_pct
             max_step = 22.0
             wheel_pct = float(
@@ -574,7 +644,7 @@ class OverheadPurePursuitController:
         self._last_delta_rad = ((wheel_pct - 50.0) / 50.0) * max_steer_rad
 
         # Curvature-aware speed modulation strictly clamped <= speed_cap
-        # Live physical car uses calibrated motor floor (~14.5%, matching Live Control) so corners never stall;
+        # Live physical car uses calibrated motor floor so corners never stall;
         # Sim mode keeps its proportional floor untouched.
         if self.cfg.live_mode:
             floor_base = float(self.cfg.live_corner_floor)
@@ -587,16 +657,30 @@ class OverheadPurePursuitController:
                 eff_corner_floor = float(self.cfg.speed_cap)
         else:
             eff_corner_floor = min(float(self.cfg.corner_speed_floor), float(self.cfg.speed_cap) * 0.72)
-        curve_slow = min(1.0, 14.0 * kappa_ahead + 0.65 * abs(alpha))
-        speed_pct = eff_corner_floor + (1.0 - curve_slow) * (
+        if is_reverse:
+            curve_slow = min(1.0, 18.0 * kappa_ahead + 0.85 * abs(alpha))
+        else:
+            curve_slow = min(1.0, 14.0 * kappa_ahead + 0.65 * abs(alpha))
+        speed_mag = eff_corner_floor + (1.0 - curve_slow) * (
             self.cfg.speed_cap - eff_corner_floor
         )
-        speed_pct = float(np.clip(speed_pct, 0.0, self.cfg.speed_cap))
+        # Speed-gated steering-drag compensation (live+R ONLY): counters asymmetric steering
+        # scrub drag when bogged down in sharp reverse corners without over-accelerating fast turns.
+        if is_reverse and self.cfg.live_mode:
+            steer_load = float(np.clip((abs(wheel_pct - 50.0) - 20.0) / 30.0, 0.0, 1.0))
+            bog_factor = float(np.clip((45.0 - speed_px_s) / 20.0, 0.0, 1.0))
+            raw_boost = 1.8 * steer_load * bog_factor
+            if is_new_frame:
+                self._drag_boost_ema = 0.35 * raw_boost + 0.65 * self._drag_boost_ema
+            speed_mag += self._drag_boost_ema
+        speed_mag = float(np.clip(speed_mag, 0.0, self.cfg.speed_cap))
+        speed_pct = -speed_mag if is_reverse else speed_mag
 
         arc = self._build_planned_arc(pose.x, pose.y, self._heading_rad, lookahead_pt)
         return DriveControlOutput(
             wheel_pct=round(wheel_pct, 2),
             speed_pct=round(speed_pct, 2),
+            gear=self.cfg.gear,
             fsm_state="DRIVING",
             stop_reason="",
             heading_rad=self._heading_rad,

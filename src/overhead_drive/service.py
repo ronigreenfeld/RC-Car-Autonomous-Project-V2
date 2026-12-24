@@ -82,6 +82,7 @@ TELEMETRY_CSV_HEADER = [
     "cte_px",
     "wheelbase_px",
     "frame_age_ms",
+    "gear",
 ]
 
 
@@ -138,6 +139,7 @@ def render_sim_drive_overlay(
     lpm: float,
     off_track: int,
     latency_ms: int,
+    gear: str = "D",
 ) -> np.ndarray:
     """Render full Overhead Drive diagnostic overlay on topdown closed-loop sim frame."""
     img = topdown_bgr.copy()
@@ -196,11 +198,17 @@ def render_sim_drive_overlay(
         "E_STOP": (70, 70, 255),
     }
     st_col = st_colors.get(out.fsm_state, (220, 225, 235))
+    gear_u = "R" if str(gear).upper() == "R" else "D"
+    x_txt = 10
+    if gear_u == "R":
+        cv2.rectangle(img, (6, 4), (54, 24), (24, 95, 235), -1)
+        cv2.putText(img, "REV", (13, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (255, 255, 255), 1, cv2.LINE_AA)
+        x_txt = 62
     hud = (
-        f"OVERHEAD DRIVE | {direction.upper()} | {out.fsm_state} | "
+        f"OVERHEAD DRIVE | {gear_u} | {direction.upper()} | {out.fsm_state} | "
         f"L:{laps} ({lpm:.1f} LPM) | Off:{off_track} | Delay:{latency_ms}ms"
     )
-    cv2.putText(img, hud, (10, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.46, st_col, 1, cv2.LINE_AA)
+    cv2.putText(img, hud, (x_txt, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.45, st_col, 1, cv2.LINE_AA)
     return img
 
 
@@ -258,6 +266,8 @@ class OverheadDriveService:
         self._last_dispatched_frame_id: int = -1
         self._last_dispatched_fsm: str = ""
         self._last_stop_refresh_s: float = 0.0
+        self._last_config_rejected: bool = False
+        self._live_cal_corner_floor: float = 14.5
 
         self._last_output = DriveControlOutput()
         self._last_world_state: Optional[OverheadWorldState] = None
@@ -297,8 +307,10 @@ class OverheadDriveService:
             from src.hardware.car_control import CarController
 
             cal = load_calibration(enabled=True)
-            self._cfg.live_corner_floor = float(cal.live_corner_floor)
-            self._ctrl.update_config(self._cfg)
+            self._live_cal_corner_floor = float(cal.live_corner_floor)
+            if self._cfg.gear == "D":
+                self._cfg.live_corner_floor = self._live_cal_corner_floor
+                self._ctrl.update_config(self._cfg)
 
             def _make_car() -> Any:
                 c = CarController(config=cal.to_car_config())
@@ -503,6 +515,7 @@ class OverheadDriveService:
                 round(out.cross_track_err_px, 2),
                 round(self._cfg.wheelbase_px, 2),
                 frame_age_ms,
+                self._cfg.gear,
             ])
         except Exception:
             pass
@@ -527,6 +540,7 @@ class OverheadDriveService:
         laps, _, off_ev = self._resolve_live_metrics_locked()
         hint = DriveOverlayHint(
             direction=self._cfg.direction,
+            gear=self._cfg.gear,
             fsm_state=out.fsm_state,
             heading_rad=out.heading_rad,
             lookahead_point=[out.lookahead_point[0], out.lookahead_point[1]] if out.lookahead_point else None,
@@ -554,6 +568,61 @@ class OverheadDriveService:
         ws_dict = get_referee_manager().get_world_state()
         return _world_state_from_dict(ws_dict)
 
+    def _profile_defaults(self, mode: str, gear: str) -> dict[str, Any]:
+        """Return mode- and gear-specific tuning defaults (Forward D untouched; Reverse R tailored)."""
+        is_rev = str(gear).upper() == "R"
+        if str(mode).lower() == "sim":
+            wb = self._sim.wheelbase_td_px if self._sim is not None else 4.0
+            if is_rev:
+                return {
+                    "live_mode": False,
+                    "wheelbase_px": wb,
+                    "speed_cap": 46.0,
+                    "corner_speed_floor": 28.0,
+                    "lookahead_px": 34.0,
+                    "min_lookahead_px": 22.0,
+                    "steering_gain": 1.05,
+                    "latency_comp_s": 0.12,
+                }
+            return {
+                "live_mode": False,
+                "wheelbase_px": wb,
+                "speed_cap": 56.0,
+                "corner_speed_floor": 11.0,
+                "lookahead_px": 44.0,
+                "min_lookahead_px": 24.0,
+                "steering_gain": 1.70,
+                "latency_comp_s": 0.15,
+            }
+        # Live physical-mat defaults
+        ref_st = get_referee_manager().get_status()
+        ref_cfg = ref_st.get("config") or {}
+        car_len_px = float(ref_cfg.get("car_length_px", 33.4))
+        live_wb = round(max(14.0, min(28.0, 0.60 * car_len_px)), 1)
+        if is_rev:
+            return {
+                "live_mode": True,
+                "wheelbase_px": live_wb,
+                "speed_cap": 17.0,
+                "corner_speed_floor": 15.2,
+                "live_corner_floor": 15.2,
+                "lookahead_px": 70.0,
+                "min_lookahead_px": 48.0,
+                "steering_gain": 0.60,
+                "latency_comp_s": 0.14,
+            }
+        return {
+            "live_mode": True,
+            "wheelbase_px": live_wb,
+            "speed_cap": 16.0,
+            "corner_speed_floor": self._live_cal_corner_floor,
+            "live_corner_floor": self._live_cal_corner_floor,
+            "lookahead_px": 75.0,
+            "min_lookahead_px": 50.0,
+            "steering_gain": 0.65,
+            "latency_comp_s": 0.14,
+        }
+
     def connect(self, mode: str = "sim") -> tuple[bool, str]:
         """Connect to closed-loop tight-hairpin sim or attach to shared live overhead vision."""
         self.disconnect()
@@ -568,7 +637,9 @@ class OverheadDriveService:
                     self._car_hw.clear_estop()
                 except Exception:
                     pass
-            self._last_output = DriveControlOutput(fsm_state="IDLE")
+            # Always default gear to D on connect() for safe startup
+            self._cfg.gear = "D"
+            self._last_output = DriveControlOutput(fsm_state="IDLE", gear="D")
             self._last_ws_recv_s = time.perf_counter()
 
             if target_mode == "sim":
@@ -576,14 +647,17 @@ class OverheadDriveService:
                     latency_ms=self._cfg.sim_latency_ms,
                     lighting_perturb=self._cfg.sim_lighting_perturb,
                     direction=self._cfg.direction,
+                    gear="D",
                 )
                 # Apply strict simulator-mode geometry & tuning defaults (never leaked to live mode)
+                prof = self._profile_defaults("sim", "D")
                 self._cfg.live_mode = False
-                self._cfg.wheelbase_px = self._sim.wheelbase_td_px
-                self._cfg.lookahead_px = 44.0
-                self._cfg.min_lookahead_px = 24.0
-                self._cfg.steering_gain = 1.70
-                self._cfg.corner_speed_floor = 11.0
+                self._cfg.wheelbase_px = prof["wheelbase_px"]
+                self._cfg.lookahead_px = prof["lookahead_px"]
+                self._cfg.min_lookahead_px = prof["min_lookahead_px"]
+                self._cfg.steering_gain = prof["steering_gain"]
+                self._cfg.corner_speed_floor = prof["corner_speed_floor"]
+                self._cfg.latency_comp_s = prof["latency_comp_s"]
                 self._ctrl.update_config(self._cfg)
                 self._last_world_state = self._sim.last_world_state
                 if self._sim.last_topdown is not None:
@@ -597,6 +671,7 @@ class OverheadDriveService:
                         self._sim.lpm,
                         self._sim.off_track_events,
                         self._sim.latency_ms,
+                        gear=self._cfg.gear,
                     )
                     self._publish_sim_jpeg(frame)
                 self._publish_sim_fpv_pip(self._sim.render_fpv(), force=True)
@@ -605,17 +680,15 @@ class OverheadDriveService:
                 self._sim = None
                 auto_note = self._auto_start_live_camera()
                 # Apply strict physical-mat geometry & tuning defaults (never keep sim wheelbase_px ~4px)
-                ref_st = get_referee_manager().get_status()
-                ref_cfg = ref_st.get("config") or {}
-                car_len_px = float(ref_cfg.get("car_length_px", 33.4))
+                prof = self._profile_defaults("live", "D")
                 self._cfg.live_mode = True
-                self._cfg.wheelbase_px = round(max(14.0, min(28.0, 0.60 * car_len_px)), 1)
-                self._cfg.lookahead_px = 75.0
-                self._cfg.min_lookahead_px = 50.0
-                self._cfg.steering_gain = 0.65
-                self._cfg.latency_comp_s = 0.14
-                self._cfg.corner_speed_floor = 14.5
-                self._cfg.live_corner_floor = 14.5
+                self._cfg.wheelbase_px = prof["wheelbase_px"]
+                self._cfg.lookahead_px = prof["lookahead_px"]
+                self._cfg.min_lookahead_px = prof["min_lookahead_px"]
+                self._cfg.steering_gain = prof["steering_gain"]
+                self._cfg.latency_comp_s = prof["latency_comp_s"]
+                self._cfg.corner_speed_floor = prof["corner_speed_floor"]
+                self._cfg.live_corner_floor = prof["live_corner_floor"]
                 self._ctrl.update_config(self._cfg)
                 self._reset_live_metrics_locked()
                 self._last_dispatched_frame_id = -1
@@ -827,12 +900,13 @@ class OverheadDriveService:
                     self._car_hw.clear_estop()
                 except Exception:
                     pass
-            self._last_output = DriveControlOutput(fsm_state="IDLE")
+            self._last_output = DriveControlOutput(fsm_state="IDLE", gear=self._cfg.gear)
             self._push_live_overlay(self._last_output, force=True)
             bound_ref = self._fpv_bound_to_referee
             self._fpv_bound_to_referee = False
             mode_snap = self._mode
             dir_snap = self._cfg.direction
+            gear_snap = self._cfg.gear
             elapsed_snap = self._elapsed_s
             export_dir = self._last_export_dir
 
@@ -844,10 +918,11 @@ class OverheadDriveService:
             "participant_mode": "solo",
             "race_mode": "overhead_drive",
             "direction": dir_snap,
+            "gear": gear_snap,
             "race_elapsed_s": elapsed_snap,
             "winner": "Car A" if laps > 0 else None,
             "win_gap_s": None,
-            "win_reason": f"Finished ({laps} laps, {lpm:.2f} LPM, {off_ev} off-track)",
+            "win_reason": f"Finished ({gear_snap} | {laps} laps, {lpm:.2f} LPM, {off_ev} off-track)",
             "cars": {
                 "Car A": {
                     "car_id": "Car A",
@@ -857,6 +932,7 @@ class OverheadDriveService:
                     "fouls": off_ev,
                     "finished": True,
                     "finish_time_s": elapsed_snap,
+                    "gear": gear_snap,
                 }
             },
         }
@@ -966,31 +1042,64 @@ class OverheadDriveService:
                     self._car_hw.clear_estop()
                 except Exception:
                     pass
-            self._last_output = DriveControlOutput(fsm_state="IDLE")
+            self._last_output = DriveControlOutput(fsm_state="IDLE", gear=self._cfg.gear)
             if self._mode == "sim" and self._sim is not None:
                 self._sim.latency_ms = self._cfg.sim_latency_ms
                 self._sim.lighting_perturb = self._cfg.sim_lighting_perturb
-                self._last_world_state = self._sim.reset(direction=self._cfg.direction)
+                self._last_world_state = self._sim.reset(direction=self._cfg.direction, gear=self._cfg.gear)
                 self._publish_sim_fpv_pip(self._sim.render_fpv(), force=True)
-            self._last_message = "Reset to IDLE"
+            self._last_message = f"Reset to IDLE (Gear {self._cfg.gear})"
             self._push_live_overlay(self._last_output, force=True)
             return True, self._last_message
 
     def update_config(self, updates: dict[str, Any]) -> dict[str, Any]:
-        """Live-update tunable driving parameters (blocking mid-drive CW/CCW flips)."""
+        """Live-update tunable driving parameters (blocking mid-drive CW/CCW flips and gear shifts)."""
         fpv_action: Optional[str] = None
         fpv_url: str = self._fpv_source_url
         with self._lock:
+            self._last_config_rejected = False
             old_fpv_enabled = bool(self._cfg.fpv_stream_enabled)
+            old_dir = self._cfg.direction
+            old_gear = self._cfg.gear
+
+            req_gear_raw = updates.get("gear")
+            req_gear = ("R" if str(req_gear_raw).upper() == "R" else "D") if req_gear_raw is not None else old_gear
+            gear_changed = req_gear != old_gear
+
             merged = self._cfg.to_dict()
+            if gear_changed:
+                if self._ctrl.fsm_state in ("DRIVING", "SAFETY_PAUSE"):
+                    self._last_config_rejected = True
+                    self._last_message = "Cannot shift gear while driving — stop first"
+                    return self._cfg.to_dict()
+                # Load safe per-(mode, gear) defaults on valid gear shift in IDLE / E_STOP
+                prof = self._profile_defaults(self._mode, req_gear)
+                merged.update(prof)
+                # Default direction automatically switches to CCW on shift to R and CW on shift to D
+                # unless direction was explicitly provided in the same payload.
+                if "direction" not in updates:
+                    merged["direction"] = "ccw" if req_gear == "R" else "cw"
             merged.update(updates)
+            if gear_changed:
+                # Re-assert safe defaults for fields not explicitly overridden in this request
+                prof = self._profile_defaults(self._mode, req_gear)
+                for k, v in prof.items():
+                    if k not in updates:
+                        merged[k] = v
+
             new_cfg = OverheadDriveConfig.from_dict(merged)
             requested_dir = new_cfg.direction
-            old_dir = self._cfg.direction
 
             if requested_dir != old_dir and self._ctrl.fsm_state in ("DRIVING", "SAFETY_PAUSE"):
                 new_cfg.direction = old_dir
+                self._last_config_rejected = True
                 self._last_message = "Stop/Reset before switching CW/CCW direction"
+            elif gear_changed:
+                self._last_message = (
+                    "Shifted to Reverse (R) — place car rear-first along arrows"
+                    if new_cfg.gear == "R"
+                    else "Shifted to Drive (D)"
+                )
             else:
                 self._last_message = "Updated Overhead Drive config"
 
@@ -1000,8 +1109,9 @@ class OverheadDriveService:
             if self._mode == "sim" and self._sim is not None:
                 self._sim.latency_ms = self._cfg.sim_latency_ms
                 self._sim.lighting_perturb = self._cfg.sim_lighting_perturb
-                if requested_dir != old_dir and self._ctrl.fsm_state == "IDLE":
-                    self._last_world_state = self._sim.reset(direction=self._cfg.direction)
+                if (requested_dir != old_dir or gear_changed) and self._ctrl.fsm_state in ("IDLE", "E_STOP"):
+                    self._last_world_state = self._sim.reset(direction=self._cfg.direction, gear=self._cfg.gear)
+                    self._publish_sim_fpv_pip(self._sim.render_fpv(), force=True)
             elif self._mode == "live":
                 self._push_live_overlay(self._last_output, force=True)
                 if self._connected and new_cfg.fpv_stream_enabled != old_fpv_enabled:
@@ -1090,6 +1200,7 @@ class OverheadDriveService:
                             self._sim.lpm,
                             self._sim.off_track_events,
                             self._sim.latency_ms,
+                            gear=self._cfg.gear,
                         )
                         self._publish_sim_jpeg(ov_frame)
                         if self._run_recorder.active and self._sim.last_raw_frame is not None:
@@ -1213,6 +1324,7 @@ class OverheadDriveService:
                 stop_reason=self._ctrl.stop_reason,
                 control_owner=self._authority.owner.value,
                 direction=self._cfg.direction,
+                gear=self._cfg.gear,
                 heading_rad=round(out.heading_rad, 4) if out.heading_rad is not None else None,
                 heading_source=out.heading_source,
                 commanded_wheel=round(out.wheel_pct, 1),

@@ -41,6 +41,7 @@ class ClosedLoopOverheadSim:
         perspective_tilt: bool = False,
         draw_aruco_corners: bool = True,
         direction: str = "cw",
+        gear: str = "D",
         seed: int = 42,
     ) -> None:
         self.width = int(width)
@@ -51,6 +52,7 @@ class ClosedLoopOverheadSim:
         self.perspective_tilt = bool(perspective_tilt)
         self.draw_aruco_corners = bool(draw_aruco_corners)
         self.direction = "ccw" if str(direction).lower() == "ccw" else "cw"
+        self.gear = "R" if str(gear).upper() == "R" else "D"
         self._seed = int(seed)
         self._rng = np.random.default_rng(self._seed)
 
@@ -148,7 +150,10 @@ class ClosedLoopOverheadSim:
         self._last_world_state: Optional[OverheadWorldState] = None
         self._last_topdown: Optional[np.ndarray] = None
         self._last_raw_frame: Optional[np.ndarray] = None
-        self.reset(direction=self.direction)
+        self._sim_laps: int = 0
+        self._sim_lap_armed: bool = False
+        self._sim_prev_signed_dist: Optional[float] = None
+        self.reset(direction=self.direction, gear=self.gear)
 
     def _env_to_td(self, x_env_px: float, y_env_px: float) -> tuple[float, float]:
         return (self._ox + x_env_px * self._scale, self._oy + y_env_px * self._scale)
@@ -209,14 +214,20 @@ class ClosedLoopOverheadSim:
     def reset(
         self,
         direction: Optional[str] = None,
+        gear: Optional[str] = None,
         backwards: bool = False,
     ) -> OverheadWorldState:
         """Spawn the car on the start straight and return the initial real-vision world state."""
         if direction is not None:
             self.direction = "ccw" if str(direction).lower() == "ccw" else "cw"
+        if gear is not None:
+            self.gear = "R" if str(gear).upper() == "R" else "D"
 
         sx, sy, theta = self.env.spawn_pose()
         if self.direction == "ccw":
+            theta = math.atan2(math.sin(theta + math.pi), math.cos(theta + math.pi))
+        if self.gear == "R":
+            # Rear-first spawn: nose points opposite to active CW/CCW travel tangent so v < 0 drives along tangent
             theta = math.atan2(math.sin(theta + math.pi), math.cos(theta + math.pi))
         if backwards:
             theta = math.atan2(math.sin(theta + math.pi), math.cos(theta + math.pi))
@@ -228,6 +239,9 @@ class ClosedLoopOverheadSim:
         self.env._prev_signed_dist = None
         self.env._lap_armed = False
         self.env._was_on_track = True
+        self._sim_laps = 0
+        self._sim_lap_armed = False
+        self._sim_prev_signed_dist = None
 
         self._cmd_queue.clear()
         self._sim_time_s = 0.0
@@ -291,6 +305,65 @@ class ClosedLoopOverheadSim:
         """Render the simulated car's FPV camera view reusing TrackEnvironment.render_fpv."""
         return self.env.render_fpv(self.car.x, self.car.y, self.car.theta)
 
+    def _step_reverse_kinematics(self, wheel_pct: float, speed_pct: float, dt: float) -> None:
+        """Signed-velocity Ackermann bicycle step for reverse driving (keeps src/simulator.py untouched)."""
+        car = self.car
+        cfg = car.cfg
+        noise = (
+            float(car._rng.normal(0.0, cfg.steer_noise_std_pct))
+            if cfg.steer_noise_std_pct > 0.0
+            else 0.0
+        )
+        wheel_clipped = float(np.clip(wheel_pct + noise, 0.0, 100.0))
+        speed_clipped = float(np.clip(speed_pct, -100.0, 100.0))
+
+        steer_norm = (wheel_clipped - 50.0) / 50.0
+        raw_target_delta = math.radians(steer_norm * cfg.max_steer_deg)
+
+        s_alpha = cfg.steer_ema_alpha
+        car._filtered_delta_rad = s_alpha * raw_target_delta + (1.0 - s_alpha) * car._filtered_delta_rad
+        if abs(car._filtered_delta_rad - car.delta_rad) < cfg.steer_deadband_rad:
+            target_delta = car.delta_rad
+        else:
+            target_delta = car._filtered_delta_rad
+
+        max_delta = cfg.max_steer_rate_rps * dt
+        delta_step = max(-max_delta, min(max_delta, target_delta - car.delta_rad))
+        car.delta_rad += delta_step
+
+        v_target = (speed_clipped / 100.0) * cfg.max_speed_mps
+        alpha = min(1.0, dt / max(1e-4, cfg.speed_lag_tau_s))
+        car.v = car.v + (v_target - car.v) * alpha
+
+        car.x += car.v * math.cos(car.theta) * dt
+        car.y += car.v * math.sin(car.theta) * dt
+        wb = max(1e-4, float(cfg.wheelbase_m))
+        car.theta += (car.v / wb) * math.tan(car.delta_rad) * dt
+        car.theta = math.atan2(math.sin(car.theta), math.cos(car.theta))
+
+    def _update_bidirectional_lap(self) -> None:
+        """Count completed laps cleanly in both CW and CCW without modifying src/simulator.py."""
+        pos_px = np.array(
+            [self.car.x * self.env.px_per_meter, self.car.y * self.env.px_per_meter],
+            dtype=np.float64,
+        )
+        dir_sign = 1.0 if self.direction == "cw" else -1.0
+        rel = pos_px - self.env._start_pt
+        signed_d = dir_sign * float(np.dot(rel, self.env._start_dir))
+        lateral_d = float(np.linalg.norm(rel - float(np.dot(rel, self.env._start_dir)) * self.env._start_dir))
+
+        if signed_d > 150.0:
+            self._sim_lap_armed = True
+        if (
+            self._sim_lap_armed
+            and self._sim_prev_signed_dist is not None
+            and self._sim_prev_signed_dist < 0.0 <= signed_d
+            and lateral_d < self.env.road_width_px
+        ):
+            self._sim_laps += 1
+            self._sim_lap_armed = False
+        self._sim_prev_signed_dist = signed_d
+
     def step(
         self,
         wheel_pct: float,
@@ -309,11 +382,15 @@ class ClosedLoopOverheadSim:
         sub_n = 2
         sub_dt = dt / float(sub_n)
         for _ in range(sub_n):
-            self.car.update(act_w, act_s, sub_dt)
+            if act_s < 0.0 or self.car.v < 0.0:
+                self._step_reverse_kinematics(act_w, act_s, sub_dt)
+            else:
+                self.car.update(act_w, act_s, sub_dt)
 
         self._sim_time_s += dt
         self._step_idx += 1
         self.env.check_state(self.car.x, self.car.y)
+        self._update_bidirectional_lap()
         return self._render_and_perceive(dt=dt)
 
     @property
@@ -338,7 +415,7 @@ class ClosedLoopOverheadSim:
 
     @property
     def laps(self) -> int:
-        return int(self.env.laps)
+        return int(self._sim_laps)
 
     @property
     def off_track_events(self) -> int:
@@ -346,6 +423,6 @@ class ClosedLoopOverheadSim:
 
     @property
     def lpm(self) -> float:
-        if self._sim_time_s <= 1e-3 or self.env.laps <= 0:
+        if self._sim_time_s <= 1e-3 or self._sim_laps <= 0:
             return 0.0
-        return round(self.env.laps / (self._sim_time_s / 60.0), 2)
+        return round(self._sim_laps / (self._sim_time_s / 60.0), 2)

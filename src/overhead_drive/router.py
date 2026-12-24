@@ -126,8 +126,11 @@ def api_overhead_drive_export_download(run_id: str) -> Response:
 
 @overhead_drive_router.post("/api/overhead_drive/config")
 def api_overhead_drive_config(req: DriveConfigRequest) -> dict[str, Any]:
-    cfg = get_overhead_drive_service().update_config(req.config)
-    return {"ok": True, "config": cfg}
+    svc = get_overhead_drive_service()
+    cfg = svc.update_config(req.config)
+    rejected = bool(getattr(svc, "_last_config_rejected", False))
+    msg = str(svc.get_status().get("last_message", ""))
+    return {"ok": not rejected, "rejected": rejected, "message": msg, "config": cfg}
 
 
 @overhead_drive_router.post("/api/overhead_drive/camera")

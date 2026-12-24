@@ -18,6 +18,7 @@ class OverheadDriveConfig:
     min_lookahead_px: float = 24.0       # [14..60] hairpin lookahead floor
     steering_gain: float = 1.15          # [0.4..2.5] steering multiplier
     direction: str = "cw"                # "cw" (default) or "ccw"
+    gear: str = "D"                      # "D" (Drive/Forward, default) or "R" (Reverse)
     wheelbase_px: float = 14.0           # Effective wheelbase in 640x360 topdown px
     max_steer_deg: float = 19.0          # Matches physical RC car steering limit
     latency_comp_s: float = 0.15         # [0.0..0.30] kinematic forward prediction (s)
@@ -39,6 +40,7 @@ class OverheadDriveConfig:
         filtered = {k: v for k, v in data.items() if k in valid}
         cfg = cls(**filtered)
         cfg.direction = "ccw" if str(cfg.direction).lower() == "ccw" else "cw"
+        cfg.gear = "R" if str(cfg.gear).upper() == "R" else "D"
         cfg.speed_cap = max(5.0, min(100.0, float(cfg.speed_cap)))
         cfg.corner_speed_floor = max(5.0, min(cfg.speed_cap, float(cfg.corner_speed_floor)))
         cfg.live_corner_floor = max(9.0, min(25.0, float(cfg.live_corner_floor)))
@@ -62,7 +64,8 @@ class DriveControlOutput:
     """Single-tick Pure-Pursuit control command and diagnostic geometry."""
 
     wheel_pct: float = 50.0  # 0=full left, 50=straight, 100=full right
-    speed_pct: float = 0.0   # 0..100, strictly clamped <= speed_cap
+    speed_pct: float = 0.0   # D: [0..+speed_cap], R: [-speed_cap..0]
+    gear: str = "D"          # "D" | "R"
     fsm_state: str = "IDLE"  # "IDLE" | "DRIVING" | "SAFETY_PAUSE" | "E_STOP"
     stop_reason: str = ""
     heading_rad: Optional[float] = None
@@ -79,6 +82,7 @@ class DriveOverlayHint:
     """Compact IPC payload sent to the overhead renderer for diagnostic overlays."""
 
     direction: str = "cw"
+    gear: str = "D"
     fsm_state: str = "IDLE"
     heading_rad: Optional[float] = None
     lookahead_point: Optional[list[float]] = None
@@ -105,6 +109,7 @@ class OverheadDriveState:
     stop_reason: str = ""
     control_owner: str = "NONE"
     direction: str = "cw"
+    gear: str = "D"
     heading_rad: Optional[float] = None
     heading_source: str = "none"
     commanded_wheel: float = 50.0

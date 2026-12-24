@@ -369,6 +369,7 @@ def _render_referee_overlay(
     if drive_overlay and engine.race_state == "IDLE":
         fsm_s = str(drive_overlay.get("fsm_state", "IDLE"))
         dir_s = str(drive_overlay.get("direction", "cw")).upper()
+        gear_s = "R" if str(drive_overlay.get("gear", "D")).upper() == "R" else "D"
         w_pct = float(drive_overlay.get("wheel_pct", 50.0))
         s_pct = float(drive_overlay.get("speed_pct", 0.0))
         s_cap = float(drive_overlay.get("speed_cap", 18.0))
@@ -380,16 +381,21 @@ def _render_referee_overlay(
             "SAFETY_PAUSE": (40, 195, 255),
             "E_STOP": (70, 70, 255),
         }
+        x_hud = 8
+        if gear_s == "R":
+            cv2.rectangle(out, (6, 4), (52, 24), (24, 95, 235), -1)
+            cv2.putText(out, "REV", (12, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
+            x_hud = 58
         hud_txt = (
-            f"OVERHEAD DRIVE | {dir_s} | {fsm_s} | STEER {w_pct:.0f}% | "
+            f"OVERHEAD DRIVE | {gear_s} | {dir_s} | {fsm_s} | STEER {w_pct:.0f}% | "
             f"SPD {s_pct:.1f}%/{s_cap:.0f}% | L:{od_laps} | OFF:{od_off}"
         )
         cv2.putText(
             out,
             hud_txt,
-            (8, 19),
+            (x_hud, 19),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.44,
+            0.42,
             st_cols.get(fsm_s, (220, 225, 235)),
             1,
             cv2.LINE_AA,

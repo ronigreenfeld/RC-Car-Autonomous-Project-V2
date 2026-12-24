@@ -1,0 +1,365 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Autonomous RC Control — GT7 / F1 Pit Wall</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600;700&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+
+<body>
+  <!-- ==================== COMPACT TOP BAR (44px) ==================== -->
+  <header>
+    <div class="brand">
+      <span class="brand-bar"></span>
+      <span class="brand-title">Autonomous RC Control</span>
+      <span class="header-mode-pill">
+        <span class="dot"></span>
+        <span id="vpModeText">SIM · PINK-REAL CW</span>
+      </span>
+    </div>
+    <div class="header-right">
+      <div id="fpsBadge" class="fps-badge tabular">-- FPS</div>
+      <button id="btnMute" class="icon-btn" onclick="toggleMute()" title="Toggle Sound (M)">
+        <span id="muteIcon">🔊</span><span id="muteText">Sound</span>
+      </button>
+      <div id="statusBadge" class="status-pill">STANDBY</div>
+    </div>
+  </header>
+
+  <!-- ==================== MAIN 2-COLUMN GRID ==================== -->
+  <main>
+    <!-- ==================== LEFT COLUMN ==================== -->
+    <section class="left-col">
+
+      <!-- 1. Live MJPEG Video Stage -->
+      <div id="viewportFrame" class="viewport-frame">
+        <img id="videoFeed" src="/video_feed" alt="Live FPV Overlay Stream" />
+
+        <!-- Styled 100% Opaque Matte Carbon STANDBY Overlay -->
+        <div id="standbyOverlay" class="standby-overlay">
+          <div class="standby-scanline"></div>
+          <div class="standby-title">STANDBY</div>
+          <div class="standby-sub">Press START or ENTER to launch</div>
+        </div>
+
+        <!-- On-Screen Pulsing Red REC Indicator (bottom-left, zero overlap with HUD) -->
+        <div id="recBadge" class="vp-rec-badge">
+          <span class="vp-rec-dot"></span>
+          <span>REC</span>
+        </div>
+
+        <!-- Floating Compact Snapshot Button (visible only while running) -->
+        <button id="btnSnap" class="vp-snap-btn hidden" onclick="takeSnapshot()" title="Snapshot (P)">
+          <span>📷</span><span>Snapshot</span>
+        </button>
+
+        <!-- F1 3-2-1 Countdown Overlay -->
+        <div id="countdownOverlay" class="countdown-overlay">
+          <div class="f1-lights">
+            <div id="f1L1" class="f1-light"></div>
+            <div id="f1L2" class="f1-light"></div>
+            <div id="f1L3" class="f1-light"></div>
+          </div>
+          <div id="countdownNum" class="countdown-num">3</div>
+        </div>
+
+        <!-- Shutter Flash -->
+        <div id="flashOverlay" class="flash-overlay"></div>
+      </div>
+
+      <!-- 2. Slim 60s Race Progress Bar -->
+      <div class="progress-row">
+        <div class="progress-track">
+          <div id="raceBarFill" class="progress-fill"></div>
+        </div>
+        <span id="raceBarText" class="progress-text tabular">0.0s / 60s</span>
+      </div>
+
+      <!-- 3. GT Cockpit Telemetry Strip (5 horizontal cards) -->
+      <div class="cockpit-strip">
+
+        <!-- Card 1: Realistic Flat-Bottom GT Steering Wheel SVG -->
+        <div class="cockpit-card wheel-card">
+          <svg id="gtWheelSvg" class="wheel-svg" viewBox="0 0 120 120" preserveAspectRatio="xMidYMid meet" aria-label="Steering Wheel">
+            <defs>
+              <linearGradient id="carbonRim" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#323d4f" />
+                <stop offset="50%" stop-color="#171e28" />
+                <stop offset="100%" stop-color="#0b0f16" />
+              </linearGradient>
+              <linearGradient id="alloySpoke" x1="0%" y1="0%" x2="0%" y2="100%">
+                <stop offset="0%" stop-color="#56667c" />
+                <stop offset="50%" stop-color="#2a3444" />
+                <stop offset="100%" stop-color="#171d26" />
+              </linearGradient>
+            </defs>
+            <!-- Flat-bottom GT outer rim -->
+            <path d="M 32 100 A 48 48 0 1 1 88 100 L 78 104 L 42 104 Z"
+                  fill="none" stroke="url(#carbonRim)" stroke-width="11.5" stroke-linejoin="round" stroke-linecap="round" />
+            <path d="M 35 95 A 42.5 42.5 0 1 1 85 95 L 77 98.5 L 43 98.5 Z"
+                  fill="none" stroke="rgba(255,255,255,0.14)" stroke-width="1.2" stroke-linejoin="round" />
+            <!-- 3-spoke brushed alloy center -->
+            <path d="M 18 57 L 45 55 L 47 67 L 20 67 Z" fill="url(#alloySpoke)" stroke="rgba(255,255,255,0.14)" stroke-width="0.8" />
+            <path d="M 102 57 L 75 55 L 73 67 L 100 67 Z" fill="url(#alloySpoke)" stroke="rgba(255,255,255,0.14)" stroke-width="0.8" />
+            <path d="M 52 72 L 68 72 L 66 101 L 54 101 Z" fill="url(#alloySpoke)" stroke="rgba(255,255,255,0.14)" stroke-width="0.8" />
+            <rect x="57" y="79" width="6" height="14" rx="2" fill="#0a0d12" />
+            <!-- Bright Cyan 12-o'clock top centering stripe -->
+            <rect x="56.5" y="6.2" width="7" height="11.5" rx="1.5" fill="#00d4ff" />
+            <!-- Central boss -->
+            <circle cx="60" cy="60" r="15.5" fill="#141a24" stroke="rgba(255,255,255,0.22)" stroke-width="1.4" />
+            <circle cx="60" cy="60" r="10.5" fill="#0b0f16" stroke="rgba(0,212,255,0.45)" stroke-width="1" />
+            <circle cx="60" cy="60" r="3" fill="#00d4ff" />
+          </svg>
+          <div id="vWheel" class="wheel-readout tabular">50%</div>
+        </div>
+
+        <!-- Card 2: LAPS -->
+        <div class="cockpit-card stat-card">
+          <span class="stat-label">LAPS</span>
+          <span id="vLaps" class="stat-val tabular">0</span>
+        </div>
+
+        <!-- Card 3: OFF-TRACK -->
+        <div class="cockpit-card stat-card">
+          <span class="stat-label">OFF-TRACK</span>
+          <span id="vOffTrack" class="stat-val tabular" style="color: var(--green);">0</span>
+        </div>
+
+        <!-- Card 4: TIME (No extra status label under TIME) -->
+        <div class="cockpit-card stat-card">
+          <span class="stat-label">TIME</span>
+          <span id="vTime" class="stat-val tabular">0.0s</span>
+        </div>
+
+        <!-- Card 5: Realistic 240° GT Speed/RPM Gauge -->
+        <div class="cockpit-card speed-card">
+          <svg id="gtSpeedSvg" class="speed-svg" viewBox="0 0 200 158" preserveAspectRatio="xMidYMid meet" aria-label="Speedometer">
+            <defs>
+              <linearGradient id="speedProgGrad" x1="0%" y1="100%" x2="100%" y2="0%">
+                <stop offset="0%" stop-color="#00d4ff" />
+                <stop offset="76%" stop-color="#38e8ff" />
+                <stop offset="100%" stop-color="#ff2a4b" />
+              </linearGradient>
+              <radialGradient id="hubMetal" cx="40%" cy="35%" r="65%">
+                <stop offset="0%" stop-color="#64748b" />
+                <stop offset="60%" stop-color="#1e293b" />
+                <stop offset="100%" stop-color="#0b0f16" />
+              </radialGradient>
+              <filter id="needleGlow" x="-40%" y="-40%" width="180%" height="180%">
+                <feGaussianBlur stdDeviation="2.2" result="blur" />
+                <feMerge>
+                  <feMergeNode in="blur" />
+                  <feMergeNode in="SourceGraphic" />
+                </feMerge>
+              </filter>
+            </defs>
+
+            <!-- Base 240-deg arc (150deg to 390deg, center 100,92, radius 62) -->
+            <path id="spdBaseArc" fill="none" stroke="rgba(255,255,255,0.09)" stroke-width="8" stroke-linecap="round" />
+            <!-- Race Red redline zone (top 20%) -->
+            <path id="spdRedlineArc" fill="none" stroke="rgba(255,42,75,0.45)" stroke-width="8" stroke-linecap="round" />
+            <!-- Active glowing progress arc -->
+            <path id="spdProgArc" fill="none" stroke="url(#speedProgGrad)" stroke-width="8" stroke-linecap="round" />
+
+            <!-- Radial major & minor ticks (populated by app.js) -->
+            <g id="spdTicks"></g>
+
+            <!-- Tapered glowing needle pivoting at (100, 92) -->
+            <g id="spdNeedleGroup" transform="rotate(-120 100 92)">
+              <polygon points="98,92 102,92 100.8,37 99.2,37" fill="#ff2a4b" filter="url(#needleGlow)" />
+              <polygon points="99,92 101,92 100.4,40 99.6,40" fill="#ffffff" opacity="0.72" />
+            </g>
+
+            <!-- Metallic hub cap -->
+            <circle cx="100" cy="92" r="9.5" fill="url(#hubMetal)" stroke="rgba(255,255,255,0.22)" stroke-width="1.2" />
+
+            <!-- Crisp Digital % Readout + Live OUT sub-readout -->
+            <text id="vSpeed" x="100" y="132" text-anchor="middle" fill="#eef2f7" font-family="'Chakra Petch', sans-serif" font-weight="700" font-size="22">0%</text>
+            <text id="vSpeedOut" x="100" y="149" text-anchor="middle" fill="#00d4ff" font-family="'JetBrains Mono', monospace" font-weight="600" font-size="11"></text>
+          </svg>
+        </div>
+      </div>
+
+      <!-- 4. Slim Mode-Aware Keyboard Shortcut Bar -->
+      <div class="shortcuts-bar">
+        <div id="shortcutsList" class="shortcuts-list"></div>
+      </div>
+    </section>
+
+    <!-- ==================== RIGHT COLUMN (CONTROL CONSOLE) ==================== -->
+    <aside class="right-col">
+
+      <!-- 1. 3-Way Mode Selector -->
+      <div class="seg-control seg-3">
+        <button id="modeLiveBtn" class="seg-btn" onclick="selectCategory('drive')">Live Car</button>
+        <button id="modeSimBtn" class="seg-btn active" onclick="selectCategory('sim')">Simulator</button>
+        <button id="modeVideoBtn" class="seg-btn" onclick="selectCategory('video')">Video</button>
+      </div>
+
+      <!-- 2. Context Panel -->
+      <!-- ===== SIMULATOR ===== -->
+      <div id="panelSim" class="section-box">
+        <span class="section-label">Track Surface</span>
+        <div class="track-grid">
+          <button id="trkPink" class="track-btn active" onclick="setModeDirect('simulator:pink_realistic')">
+            <span class="trk-dot" style="background: #ec4899;"></span><span>[1] Pink</span>
+          </button>
+          <button id="trkWhite" class="track-btn" onclick="setModeDirect('simulator:white_realistic')">
+            <span class="trk-dot" style="background: #f8fafc;"></span><span>[2] White</span>
+          </button>
+          <button id="trkDark" class="track-btn" onclick="setModeDirect('simulator:dark_realistic')">
+            <span class="trk-dot" style="background: linear-gradient(135deg, #334155 50%, #ef4444 50%);"></span><span>[3] Dark</span>
+          </button>
+        </div>
+        <div class="row-2">
+          <button class="pill-btn" onclick="toggleSimDirection()" title="Toggle CW / CCW (Key D)">
+            <span>[D] Dir</span><span id="simDirVal" class="val">CW</span>
+          </button>
+          <button class="pill-btn" onclick="toggleSimSpeed()" title="Toggle 1x / 2x playback (Key X)">
+            <span>[X] Speed</span><span id="simSpdVal" class="val">1x</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- ===== LIVE CAR ===== -->
+      <div id="panelLive" class="section-box hidden">
+        <div class="seg-control seg-2">
+          <button id="subAutoBtn" class="seg-btn active" onclick="setModeDirect('live:auto')">Autonomous</button>
+          <button id="subManualBtn" class="seg-btn" onclick="setModeDirect('live:manual')">Manual (W/A/S/D)</button>
+        </div>
+
+        <!-- BOTH Overlay and Record light up in Telemetry Cyan (#00d4ff) -->
+        <div class="row-2">
+          <button id="chkOverlay" class="toggle-pill active" onclick="toggleOverlay()">
+            <span>Overlay</span><span class="switch-track"></span>
+          </button>
+          <button id="chkRecord" class="toggle-pill active" onclick="toggleRecord()">
+            <span>Record</span><span class="switch-track"></span>
+          </button>
+        </div>
+
+        <!-- Cap / Speed Slider -->
+        <div class="slider-block">
+          <div class="slider-head">
+            <span id="speedCapLabel" class="lbl">Cap</span>
+            <span id="speedCapVal" class="num tabular">17%</span>
+          </div>
+          <input id="speedCapSlider" type="range" min="5" max="40" step="1" value="17" oninput="onCapInput()" onchange="updateOptions()" />
+        </div>
+
+        <!-- Interactive Manual WASD Pad -->
+        <div id="manualPad" class="wasd-pad hidden">
+          <button id="keyW" class="wasd-key" data-key="w">W</button>
+          <div class="wasd-row">
+            <button id="keyA" class="wasd-key" data-key="a">A</button>
+            <button id="keyS" class="wasd-key" data-key="s">S</button>
+            <button id="keyD" class="wasd-key" data-key="d">D</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- ===== RECORDED VIDEO ===== -->
+      <div id="panelVideo" class="section-box hidden">
+        <span class="section-label">Recorded Video</span>
+        <div class="video-row">
+          <select id="videoSelect" class="video-select" onchange="selectRecordedVideo()"></select>
+          <button class="btn-secondary" style="padding: 0 9px; height: 30px; font-size: 11px; white-space: nowrap;" onclick="document.getElementById('videoUploadInput').click()">+ Upload MP4</button>
+          <input id="videoUploadInput" type="file" accept=".mp4,video/mp4" style="display:none;" onchange="uploadNewVideo(this)" />
+        </div>
+      </div>
+
+      <!-- 3. Clear Action Hierarchy -->
+      <div class="actions-stack">
+        <!-- Unified START / STOP & SAVE -->
+        <button id="btnPrimary" class="btn-primary-smart start" onclick="toggleStartStop()">
+          <span>▶</span><span>START</span>
+        </button>
+
+        <!-- Simulator & Video: Pause + Restart -->
+        <div id="simVidActions" class="row-2">
+          <button id="btnPause" class="btn-secondary" disabled onclick="togglePause()">
+            <span id="pauseIcon">⏸</span><span id="pauseText">Pause</span>
+          </button>
+          <button class="btn-secondary" onclick="restartRace()">
+            <span>↺</span><span>Restart</span>
+          </button>
+        </div>
+
+        <!-- Live Car: Restart + Full-Width E-STOP (NO Pause) -->
+        <div id="liveActions" class="actions-stack hidden">
+          <button class="btn-secondary" style="width: 100%;" onclick="restartRace()">
+            <span>↺</span><span>Restart</span>
+          </button>
+          <button class="btn-estop" onclick="emergencyStop()">
+            <span>🛑 E-STOP (SPACE)</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- 4. Collapsible Hardware & Tuning Drawer (CLOSED by default) -->
+      <details class="tuning-drawer">
+        <summary>
+          <span>⚙ Hardware &amp; Tuning</span>
+          <span class="chev">▾</span>
+        </summary>
+        <div class="drawer-content">
+          <div id="floorSliderBlock" class="slider-block">
+            <div class="slider-head">
+              <span class="lbl">Corner Floor</span>
+              <span id="cornerFloorVal" class="num tabular">14.8% (0x93)</span>
+            </div>
+            <input id="cornerFloorSlider" type="range" min="14.0" max="16.0" step="0.1" value="14.8" oninput="onFloorInput()" onchange="updateOptions()" />
+          </div>
+
+          <!-- Start Countdown (3-2-1) toggle persisted in localStorage -->
+          <button id="chkCountdown" class="toggle-pill active" onclick="toggleCountdownSetting()">
+            <span>Start Countdown (3-2-1)</span><span class="switch-track"></span>
+          </button>
+
+          <div class="diag-pill">
+            <span>Profile:</span>
+            <span id="calPill">default</span>
+          </div>
+          <div class="diag-pill">
+            <span>Timing:</span>
+            <span id="diagTiming">STANDBY</span>
+          </div>
+        </div>
+      </details>
+
+      <!-- 5. Unified Run Export Footer -->
+      <div class="export-footer">
+        <div class="split-export">
+          <button id="btnExportZip" class="btn-export-main" disabled onclick="downloadArtifact('/download/all.zip', 'rc_run_artifacts.zip')">
+            <span>⬇ Download Run (.zip)</span>
+            <span id="exportTag" class="export-tag">ZIP</span>
+          </button>
+          <button class="btn-export-caret" onclick="toggleExportMenu(event)" title="Individual files">▾</button>
+        </div>
+        <div id="exportPopover" class="export-popover">
+          <button id="dlCsv" class="popover-item" disabled onclick="downloadArtifact('/download/telemetry.csv', 'telemetry.csv')">
+            <span>telemetry.csv</span><span class="ext">CSV</span>
+          </button>
+          <button id="dlOverlay" class="popover-item" disabled onclick="downloadArtifact('/download/overlay.mp4', 'overlay.mp4')">
+            <span>overlay.mp4</span><span class="ext">MP4</span>
+          </button>
+          <button id="dlRaw" class="popover-item" disabled onclick="downloadArtifact('/download/raw.mp4', 'raw.mp4')">
+            <span>raw.mp4</span><span class="ext">RAW</span>
+          </button>
+          <button id="dlSnap" class="popover-item" disabled onclick="downloadArtifact('/download/snapshot.jpg', 'snapshot.jpg')">
+            <span>snapshot.jpg</span><span class="ext">JPG</span>
+          </button>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <div id="toast"></div>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

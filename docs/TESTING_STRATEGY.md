@@ -82,6 +82,15 @@ Rather than ad-hoc parameter tweaking on the floor, every perception or control 
 - **Adaptive `LapVar` Blur Gate:** Reduced blur-induced steering spikes by `~11.7%` on motion-blurred frames while keeping sharp frames `100%` unchanged.
 - **Per-Frame `L ↔ R` Border Swap Lock:** Reduced left/right border identity swaps by `63%–80%` across tight turns and parallel-lane transitions.
 
+### Reverted Experiments (Empirical Rollback Evidence)
+
+| Experiment Tested | Observed Empirical Regression | Engineering Outcome |
+| :--- | :--- | :--- |
+| **2D Linear Kalman Filter on `target_x`** (`tau_lead = 0.08 s`) | Offline A/B across 4 real FPV runs increased straight-line jitter (`Str \|ΔW\|`) by `12%–20%` (`4/4` runs), gave negligible corner lead (`0.0` to `-0.5f`), and increased `TRACK LOST` (`6.19% -> 7.90%`). | Reverted in favor of lightweight asymmetric EMA (KISS). |
+| **`PreCornerCoastBrake` (`3f` / `120 ms` `0%` PWM pulse, default on)** | Cutting throttle to `0%` for `120 ms` halted the high-friction plastic RC gearbox, causing `~0.4–0.5 s` stiction pauses at the end of every straightaway on the live floor. | Disabled by default (`0` frames; kept opt-in only). |
+| **Quartered Derivative Gain (`kd_cte: 6.5 -> 1.625`)** | Removed required closed-loop phase lead under `200 ms` RTSP latency, causing heavy straightaway overshoot in live testing. | Reverted to `kd_cte = 6.5`. |
+| **Progressive `Wall-Hold` Tightening (with un-gated `0.48 * bh`)** | Live floor runs showed `HOLD` rising (`17.5% -> 24.5%–31.6%`) and `TRACK LOST` regressing (`0.00% -> 6.85%–10.26%`). | Reverted tightening; later re-introduced `0.48 * bh` alone strictly behind 4 straightness gates. |
+
 ### Tier 3 — Verified Live Physical Track Milestones (Golden Regression Suite)
 
 | Milestone Run | Settings | Verified Result |

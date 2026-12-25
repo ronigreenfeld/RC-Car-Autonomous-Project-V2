@@ -1105,24 +1105,50 @@ class TestWebAPI(unittest.TestCase):
 
     def test_recorded_video_mode_lifecycle(self) -> None:
         client = TestClient(app)
-        videos = client.get("/api/status").json().get("available_videos", [])
-        if not videos:
-            self.skipTest("No sample .mp4 videos in data/")
+        # Generate and upload a tiny synthetic MP4 into the session-only video directory
+        uploaded_name = None
+        with tempfile.TemporaryDirectory(prefix="rc_vid_lifecycle_") as tmp:
+            sample_mp4 = Path(tmp) / "synthetic_test.mp4"
+            writer = cv2.VideoWriter(
+                str(sample_mp4), cv2.VideoWriter_fourcc(*"mp4v"), 25.0, (320, 180)
+            )
+            frame = np.full((180, 320, 3), (140, 100, 195), dtype=np.uint8)
+            for _ in range(15):
+                writer.write(frame)
+            writer.release()
+            with open(sample_mp4, "rb") as fh:
+                r_up = client.post(
+                    "/api/upload_video",
+                    files={"file": ("synthetic_test.mp4", fh.read(), "video/mp4")},
+                )
+            self.assertEqual(r_up.status_code, 200)
+            uploaded_name = r_up.json()["filename"]
 
-        r_mode = client.post("/api/mode", json={"mode": f"video:{videos[0]}"})
-        self.assertEqual(r_mode.status_code, 200)
+        try:
+            client.post("/api/options", json={"record_live": True, "sim_speed_mult": 2.0})
+            r_mode = client.post("/api/mode", json={"mode": f"video:{uploaded_name}"})
+            self.assertEqual(r_mode.status_code, 200)
 
-        self.assertEqual(client.post("/api/start").status_code, 200)
-        deadline = time.monotonic() + 2.5
-        status = client.get("/api/status").json()
-        while status["frame"] <= 5 and time.monotonic() < deadline:
-            time.sleep(0.1)
+            self.assertEqual(client.post("/api/start").status_code, 200)
+            deadline = time.monotonic() + 3.0
             status = client.get("/api/status").json()
-        self.assertGreater(status["frame"], 5)
+            while status["frame"] <= 5 and time.monotonic() < deadline:
+                time.sleep(0.05)
+                status = client.get("/api/status").json()
+            self.assertGreater(status["frame"], 5)
 
-        self.assertEqual(client.post("/api/stop").status_code, 200)
-        self.assertEqual(client.get("/download/telemetry.csv").status_code, 200)
-        self.assertEqual(client.get("/download/overlay.mp4").status_code, 200)
+            self.assertEqual(client.post("/api/stop").status_code, 200)
+            self.assertEqual(client.get("/download/telemetry.csv").status_code, 200)
+            self.assertEqual(client.get("/download/overlay.mp4").status_code, 200)
+        finally:
+            client.post("/api/stop")
+            client.post("/api/options", json={"sim_speed_mult": 1.0})
+            if uploaded_name:
+                try:
+                    (app_module.DATA_DIR / uploaded_name).unlink(missing_ok=True)
+                except OSError:
+                    pass
+                app_module._cached_videos = app_module._list_videos()
 
     def test_pause_snapshot_options_and_live_modes(self) -> None:
         client = TestClient(app)
@@ -2693,6 +2719,81 @@ class TestWebAPI(unittest.TestCase):
         interior_dashes = cv2.bitwise_and(dash_mask, corridor)
         self.assertGreater(int(np.count_nonzero(interior_dashes)), 0)
         self.assertEqual(int(np.count_nonzero(cv2.bitwise_and(interior_dashes, walls_mask))), 0)
+
+    def test_session_startup_clears_stale_artifacts_and_starts_without_videos(self) -> None:
+        """Lifespan startup wipes stale artifacts from RUN_DIR and starts with empty session video list."""
+        app_module.RUN_DIR.mkdir(parents=True, exist_ok=True)
+        (app_module.RUN_DIR / "telemetry.csv").write_text("stale\n", encoding="utf-8")
+
+        with TestClient(app) as client:
+            st = client.get("/api/status").json()
+            self.assertEqual(st["available_videos"], [])
+            self.assertFalse(any(st["artifacts"].values()))
+            self.assertEqual(client.get("/download/all.zip").status_code, 404)
+
+    def test_unrecorded_run_clears_stale_artifacts_and_returns_404_zip(self) -> None:
+        """Running with record_live=False clears prior artifacts at start and leaves /download/all.zip 404."""
+        client = TestClient(app)
+        app_module.RUN_DIR.mkdir(parents=True, exist_ok=True)
+        (app_module.RUN_DIR / "telemetry.csv").write_text("stale\n", encoding="utf-8")
+        try:
+            self.assertEqual(client.post("/api/options", json={"record_live": False}).status_code, 200)
+            self.assertEqual(client.post("/api/mode", json={"mode": "simulator:pink_realistic"}).status_code, 200)
+            self.assertEqual(client.post("/api/start").status_code, 200)
+            time.sleep(0.15)
+            self.assertEqual(client.post("/api/stop").status_code, 200)
+
+            st = client.get("/api/status").json()
+            self.assertFalse(any(st["artifacts"].values()))
+            self.assertEqual(client.get("/download/all.zip").status_code, 404)
+        finally:
+            client.post("/api/stop")
+            client.post("/api/options", json={"record_live": True})
+
+    def test_playback_speed_half_x_and_paused_frame_stepping(self) -> None:
+        """sim_speed_mult supports 0.5x and paused POST /api/step scrubs -1 backward and +1 forward."""
+        client = TestClient(app)
+        try:
+            r_opt = client.post("/api/options", json={"sim_speed_mult": 0.5, "record_live": False})
+            self.assertEqual(r_opt.status_code, 200)
+            self.assertAlmostEqual(r_opt.json()["sim_speed_mult"], 0.5, places=2)
+
+            self.assertEqual(client.post("/api/mode", json={"mode": "simulator:pink_realistic"}).status_code, 200)
+            self.assertEqual(client.post("/api/options", json={"sim_speed_mult": 2.0}).status_code, 200)
+            self.assertEqual(client.post("/api/start").status_code, 200)
+            deadline = time.monotonic() + 3.0
+            while len(app_module._step_buffer) < 5 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertGreaterEqual(len(app_module._step_buffer), 3)
+
+            r_pause = client.post("/api/pause")
+            self.assertEqual(r_pause.status_code, 200)
+            self.assertTrue(r_pause.json()["paused"])
+            time.sleep(0.08)
+
+            f_head = client.get("/api/status").json()["frame"]
+            r_back = client.post("/api/step", json={"delta": -1})
+            self.assertEqual(r_back.status_code, 200)
+            self.assertTrue(r_back.json()["ok"])
+            self.assertLess(client.get("/api/status").json()["frame"], f_head)
+
+            r_fwd_buf = client.post("/api/step", json={"delta": 1})
+            self.assertEqual(r_fwd_buf.status_code, 200)
+            self.assertEqual(client.get("/api/status").json()["frame"], f_head)
+
+            r_fwd_live = client.post("/api/step", json={"delta": 1})
+            self.assertEqual(r_fwd_live.status_code, 200)
+            t_wait = time.monotonic() + 1.5
+            f_next = f_head
+            while time.monotonic() < t_wait:
+                f_next = client.get("/api/status").json()["frame"]
+                if f_next > f_head:
+                    break
+                time.sleep(0.02)
+            self.assertGreater(f_next, f_head)
+        finally:
+            client.post("/api/stop")
+            client.post("/api/options", json={"sim_speed_mult": 1.0, "record_live": True})
 
 
 if __name__ == "__main__":

@@ -18,6 +18,8 @@ Architecture (Decoupled Producer-Consumer + Async Disk Writer):
 from __future__ import annotations
 
 import asyncio
+import atexit
+from collections import deque
 from contextlib import asynccontextmanager
 import csv
 import glob
@@ -27,6 +29,7 @@ from pathlib import Path
 import queue
 import re
 import shutil
+import tempfile
 import threading
 import time
 from typing import AsyncGenerator, Optional
@@ -56,7 +59,24 @@ from src.realistic_sim import (
 from src.vision_core import LaneController, VisionConfig
 
 RUN_DIR = Path("runs/web_run")
-DATA_DIR = Path("data")
+_session_video_dir: Optional[tempfile.TemporaryDirectory] = tempfile.TemporaryDirectory(
+    prefix="rc_session_videos_"
+)
+DATA_DIR = Path(_session_video_dir.name)
+
+
+def _cleanup_session_video_dir() -> None:
+    """Remove session-scoped temporary video uploads on server exit."""
+    global _session_video_dir
+    if _session_video_dir is not None:
+        try:
+            _session_video_dir.cleanup()
+        except Exception:
+            pass
+        _session_video_dir = None
+
+
+atexit.register(_cleanup_session_video_dir)
 ALLOWED_ARTIFACTS = {"telemetry.csv", "overlay.mp4", "raw.mp4", "snapshot.jpg"}
 VALID_STATIC_MODES = {
     "simulator",
@@ -113,6 +133,9 @@ _state_lock = threading.Lock()
 _manual_dispatch_lock = threading.Lock()
 _stop_event = threading.Event()
 _shutdown_event = threading.Event()
+_step_once_event = threading.Event()
+_step_buffer: deque[tuple[bytes, dict]] = deque(maxlen=75)
+_step_cursor: int = -1
 _worker_thread: Optional[threading.Thread] = None
 _raw_copy_thread: Optional[threading.Thread] = None
 _active_car: Optional[CarController] = None
@@ -667,6 +690,7 @@ def _run_live_car_loop(
 
 def run_simulation_loop() -> None:
     """Background Producer: runs simulator, recorded video, or live WiFi FPV car."""
+    global _step_cursor
     RUN_DIR.mkdir(parents=True, exist_ok=True)
     with _state_lock:
         mode = _state["mode"]
@@ -696,6 +720,10 @@ def run_simulation_loop() -> None:
             with _state_lock:
                 sim_dir = str(_state.get("sim_direction", "cw"))
                 speed_cap_sim = float(_state.get("speed_cap", LIVE_SPEED_CAP))
+                record_enabled = bool(_state.get("record_live", True))
+                _step_buffer.clear()
+                _step_cursor = -1
+            _step_once_event.clear()
 
             track_lost_since_sim: Optional[float] = None
             if mode == "simulator:white_realistic":
@@ -722,19 +750,23 @@ def run_simulation_loop() -> None:
             fps = 25.0
             cmd_queue: LatencyQueue[tuple[float, float]] = LatencyQueue(5)  # 200ms FIFO latency @ 25 FPS
 
-            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-            raw_writer = cv2.VideoWriter(
-                str(RUN_DIR / "raw.mp4"), fourcc, fps, (env.fpv_width, env.fpv_height)
-            )
-            overlay_writer = cv2.VideoWriter(
-                str(RUN_DIR / "overlay.mp4"), fourcc, fps, (640, 360)
-            )
-            io_thread = threading.Thread(
-                target=_disk_writer_worker,
-                args=(log_q, raw_writer, overlay_writer, RUN_DIR / "telemetry.csv"),
-                daemon=True,
-            )
-            io_thread.start()
+            raw_writer: Optional[cv2.VideoWriter] = None
+            overlay_writer: Optional[cv2.VideoWriter] = None
+            io_thread: Optional[threading.Thread] = None
+            if record_enabled:
+                fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+                raw_writer = cv2.VideoWriter(
+                    str(RUN_DIR / "raw.mp4"), fourcc, fps, (env.fpv_width, env.fpv_height)
+                )
+                overlay_writer = cv2.VideoWriter(
+                    str(RUN_DIR / "overlay.mp4"), fourcc, fps, (640, 360)
+                )
+                io_thread = threading.Thread(
+                    target=_disk_writer_worker,
+                    args=(log_q, raw_writer, overlay_writer, RUN_DIR / "telemetry.csv"),
+                    daemon=True,
+                )
+                io_thread.start()
 
             step = 0
             t_start = time.perf_counter()
@@ -749,10 +781,15 @@ def run_simulation_loop() -> None:
                         paused = bool(_state["paused"])
                         sim_mult = float(_state.get("sim_speed_mult", 1.0))
                         speed_cap_sim = float(_state.get("speed_cap", LIVE_SPEED_CAP))
+                        show_overlay = bool(_state.get("show_overlay", True))
+                    did_step_once = False
                     if paused:
-                        time.sleep(0.03)
-                        next_tick = time.perf_counter()
-                        continue
+                        if _step_once_event.wait(timeout=0.03):
+                            _step_once_event.clear()
+                            did_step_once = True
+                        else:
+                            next_tick = time.perf_counter()
+                            continue
 
                     sim_time_s = step * dt
                     fpv = env.render_fpv(car.x, car.y, car.theta)
@@ -780,22 +817,28 @@ def run_simulation_loop() -> None:
 
                     on_track, laps = env.check_state(car.x, car.y)
 
-                    mini = env.render_global_map(car.x, car.y, car.theta, size=128)
-                    pip = _compose_fast_pip(
-                        res.overlay_frame, mini, laps, on_track, env.off_track_events
-                    )
-                    tag = f"REALISTIC | {sim_dir.upper()} | 200ms | {sim_mult:g}x"
-                    cv2.putText(pip, tag, (10, 44), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 220, 255), 1, cv2.LINE_AA)
+                    if show_overlay:
+                        mini = env.render_global_map(car.x, car.y, car.theta, size=128)
+                        pip = _compose_fast_pip(
+                            res.overlay_frame, mini, laps, on_track, env.off_track_events
+                        )
+                        tag = f"REALISTIC | {sim_dir.upper()} | 200ms | {sim_mult:g}x"
+                        cv2.putText(pip, tag, (10, 44), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 220, 255), 1, cv2.LINE_AA)
+                        display_img = pip
+                    else:
+                        display_img = fpv
 
-                    ok, buf = cv2.imencode(".jpg", pip, [cv2.IMWRITE_JPEG_QUALITY, 70])
-                    if ok:
-                        _publish_jpeg(buf.tobytes())
+                    ok, buf = cv2.imencode(".jpg", display_img, [cv2.IMWRITE_JPEG_QUALITY, 70])
+                    jpeg_bytes: Optional[bytes] = buf.tobytes() if ok else None
+                    if jpeg_bytes is not None:
+                        _publish_jpeg(jpeg_bytes)
 
-                    if not log_q.full():
-                        log_q.put((sim_time_s, step, log_wheel, log_speed, fpv, pip.copy()))
+                    if record_enabled and not log_q.full():
+                        log_q.put((sim_time_s, step, log_wheel, log_speed, fpv, display_img.copy()))
 
-                    next_tick += dt / max(0.5, sim_mult)
-                    _pace_until(next_tick)
+                    if not did_step_once:
+                        next_tick += dt / max(0.5, sim_mult)
+                        _pace_until(next_tick)
 
                     now = time.perf_counter()
                     fps_frames += 1
@@ -804,18 +847,24 @@ def run_simulation_loop() -> None:
                         fps_t0 = now
                         fps_frames = 0
 
+                    telem = {
+                        "wheel": round(log_wheel, 1),
+                        "speed": round(log_speed, 1),
+                        "algo_speed": round(algo_spd, 1),
+                        "laps": laps,
+                        "off_track": env.off_track_events,
+                        "elapsed_s": round(sim_time_s, 1),
+                        "frame": step,
+                    }
                     with _state_lock:
-                        _state["wheel"] = round(log_wheel, 1)
-                        _state["speed"] = round(log_speed, 1)
-                        _state["algo_speed"] = round(algo_spd, 1)
-                        _state["laps"] = laps
-                        _state["off_track"] = env.off_track_events
-                        _state["elapsed_s"] = round(sim_time_s, 1)
+                        _state.update(telem)
                         _state["fps"] = round(measured_fps, 1)
                         _state["ctrl_fps"] = round(measured_fps, 1)
                         _state["stream_fps"] = round(measured_fps, 1)
                         _state["dt_ms"] = round(1000.0 / max(measured_fps, 0.1), 1)
-                        _state["frame"] = step
+                        if jpeg_bytes is not None:
+                            _step_buffer.append((jpeg_bytes, telem))
+                            _step_cursor = -1
 
                     step += 1
             finally:
@@ -830,23 +879,32 @@ def run_simulation_loop() -> None:
             if not cap.isOpened():
                 cap.release()
             else:
+                with _state_lock:
+                    record_enabled = bool(_state.get("record_live", True))
+                    _step_buffer.clear()
+                    _step_cursor = -1
+                _step_once_event.clear()
+
                 raw_fps = cap.get(cv2.CAP_PROP_FPS)
                 fps = raw_fps if (raw_fps and raw_fps > 1.0) else 25.0
                 dt = 1.0 / fps
 
-                # Copy source video in background so startup never stalls (no hardlink overwrite risk)
-                _copy_raw_async(vid_path, RUN_DIR / "raw.mp4")
+                overlay_writer = None
+                io_thread = None
+                if record_enabled:
+                    # Copy source video in background so startup never stalls (no hardlink overwrite risk)
+                    _copy_raw_async(vid_path, RUN_DIR / "raw.mp4")
 
-                fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-                overlay_writer = cv2.VideoWriter(
-                    str(RUN_DIR / "overlay.mp4"), fourcc, fps, (640, 360)
-                )
-                io_thread = threading.Thread(
-                    target=_disk_writer_worker,
-                    args=(log_q, None, overlay_writer, RUN_DIR / "telemetry.csv"),
-                    daemon=True,
-                )
-                io_thread.start()
+                    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+                    overlay_writer = cv2.VideoWriter(
+                        str(RUN_DIR / "overlay.mp4"), fourcc, fps, (640, 360)
+                    )
+                    io_thread = threading.Thread(
+                        target=_disk_writer_worker,
+                        args=(log_q, None, overlay_writer, RUN_DIR / "telemetry.csv"),
+                        daemon=True,
+                    )
+                    io_thread.start()
 
                 step = 0
                 t_start = time.perf_counter()
@@ -859,10 +917,16 @@ def run_simulation_loop() -> None:
                     while not _stop_event.is_set():
                         with _state_lock:
                             paused = bool(_state["paused"])
+                            sim_mult = float(_state.get("sim_speed_mult", 1.0))
+                            show_overlay = bool(_state.get("show_overlay", True))
+                        did_step_once = False
                         if paused:
-                            time.sleep(0.03)
-                            next_tick = time.perf_counter()
-                            continue
+                            if _step_once_event.wait(timeout=0.03):
+                                _step_once_event.clear()
+                                did_step_once = True
+                            else:
+                                next_tick = time.perf_counter()
+                                continue
 
                         ok_read, frame = cap.read()
                         if not ok_read:
@@ -871,17 +935,20 @@ def run_simulation_loop() -> None:
                         # Resize once to 640x360 so vision + overlay + streaming stay < 10ms
                         small = cv2.resize(frame, (640, 360), interpolation=cv2.INTER_AREA)
                         res = controller.process_frame(small, dt=dt, draw_overlay=True)
+                        display_frame = res.overlay_frame if show_overlay else small
                         ok_enc, buf = cv2.imencode(
-                            ".jpg", res.overlay_frame, [cv2.IMWRITE_JPEG_QUALITY, 70]
+                            ".jpg", display_frame, [cv2.IMWRITE_JPEG_QUALITY, 70]
                         )
-                        if ok_enc:
-                            _publish_jpeg(buf.tobytes())
+                        jpeg_bytes = buf.tobytes() if ok_enc else None
+                        if jpeg_bytes is not None:
+                            _publish_jpeg(jpeg_bytes)
 
-                        if not log_q.full():
-                            log_q.put((step * dt, step, res.wheel, res.speed, None, res.overlay_frame))
+                        if record_enabled and not log_q.full():
+                            log_q.put((step * dt, step, res.wheel, res.speed, None, display_frame))
 
-                        next_tick += dt
-                        _pace_until(next_tick)
+                        if not did_step_once:
+                            next_tick += dt / max(0.5, sim_mult)
+                            _pace_until(next_tick)
 
                         now = time.perf_counter()
                         fps_frames += 1
@@ -890,17 +957,24 @@ def run_simulation_loop() -> None:
                             fps_t0 = now
                             fps_frames = 0
 
+                        telem = {
+                            "wheel": round(res.wheel, 1),
+                            "speed": round(res.speed, 1),
+                            "algo_speed": round(res.speed, 1),
+                            "laps": 0,
+                            "off_track": 0,
+                            "elapsed_s": round(step * dt, 1),
+                            "frame": step,
+                        }
                         with _state_lock:
-                            _state["wheel"] = round(res.wheel, 1)
-                            _state["speed"] = round(res.speed, 1)
-                            _state["algo_speed"] = round(res.speed, 1)
-                            _state["laps"] = 0
-                            _state["elapsed_s"] = round(step * dt, 1)
+                            _state.update(telem)
                             _state["fps"] = round(measured_fps, 1)
                             _state["ctrl_fps"] = round(measured_fps, 1)
                             _state["stream_fps"] = round(measured_fps, 1)
                             _state["dt_ms"] = round(1000.0 / max(measured_fps, 0.1), 1)
-                            _state["frame"] = step
+                            if jpeg_bytes is not None:
+                                _step_buffer.append((jpeg_bytes, telem))
+                                _step_cursor = -1
 
                         step += 1
                 finally:
@@ -910,12 +984,29 @@ def run_simulation_loop() -> None:
         with _state_lock:
             _state["running"] = False
             _state["paused"] = False
+            _step_cursor = -1
+        _step_once_event.clear()
+
+
+def _clear_run_artifacts() -> None:
+    """Remove any stale run artifacts from RUN_DIR (ignoring missing files)."""
+    for name in ALLOWED_ARTIFACTS:
+        try:
+            (RUN_DIR / name).unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
-    """Guarantee hardware E-STOP, FFmpeg/VideoWriter flush, and MJPEG wake on server shutdown."""
+    """Guarantee hardware E-STOP, FFmpeg/VideoWriter flush, temp upload cleanup, and MJPEG wake on shutdown."""
+    global _session_video_dir, DATA_DIR, _cached_videos
     _shutdown_event.clear()
+    _clear_run_artifacts()
+    if _session_video_dir is None:
+        _session_video_dir = tempfile.TemporaryDirectory(prefix="rc_session_videos_")
+        DATA_DIR = Path(_session_video_dir.name)
+        _cached_videos = _list_videos()
     try:
         yield
     finally:
@@ -927,6 +1018,7 @@ async def _lifespan(_app: FastAPI):
         except Exception:
             pass
         await asyncio.to_thread(_wait_raw_copy, 5.0)
+        _cleanup_session_video_dir()
 
 
 app = FastAPI(
@@ -1053,7 +1145,13 @@ async def api_set_options(req: OptionsRequest) -> dict:
         if req.sim_direction is not None and req.sim_direction.lower() in ("cw", "ccw"):
             _state["sim_direction"] = req.sim_direction.lower()
         if req.sim_speed_mult is not None:
-            _state["sim_speed_mult"] = 2.0 if float(req.sim_speed_mult) >= 1.5 else 1.0
+            v_mult = float(req.sim_speed_mult)
+            if v_mult < 0.75:
+                _state["sim_speed_mult"] = 0.5
+            elif v_mult >= 1.5:
+                _state["sim_speed_mult"] = 2.0
+            else:
+                _state["sim_speed_mult"] = 1.0
         return {
             "ok": True,
             "show_overlay": _state["show_overlay"],
@@ -1191,13 +1289,63 @@ async def ws_manual_control(ws: WebSocket) -> None:
             pass
 
 
+class StepRequest(BaseModel):
+    delta: int
+
+
 @app.post("/api/pause")
 async def api_pause() -> dict:
     """Toggle pause state in Simulator or Recorded Video mode."""
+    global _step_cursor
+    snap_jpeg: Optional[bytes] = None
     with _state_lock:
         if _state["running"] and not _state["mode"].startswith("live:"):
             _state["paused"] = not _state["paused"]
-        return {"ok": True, "paused": _state["paused"]}
+            # Snapping back to live head on resume if user scrubbed backward while paused
+            if not _state["paused"] and _step_cursor != -1 and _step_buffer:
+                snap_jpeg, head_telem = _step_buffer[-1]
+                _state.update(head_telem)
+                _step_cursor = -1
+        paused_now = _state["paused"]
+    if snap_jpeg is not None:
+        _publish_jpeg(snap_jpeg)
+    return {"ok": True, "paused": paused_now}
+
+
+@app.post("/api/step")
+async def api_step(req: StepRequest) -> dict:
+    """Step one frame backward (-1) in display buffer or forward (+1) while paused in Sim/Video."""
+    global _step_cursor
+    if req.delta not in (-1, 1):
+        raise HTTPException(status_code=400, detail="delta must be -1 or 1")
+
+    pub_jpeg: Optional[bytes] = None
+    with _state_lock:
+        if not (_state["running"] and _state["paused"] and not _state["mode"].startswith("live:")):
+            return {"ok": False, "frame": _state["frame"]}
+
+        if req.delta == -1:
+            if len(_step_buffer) >= 2:
+                if _step_cursor == -1:
+                    _step_cursor = len(_step_buffer) - 2
+                else:
+                    _step_cursor = max(0, _step_cursor - 1)
+                pub_jpeg, telem = _step_buffer[_step_cursor]
+                _state.update(telem)
+        else:
+            if _step_cursor != -1 and _step_cursor < len(_step_buffer) - 1:
+                _step_cursor += 1
+                pub_jpeg, telem = _step_buffer[_step_cursor]
+                _state.update(telem)
+                if _step_cursor >= len(_step_buffer) - 1:
+                    _step_cursor = -1
+            else:
+                _step_once_event.set()
+        cur_frame = _state["frame"]
+
+    if pub_jpeg is not None:
+        _publish_jpeg(pub_jpeg)
+    return {"ok": True, "frame": cur_frame}
 
 
 @app.post("/api/snapshot")
@@ -1221,6 +1369,7 @@ async def api_start() -> dict:
     with _state_lock:
         if _state["running"] or (_worker_thread is not None and _worker_thread.is_alive()):
             return {"ok": True, "running": True}
+        _clear_run_artifacts()
         _stop_event.clear()
         _manual_throttle = 0.0
         _manual_steering = 50.0
@@ -1250,7 +1399,7 @@ async def api_start() -> dict:
 @app.post("/api/stop")
 async def api_stop() -> dict:
     """Stop the background Producer thread and finalize output files."""
-    global _worker_thread
+    global _worker_thread, _step_cursor
     _stop_event.set()
     with _state_lock:
         thread = _worker_thread
@@ -1266,6 +1415,9 @@ async def api_stop() -> dict:
             _state["running"] = False
             _state["paused"] = False
             _worker_thread = None
+        _step_buffer.clear()
+        _step_cursor = -1
+    _step_once_event.clear()
     return {"ok": True, "running": False}
 
 

@@ -219,10 +219,13 @@
           <button class="pill-btn" onclick="toggleSimDirection()" title="Toggle CW / CCW (Key D)">
             <span>[D] Dir</span><span id="simDirVal" class="val">CW</span>
           </button>
-          <button class="pill-btn" onclick="toggleSimSpeed()" title="Toggle 1x / 2x playback (Key X)">
+          <button class="pill-btn" onclick="toggleSimSpeed()" title="Cycle 0.5x / 1x / 2x playback (Key X)">
             <span>[X] Speed</span><span id="simSpdVal" class="val">1x</span>
           </button>
         </div>
+        <button id="chkSimCountdown" class="toggle-pill active" onclick="toggleCountdownSetting()">
+          <span>Countdown (3-2-1)</span><span class="switch-track"></span>
+        </button>
       </div>
 
       <!-- ===== LIVE CAR ===== -->
@@ -230,16 +233,6 @@
         <div class="seg-control seg-2">
           <button id="subAutoBtn" class="seg-btn active" onclick="setModeDirect('live:auto')">Autonomous</button>
           <button id="subManualBtn" class="seg-btn" onclick="setModeDirect('live:manual')">Manual (W/A/S/D)</button>
-        </div>
-
-        <!-- BOTH Overlay and Record light up in Telemetry Cyan (#00d4ff) -->
-        <div class="row-2">
-          <button id="chkOverlay" class="toggle-pill active" onclick="toggleOverlay()">
-            <span>Overlay</span><span class="switch-track"></span>
-          </button>
-          <button id="chkRecord" class="toggle-pill active" onclick="toggleRecord()">
-            <span>Record</span><span class="switch-track"></span>
-          </button>
         </div>
 
         <!-- Cap / Speed Slider -->
@@ -264,12 +257,25 @@
 
       <!-- ===== RECORDED VIDEO ===== -->
       <div id="panelVideo" class="section-box hidden">
-        <span class="section-label">Recorded Video</span>
+        <span class="section-label">Session Video (Temporary)</span>
         <div class="video-row">
           <select id="videoSelect" class="video-select" onchange="selectRecordedVideo()"></select>
           <button class="btn-secondary" style="padding: 0 9px; height: 30px; font-size: 11px; white-space: nowrap;" onclick="document.getElementById('videoUploadInput').click()">+ Upload MP4</button>
           <input id="videoUploadInput" type="file" accept=".mp4,video/mp4" style="display:none;" onchange="uploadNewVideo(this)" />
         </div>
+        <button class="pill-btn" onclick="toggleSimSpeed()" title="Cycle 0.5x / 1x / 2x playback (Key X)">
+          <span>[X] Playback Speed</span><span id="vidSpdVal" class="val">1x</span>
+        </button>
+      </div>
+
+      <!-- Unified Overlay & Record Toggles (All 3 Modes) -->
+      <div class="row-2 common-toggles">
+        <button id="chkOverlay" class="toggle-pill active" onclick="toggleOverlay()">
+          <span>Overlay</span><span class="switch-track"></span>
+        </button>
+        <button id="chkRecord" class="toggle-pill active" onclick="toggleRecord()">
+          <span>Record</span><span class="switch-track"></span>
+        </button>
       </div>
 
       <!-- 3. Clear Action Hierarchy -->
@@ -279,12 +285,16 @@
           <span>▶</span><span>START</span>
         </button>
 
-        <!-- Simulator & Video: Pause + Restart -->
-        <div id="simVidActions" class="row-2">
-          <button id="btnPause" class="btn-secondary" disabled onclick="togglePause()">
-            <span id="pauseIcon">⏸</span><span id="pauseText">Pause</span>
-          </button>
-          <button class="btn-secondary" onclick="restartRace()">
+        <!-- Simulator & Video: Pause + Step (-1f / +1f) + Restart -->
+        <div id="simVidActions" class="actions-stack">
+          <div class="step-row">
+            <button id="btnStepBack" class="btn-secondary btn-step" disabled onclick="stepFrame(-1)" title="Step Back 1 Frame (←)">◀ -1f</button>
+            <button id="btnPause" class="btn-secondary" disabled onclick="togglePause()">
+              <span id="pauseIcon">⏸</span><span id="pauseText">Pause</span>
+            </button>
+            <button id="btnStepFwd" class="btn-secondary btn-step" disabled onclick="stepFrame(1)" title="Step Forward 1 Frame (→)">+1f ▶</button>
+          </div>
+          <button class="btn-secondary" style="width: 100%;" onclick="restartRace()">
             <span>↺</span><span>Restart</span>
           </button>
         </div>
@@ -300,8 +310,8 @@
         </div>
       </div>
 
-      <!-- 4. Collapsible Hardware & Tuning Drawer (CLOSED by default) -->
-      <details class="tuning-drawer">
+      <!-- 4. Collapsible Hardware & Tuning Drawer (Live Car ONLY, CLOSED by default) -->
+      <details id="tuningDrawer" class="tuning-drawer hidden">
         <summary>
           <span>⚙ Hardware &amp; Tuning</span>
           <span class="chev">▾</span>

@@ -10,7 +10,7 @@ Our verification strategy combines fast deterministic unit/API tests with a 5-sc
 flowchart TD
     L3["Tier 3: Real-Video & Live-Track Regression<br/>data/milestone_run28, pink/white FPV logs + overhead sync"]
     L2["Tier 2: 5-Scenario 60s Realistic Simulator Matrix<br/>pink / white / dark (200 ms FIFO, CW/CCW + combined_stress)"]
-    L1["Tier 1: 94 Automated Unit & FastAPI Integration Tests<br/>python -m unittest tests/test_system.py -v (~12s, 100% deterministic)"]
+    L1["Tier 1: 97 Automated Unit & FastAPI Integration Tests<br/>python -m unittest tests/test_system.py -v (~16s, 0 skipped, 100% deterministic)"]
 
     L1 --> L2 --> L3
 ```
@@ -24,13 +24,13 @@ Run with:
 python -m unittest tests/test_system.py -v
 ```
 
-Currently **94 automated tests** covering:
+Currently **97 automated tests** (`0 skipped`) covering:
 - **Vision & Polarity:** `white_on_dark`, `black_on_white` (locked via `lock_white_polarity=True`), and `black_on_pink` (adaptive CIELAB/blackhat thresholds, locked via `lock_pink_polarity=True` so bright gray floor immediately triggers `TRACK LOST` with `speed = 0.0`).
 - **Expanded BEV & Geometry:** Virtual A4 scale/parallelism invariance under `400×251` (`k = 1.25`, `y_bot = 0.96`), `valid_bev_mask`, rear-axle `y_v = wheelbase_m + camera_blind_spot_m + dy_bev_m`, calibrated `min_half_w` island rejection, `_lane_half_width_ema` outlier rejection & `[0.75, 1.15]` clamp, per-frame `L ↔ R` swap lock, and `V3` dual-edge `d == 0` dash anchor.
 - **Glare, Blur & Chaining:** `7×7` elliptical glare-crack closing, `3-clique` + `pink_halo` sign filters, forward-only wall-bounded dash chaining, geometric tangent projection, and adaptive `LapVar` Blur Gate (`D-term` damping + `d == 0` Hold blur guard).
 - **3-Layer Control & Safety:** $C^1$ progressive steering boost (`alpha = 3.0`), localized $C^1$ center-softening (`c = 0.70`), cliff-free straightaway `la_ratio` (`alpha_up = 0.30`), directional Heading-Invariant Bend Guard (`d >= 3`), Return-Aware Virtual Bumper, full `HOLD`/`LOST -> PP` state resets, `40 px`-span speed horizon + crooked-car gate (`|W - 50| > 15%`), and unified Wall-Hold (`40f`/`20f` caps with 3-frame low-walls debounce, `38.0°` slope guard, `H6 @ 25%`).
 - **Hardware Safety & Calibration:** Atomic `_estop_latched`, `0.5 s` command-age watchdog + `touch_watchdog()`, `VideoStream` validation & live FPS decay, central JSON clamping, and strict test isolation from `car_calibration.json`.
-- **Simulators & Web API:** Realistic track switching (`pink_realistic`, `white_realistic`, `dark_realistic`, `CW`/`CCW`), calibrated `dim`/`uneven` lighting + deterministic `--faults`, `white_on_dark` curb `walls_mask` exclusion of interior dashes, FastAPI endpoints (`/api/mode`, `/api/status`, `/api/upload_video`, mid-run `409` download guard), and defensive input guards.
+- **Simulators & Web API:** Realistic track switching (`pink_realistic`, `white_realistic`, `dark_realistic`, `CW`/`CCW`), calibrated `dim`/`uneven` lighting + deterministic `--faults`, `white_on_dark` curb `walls_mask` exclusion of interior dashes, FastAPI endpoints (`/api/mode`, `/api/status`, ephemeral session-only `/api/upload_video`, `0.5x/1x/2x` playback speed, paused `POST /api/step` display-buffer stepping, stale-artifact cleanup on startup & unrecorded runs, mid-run `409` download guard), and defensive input guards.
 
 ---
 
@@ -53,7 +53,7 @@ Every vision or control change must keep **all 5 realistic configurations at `0`
 Rather than ad-hoc parameter tweaking on the floor, every perception or control change follows a disciplined **5-step closed-loop iteration cycle** with strict rollback on any regression:
 
 1. **Physical Calibration (`calibrate.py` -> `car_calibration.json`):** Measure per-car servo trim, slow kinematic turning radii (`R_right`, `R_left`), full-lock stall floor (`live_corner_floor`), and A4 IPM geometry before tuning control logic.
-2. **Tier 1 — Fast Deterministic Unit & API Gate (`tests/test_system.py`):** Verify all `94/94` unit/integration tests pass (`~12 s`, isolated from local `car_calibration.json`).
+2. **Tier 1 — Fast Deterministic Unit & API Gate (`tests/test_system.py`):** Verify all `97/97` unit/integration tests pass (`~16 s`, `0 skipped`, isolated from local `car_calibration.json`).
 3. **Tier 2 — 60s Realistic Simulator Matrix (`run_sim.py`, `seed=42`):** Run headless `60 s` benchmarks across all 3 polarities + `combined_stress` (`200 ms` FIFO); require `0` off-track frames and `0.00% TRACK LOST`.
 4. **Tier 3 — Offline A/B Golden-Video Replay:** Replay candidate changes against archived real FPV recordings (`raw.mp4` + `telemetry.csv`) to verify straight-line smoothness (`Str |ΔW|`), mode stability, and zero regressions before touching hardware.
 5. **Live Floor Verification & Rollback Discipline:** Run on the physical track with `telemetry.csv` + synchronized overhead video; if live closed-loop behavior regresses (e.g., `PreCornerCoastBrake` stiction stalls or reduced `kd_cte` oscillation), immediately revert to the last golden checkpoint.

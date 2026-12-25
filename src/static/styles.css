@@ -682,6 +682,22 @@ main {
   gap: 7px;
 }
 
+.common-toggles {
+  flex-shrink: 0;
+}
+
+.step-row {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  gap: 6px;
+}
+.btn-step {
+  padding: 0 9px;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
 .pill-btn {
   display: flex;
   align-items: center;
@@ -1045,7 +1061,8 @@ details.tuning-drawer[open] .chev { transform: rotate(180deg); }
   font-size: 12px;
   cursor: pointer;
 }
-.btn-export-caret:hover { color: var(--cyan); background: #1d2737; }
+.btn-export-caret:hover:not(:disabled) { color: var(--cyan); background: #1d2737; }
+.btn-export-caret:disabled { opacity: 0.45; cursor: not-allowed; }
 
 .export-popover {
   position: absolute;

@@ -162,11 +162,17 @@ function toggleMute() {
   }
 }
 
+function syncCountdownToggles() {
+  const btnLive = document.getElementById('chkCountdown');
+  const btnSim = document.getElementById('chkSimCountdown');
+  if (btnLive) btnLive.classList.toggle('active', countdownEnabled);
+  if (btnSim) btnSim.classList.toggle('active', countdownEnabled);
+}
+
 function toggleCountdownSetting() {
   countdownEnabled = !countdownEnabled;
   localStorage.setItem('rc_start_countdown', String(countdownEnabled));
-  const btn = document.getElementById('chkCountdown');
-  if (btn) btn.classList.toggle('active', countdownEnabled);
+  syncCountdownToggles();
   showToast('Start Countdown: ' + (countdownEnabled ? 'ON (3-2-1)' : 'OFF (Instant)'));
 }
 
@@ -234,21 +240,23 @@ function updateHotkeyLegend(mode) {
       '<span class="kbd-item"><kbd>O</kbd> Overlay</span>' +
       '<span class="kbd-item"><kbd>+</kbd>/<kbd>-</kbd> Cap ±1%</span>' +
       '<span class="kbd-item"><kbd>M</kbd> Mute</span>';
-  } else if (mode.startsWith('video:')) {
+  } else if (mode.startsWith('video:') || activeCategory === 'video') {
     el.innerHTML =
       '<span class="kbd-item"><kbd>SPACE</kbd> Pause</span>' +
+      '<span class="kbd-item"><kbd>←</kbd>/<kbd>→</kbd> Step</span>' +
+      '<span class="kbd-item"><kbd>X</kbd> 0.5x/1x/2x</span>' +
+      '<span class="kbd-item"><kbd>O</kbd> Overlay</span>' +
       '<span class="kbd-item"><kbd>R</kbd> Restart</span>' +
       '<span class="kbd-item"><kbd>P</kbd> Snapshot</span>' +
-      '<span class="kbd-item"><kbd>M</kbd> Mute</span>' +
       '<span class="kbd-item"><kbd>ESC</kbd> Stop</span>';
   } else {
     el.innerHTML =
       '<span class="kbd-item"><kbd>1</kbd>-<kbd>3</kbd> Tracks</span>' +
       '<span class="kbd-item"><kbd>D</kbd> CW/CCW</span>' +
-      '<span class="kbd-item"><kbd>X</kbd> 1x/2x</span>' +
+      '<span class="kbd-item"><kbd>X</kbd> 0.5x/1x/2x</span>' +
       '<span class="kbd-item"><kbd>SPACE</kbd> Pause</span>' +
+      '<span class="kbd-item"><kbd>←</kbd>/<kbd>→</kbd> Step</span>' +
       '<span class="kbd-item"><kbd>R</kbd> Restart</span>' +
-      '<span class="kbd-item"><kbd>P</kbd> Snapshot</span>' +
       '<span class="kbd-item"><kbd>ESC</kbd> Stop</span>';
   }
 }
@@ -256,7 +264,9 @@ function updateHotkeyLegend(mode) {
 function updateViewportPill(mode) {
   const el = document.getElementById('vpModeText');
   if (!el) return;
-  if (mode === 'live:manual') {
+  if (activeCategory === 'video' && !mode.startsWith('video:')) {
+    el.textContent = 'VIDEO · UPLOAD MP4';
+  } else if (mode === 'live:manual') {
     el.textContent = 'LIVE · MANUAL';
   } else if (mode === 'live:auto') {
     el.textContent = 'LIVE · AUTONOMOUS';
@@ -315,7 +325,14 @@ function selectCategory(cat) {
       document.getElementById('panelLive').classList.add('hidden');
       document.getElementById('panelSim').classList.add('hidden');
       document.getElementById('panelVideo').classList.remove('hidden');
-      showToast('No .mp4 videos in data/ yet — click + Upload MP4');
+      document.getElementById('simVidActions').classList.remove('hidden');
+      document.getElementById('liveActions').classList.add('hidden');
+      const td = document.getElementById('tuningDrawer');
+      if (td) td.classList.add('hidden');
+      updatePrimaryButton();
+      updateViewportPill(activeMode);
+      updateHotkeyLegend(activeMode);
+      showToast('Upload an MP4 to begin');
     }
   }
 }
@@ -367,14 +384,17 @@ async function toggleSimDirection() {
 }
 
 async function toggleSimSpeed() {
-  const nextMult = simSpeedMult < 1.5 ? 2.0 : 1.0;
+  let nextMult = 1.0;
+  if (simSpeedMult < 0.75) nextMult = 1.0;
+  else if (simSpeedMult < 1.5) nextMult = 2.0;
+  else nextMult = 0.5;
   simSpeedMult = nextMult;
   await fetch('/api/options', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ sim_speed_mult: nextMult })
   });
-  showToast('Simulator Speed: ' + nextMult + 'x');
+  showToast('Playback Speed: ' + nextMult + 'x');
   refreshStatus();
 }
 
@@ -448,10 +468,14 @@ function toggleStartStop() {
 async function startRace() {
   if (document.activeElement) document.activeElement.blur();
   if (isRunning || countdownActive) return;
+  if (videoBrowsePending && !activeMode.startsWith('video:')) {
+    showToast('Upload an MP4 first');
+    return;
+  }
   finishChimePlayed = false;
 
-  // Skip 3-2-1 countdown in Manual mode or when disabled in Hardware & Tuning
-  if (activeMode === 'live:manual' || !countdownEnabled) {
+  // Always skip 3-2-1 countdown in Video, Manual, or when Countdown toggle is OFF
+  if (activeMode === 'live:manual' || activeMode.startsWith('video:') || !countdownEnabled) {
     await fetch('/api/start', { method: 'POST' });
     refreshStatus();
     return;
@@ -482,6 +506,7 @@ async function startRace() {
 function updatePrimaryButton() {
   const btn = document.getElementById('btnPrimary');
   if (!btn) return;
+  const blockedNoVideo = videoBrowsePending && !activeMode.startsWith('video:');
   if (isStopping) {
     btn.disabled = true;
     btn.className = 'btn-primary-smart stop-save';
@@ -491,7 +516,7 @@ function updatePrimaryButton() {
     btn.className = 'btn-primary-smart stop-save';
     btn.innerHTML = '<span>⏹</span><span>STOP &amp; SAVE</span>';
   } else {
-    btn.disabled = false;
+    btn.disabled = blockedNoVideo;
     btn.className = 'btn-primary-smart start';
     btn.innerHTML = '<span>▶</span><span>START</span>';
   }
@@ -500,6 +525,18 @@ function updatePrimaryButton() {
 async function togglePause() {
   await fetch('/api/pause', { method: 'POST' });
   refreshStatus();
+}
+
+async function stepFrame(delta) {
+  if (!isRunning || !isPaused || activeMode.startsWith('live:')) return;
+  try {
+    await fetch('/api/step', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ delta })
+    });
+    refreshStatus();
+  } catch (e) {}
 }
 
 async function restartRace() {
@@ -591,11 +628,17 @@ async function takeSnapshot() {
    ===================================================================== */
 function toggleExportMenu(e) {
   if (e) e.stopPropagation();
+  const caretBtn = document.querySelector('.btn-export-caret');
+  if (caretBtn && caretBtn.disabled) return;
   const pop = document.getElementById('exportPopover');
   if (pop) pop.classList.toggle('open');
 }
 
 function downloadArtifact(url, filename) {
+  if (url === '/download/all.zip') {
+    const zipBtn = document.getElementById('btnExportZip');
+    if (isRunning || !zipBtn || zipBtn.disabled) return;
+  }
   const pop = document.getElementById('exportPopover');
   if (pop) pop.classList.remove('open');
   const a = document.createElement('a');
@@ -726,6 +769,13 @@ window.addEventListener('keydown', (e) => {
     }
   }
 
+  // Paused frame-by-frame stepping (ArrowLeft / ArrowRight) in Simulator & Video
+  if (!isLive && isRunning && isPaused && (code === 'ArrowLeft' || code === 'ArrowRight')) {
+    e.preventDefault();
+    stepFrame(code === 'ArrowLeft' ? -1 : 1);
+    return;
+  }
+
   if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || e.repeat) return;
 
   if (code === 'KeyR') {
@@ -734,10 +784,10 @@ window.addEventListener('keydown', (e) => {
   } else if (code === 'KeyP') {
     e.preventDefault();
     takeSnapshot();
-  } else if (code === 'KeyM') {
+  } else if (code === 'KeyM' && !activeMode.startsWith('video:') && activeCategory !== 'video') {
     e.preventDefault();
     toggleMute();
-  } else if (code === 'KeyO' && isLive) {
+  } else if (code === 'KeyO') {
     e.preventDefault();
     toggleOverlay();
   } else if (code === 'Enter' && !isRunning && !countdownActive) {
@@ -756,7 +806,7 @@ window.addEventListener('keydown', (e) => {
     const d = parseInt(code.slice(5), 10);
     const preset = d === 0 ? 100 : d * 10;
     adjustSpeedCap(preset - currentManualSpeed);
-  } else if (!isLive && (code === 'Digit1' || code === 'Digit2' || code === 'Digit3')) {
+  } else if (!isLive && activeCategory === 'sim' && (code === 'Digit1' || code === 'Digit2' || code === 'Digit3')) {
     e.preventDefault();
     const map = {
       Digit1: 'simulator:pink_realistic',
@@ -764,10 +814,10 @@ window.addEventListener('keydown', (e) => {
       Digit3: 'simulator:dark_realistic'
     };
     setModeDirect(map[code], isRunning);
-  } else if (activeMode.startsWith('simulator') && code === 'KeyD') {
+  } else if (activeMode.startsWith('simulator') && activeCategory === 'sim' && code === 'KeyD') {
     e.preventDefault();
     toggleSimDirection();
-  } else if (activeMode.startsWith('simulator') && code === 'KeyX') {
+  } else if (!isLive && code === 'KeyX') {
     e.preventDefault();
     toggleSimSpeed();
   }
@@ -837,8 +887,10 @@ function syncModes(currentMode, availableVideos = [], calInfo = null) {
   document.getElementById('panelSim').classList.toggle('hidden', activeCategory !== 'sim');
   document.getElementById('panelVideo').classList.toggle('hidden', activeCategory !== 'video');
 
-  document.getElementById('simVidActions').classList.toggle('hidden', isLive);
-  document.getElementById('liveActions').classList.toggle('hidden', !isLive);
+  document.getElementById('simVidActions').classList.toggle('hidden', activeCategory === 'drive');
+  document.getElementById('liveActions').classList.toggle('hidden', activeCategory !== 'drive');
+  const td = document.getElementById('tuningDrawer');
+  if (td) td.classList.toggle('hidden', activeCategory !== 'drive');
 
   // Live sub-bar highlights + calibration pill
   document.getElementById('subAutoBtn').classList.toggle('active', currentMode === 'live:auto');
@@ -848,14 +900,16 @@ function syncModes(currentMode, availableVideos = [], calInfo = null) {
       `${calInfo.profile_name} | trim ${calInfo.steering_trim_raw >= 0 ? '+' : ''}${calInfo.steering_trim_raw} | floor ${calInfo.live_corner_floor}%`;
   }
 
-  // Simulator sub-bar highlights (1-3, D, X)
+  // Simulator & Video speed/dir highlights (1-3, D, X)
   document.getElementById('trkPink').classList.toggle('active', currentMode === 'simulator' || currentMode === 'simulator:pink_realistic');
   document.getElementById('trkWhite').classList.toggle('active', currentMode === 'simulator:white_realistic');
   document.getElementById('trkDark').classList.toggle('active', currentMode === 'simulator:dark_realistic');
   document.getElementById('simDirVal').textContent = simDirection.toUpperCase();
   document.getElementById('simSpdVal').textContent = simSpeedMult + 'x';
+  const vidSpd = document.getElementById('vidSpdVal');
+  if (vidSpd) vidSpd.textContent = simSpeedMult + 'x';
 
-  // Video dropdown sync
+  // Video dropdown sync (session-only temporary uploads)
   const sel = document.getElementById('videoSelect');
   const existing = Array.from(sel.options).filter(o => o.value).map(o => o.value);
   if (JSON.stringify(availableVideos) !== JSON.stringify(existing) || sel.options.length === 0) {
@@ -863,7 +917,7 @@ function syncModes(currentMode, availableVideos = [], calInfo = null) {
     if (availableVideos.length === 0) {
       const opt = document.createElement('option');
       opt.value = '';
-      opt.textContent = 'No .mp4 videos in data/';
+      opt.textContent = 'Upload an MP4 to begin';
       opt.disabled = true;
       opt.selected = true;
       sel.appendChild(opt);
@@ -909,8 +963,7 @@ async function refreshStatus() {
     if (snapBtn) snapBtn.classList.toggle('hidden', !isRunning);
     const recBadge = document.getElementById('recBadge');
     if (recBadge) {
-      const isRecording = isRunning && (!isLive || !!data.record_live);
-      recBadge.classList.toggle('active', isRecording);
+      recBadge.classList.toggle('active', isRunning && !!data.record_live);
     }
 
     // Steering Wheel SVG (-90 deg full left .. +90 deg full right)
@@ -989,6 +1042,11 @@ async function refreshStatus() {
     pauseBtn.classList.toggle('paused-active', isRunning && isPaused);
     document.getElementById('pauseIcon').textContent = isPaused ? '▶' : '⏸';
     document.getElementById('pauseText').textContent = isPaused ? 'Resume' : 'Pause';
+    const canStep = isRunning && isPaused && !isLive;
+    const stepBackBtn = document.getElementById('btnStepBack');
+    const stepFwdBtn = document.getElementById('btnStepFwd');
+    if (stepBackBtn) stepBackBtn.disabled = !canStep;
+    if (stepFwdBtn) stepFwdBtn.disabled = !canStep;
 
     // Live options & manual pad
     document.getElementById('manualPad').classList.toggle('hidden', data.mode !== 'live:manual');
@@ -1037,10 +1095,18 @@ async function refreshStatus() {
     // Export footer & popover artifacts state
     const art = data.artifacts || {};
     const anyArt = !!(art['telemetry.csv'] || art['overlay.mp4'] || art['raw.mp4'] || art['snapshot.jpg']);
+    const canZip = anyArt && !isRunning;
+    const canCaret = isRunning ? !!art['snapshot.jpg'] : anyArt;
     const zipBtn = document.getElementById('btnExportZip');
-    zipBtn.disabled = !anyArt;
-    zipBtn.classList.toggle('ready', anyArt && !isRunning);
-    document.getElementById('exportTag').textContent = (anyArt && !isRunning) ? 'READY' : 'ZIP';
+    zipBtn.disabled = !canZip;
+    zipBtn.classList.toggle('ready', canZip);
+    document.getElementById('exportTag').textContent = canZip ? 'READY' : 'ZIP';
+    const caretBtn = document.querySelector('.btn-export-caret');
+    if (caretBtn) caretBtn.disabled = !canCaret;
+    if (!canCaret) {
+      const pop = document.getElementById('exportPopover');
+      if (pop) pop.classList.remove('open');
+    }
     document.getElementById('dlCsv').disabled = !art['telemetry.csv'];
     document.getElementById('dlOverlay').disabled = !art['overlay.mp4'];
     document.getElementById('dlRaw').disabled = !art['raw.mp4'];
@@ -1056,8 +1122,7 @@ async function refreshStatus() {
 document.addEventListener('DOMContentLoaded', () => {
   initSpeedGauge();
   bindWasdPad();
-  const chkCd = document.getElementById('chkCountdown');
-  if (chkCd) chkCd.classList.toggle('active', countdownEnabled);
+  syncCountdownToggles();
   setInterval(refreshStatus, 250);
   setInterval(sendManualHeartbeat, 120);
   refreshStatus();

@@ -17,13 +17,13 @@ flowchart LR
         VS["VideoStream<br/>FFmpeg yuv420p (nobuffer)"]
         VC["LaneController<br/>6-Stage Vision & Control (~4–7 ms)"]
         CAL["Calibration Loader<br/>car_calibration.json (clamped)"]
-        APP["FastAPI Server (src/app.py)<br/>MJPEG Stream + Web Dashboard"]
+        APP["FastAPI Server (src/app.py + src/static/)<br/>MJPEG Stream + Pit-Wall Dashboard"]
         CC["CarController<br/>Thread-Safe UDP + Watchdog"]
     end
 
     subgraph Sim ["Offline & Sim-to-Real Validation"]
         RSIM["Realistic Sim-to-Real<br/>[1] Pink [2] White [3] Dark (200 ms FIFO)"]
-        VID["Offline Replay<br/>run_video.py / Web Upload"]
+        VID["Offline Replay<br/>run_video.py / Session Temp Upload"]
     end
 
     CAM -->|RTSP UDP (default)| VS

@@ -25,7 +25,7 @@ import numpy as np
 from src.referee.calibration import compute_padded_homography
 from src.referee.types import OverheadWorldState, RefereeConfig
 from src.referee.vision_layer import OverheadVisionLayer
-from src.simulator import RCVehicle, TrackEnvironment, VehicleConfig
+from src.overhead_drive.sim_env import RCVehicle, TrackEnvironment, VehicleConfig
 
 
 class ClosedLoopOverheadSim:

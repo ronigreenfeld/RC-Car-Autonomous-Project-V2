@@ -15,19 +15,18 @@ flowchart LR
 
     subgraph PC ["Host PC — FastAPI + OpenCV"]
         VS["VideoStream<br/>FFmpeg yuv420p (nobuffer)"]
-        VC["AutonomousVisionController<br/>6-Stage Vision & Control (~4–7 ms)"]
+        VC["LaneController<br/>6-Stage Vision & Control (~4–7 ms)"]
         CAL["Calibration Loader<br/>car_calibration.json (clamped)"]
-        APP["FastAPI Server (src/app.py)<br/>MJPEG Stream + 3-Tab Dashboard"]
+        APP["FastAPI Server (src/app.py + src/static/)<br/>MJPEG Stream + Pit-Wall Dashboard"]
         CC["CarController<br/>Thread-Safe UDP + Watchdog"]
     end
 
     subgraph Sim ["Offline & Sim-to-Real Validation"]
-        LSIM["Legacy Simulator<br/>[1] Lab [2] Original [3] White"]
-        RSIM["Realistic Sim-to-Real<br/>[4] Pink [5] White (200 ms FIFO)"]
-        VID["Offline Replay<br/>run_video.py / Web Upload"]
+        RSIM["Realistic Sim-to-Real<br/>[1] Pink [2] White [3] Dark (200 ms FIFO)"]
+        VID["Offline Replay<br/>run_video.py / Session Temp Upload"]
     end
 
-    CAM -->|RTSP TCP| VS
+    CAM -->|RTSP UDP (default)| VS
     VS --> VC
     CAL -.->|live profile + trim| VC
     CAL -.->|servo trim| CC
@@ -35,7 +34,6 @@ flowchart LR
     APP -->|UDP drive cmd| CC
     CC -->|16-byte UDP| UDP
 
-    LSIM --> VC
     RSIM --> VC
     VID --> VC
 ```
@@ -61,26 +59,34 @@ flowchart TD
     S1 --> S2 --> S3 --> S4 --> S5 --> S6
 ```
 
+![Six-Stage Vision & Control Pipeline](docs/media/pipeline_stages.png)
+*Real onboard FPV frame (`640×360`) transformed into the calibrated `400×251` metric Bird's-Eye View (road corridor, walls, dashes, and fitted trajectory) and projected back as the final Pure Pursuit control HUD.*
+
 ### Stage-by-Stage Summary
-1. **Expanded Metric BEV (`_warp_to_bev`):**
+1. **Expanded Metric BEV (`process_frame()` IPM warp):**
    - Projects `640×360` FPV frames onto a calibrated `400×251` Bird's-Eye View (`k = 1.25` horizontal FOV expansion, `y_bot = 0.96` bottom extension, isotropic `1/880 m/px`) preserving the A4-calibrated `3.91×` perspective ratio.
    - Warps an eroded `valid_bev_mask` (`7×7` kernel) and fills out-of-FOV triangles with median surface luminance before `MORPH_BLACKHAT(15, 15)` so black warp borders never create false dashes or walls.
 2. **Surface Polarity & Glare-Immune Classification (`_resolve_polarity`, `_lab_masks`):**
    - Supports three track surfaces: `white_on_dark` (asphalt), `black_on_white` (white Bristol paper, locked via `lock_white_polarity=True`), and `black_on_pink` (pink vinyl mat, illumination-adaptive CIELAB `a_min = 133..136`, `ab_min = 10..13`, `l_min = 38..55`, locked via `lock_pink_polarity=True`).
    - Uses a `7×7` elliptical morphological closing (`cv2.MORPH_ELLIPSE`) **strictly for connected-component border vs. dash classification**, bridging fluorescent glare cracks in borders without altering un-closed pixel geometry for dash centroids or border edges.
-3. **Border Raycast & Forward-Only Dash Chaining (`_scan_bev_borders`, `_chain_bev_dashes`):**
+3. **Border Raycast & Forward-Only Dash Chaining (`_extract_corridor_edges`, `_scan_continuous_edges`, `_chain_bev_dashes`):**
    - Dual-border raycasting scans outward from the lane seed on `walls_mask` with an arch-closing guard (`xr - xl < 35 px`) to prevent fake center points through horizontal U-turn walls.
    - Dash chaining prioritizes bottom-most/closest seeds (`y - 0.15 * |x - bw/2|`), enforces forward-only step-1 progression (`cy <= curr_y + 2.0`), and rejects any hop crossing a black border (`_segment_crosses_wall`).
 4. **Steering Fit & Horizontal Tangent Guard:**
    - Fits `poly_coeffs` to at most the **5 nearest dashes** (`max_poly_fit_dashes = 5`) so an upcoming opposite S/U bend does not flatten current-turn steering, while retaining raw dashes `6+` for early far-lookahead braking.
    - When dashes lie nearly horizontal in tight hairpins (`y_span < 14 px`, or `<= 3` dashes with `y_span < 24 px`, or `has_arch_fold`), replaces ill-conditioned `x(y)` fitting with **geometric unit tangent projection** (guarded by `|dx| >= 12 px`).
 5. **Strict 3-Layer Steering Controller:**
-   - **Layer 1 — Asymmetric Physical Pure Pursuit:** Computes curvature from the true rear axle (`y_v = wheelbase_m + camera_blind_spot_m + dy_bev_m = 0.040 + 0.0755 + dy_bev_m`), maps curvature asymmetrically (`R_right = 0.125 m` vs. `R_left = 0.180 m`, `steer_gain = 1.25`), applies a $C^1$-smooth quadratic boost (`alpha = 3.0`) above `|s| = 0.50`, localized $C^1$ center-softening (`c = 0.70` for `|u| < 0.35`), a cliff-free straightaway lookahead ramp (`la >= 0.45`, asymmetric EMA `alpha_down = 0.80`, `alpha_up = 0.30`), and a directional Bend Guard (`d >= 3`).
+   - **Layer 1 — Asymmetric Physical Pure Pursuit:** Computes curvature from the true rear axle (`y_v = wheelbase_m + camera_blind_spot_m + dy_bev_m = 0.040 + 0.0755 + dy_bev_m`), maps curvature asymmetrically (`R_right = 0.125 m` vs. `R_left = 0.180 m`, `steer_gain = 1.25`), applies a $C^1$-smooth quadratic boost (`alpha = 3.0`) above `|s| = 0.50`, localized $C^1$ center-softening (`c = 0.70` for `|u| < 0.35`), a cliff-free straightaway lookahead ramp (`la >= 0.45`, asymmetric EMA `alpha_down = 0.80`, `alpha_up = 0.30`), and a continuous $C^0$ Bend Guard (`guard_alpha` over `|bend_dx| ∈ [30, 52] px`, `d >= 3`).
    - **Layer 2 — Blur-Damped Derivative Damping (`kd_cte = 6.5`):** Clamped to `±14%` and scaled by the adaptive `LapVar` Blur Gate (`d_scale`).
    - **Layer 3 — Return-Aware Lowest-Observed-Row Virtual Bumper:** Evaluates border proximity strictly on observed BEV rows (`y in [0.85·bh, 0.96·bh]`, zero downward extrapolation), applying up to `±18%` corrective nudge when encroaching past `bumper_margin_pct = 0.62`, smoothly suppressed when `d_cte` indicates return toward center (`|d_cte| ∈ [0.15, 0.55]`) and suppressed during Wall-Hold.
 6. **Speed Planner (`_compute_speed`):**
-   - Evaluates forward offset across a `>= 40 px` vertical span (`max(y_far, y_far_min) <= 0.42 * bh`), locks `min_speed` when crooked (`|wheel - 50| > 15%`) or in Bend Guard, and modulates speed from curvature and steering angle.
-   - In live mode (`src/app.py`), maps normalized speed onto `[live_corner_floor, LIVE_SPEED_CAP]` (default `14.5%–16.0%`), except `TRACK LOST` which unconditionally outputs `0.0%`.
+   - Evaluates forward offset across a `>= 40 px` vertical span (`max(y_far, y_far_min) <= 0.42 * bh`, relaxing to `0.48 * bh` when all 4 straightness gates pass), locks `min_speed` when crooked (`|wheel - 50| > 15%`) or in Bend Guard (`guard_alpha >= 0.5`), and modulates speed from curvature and steering angle.
+   - In live mode (`src/app.py`), maps normalized speed onto `[corner_floor, LIVE_SPEED_CAP]` (default `14.8% (0x93)–17.0%`, adjustable live via dashboard sliders), except `TRACK LOST` which unconditionally outputs `0.0%`. Includes a `4-frame Same-Side Sharp-Turn Memory` for Wall-Hold arming and an optional `PreCornerCoastBrake` (disabled by default, `0` frames).
+
+### Key Design Decisions & Empirical Trade-Offs
+- **Classic CV (IPM + CIELAB + Pure Pursuit) vs. End-to-End Deep Learning:** Runs in `~4–7 ms/frame` on CPU only (`>140 FPS` capacity), requires zero per-track dataset labeling or retraining, provides deterministic frame-level debuggability via overlay HUD/telemetry, and generalizes automatically across all 3 track polarities (`black_on_pink`, `black_on_white`, `white_on_dark`).
+- **EMA Smoothing vs. 2D Kalman Filter (A/B Verified):** Controlled offline A/B replay across 4 real FPV recordings showed that replacing lightweight EMA with a 2D Kalman filter increased straight-line steering jitter (`Str |ΔW|`) by `12%–20%` (`4/4` videos); it was therefore rejected in favor of simple asymmetric EMA (KISS).
+- **Glare-Immune Morphology & Blur Gate:** `7×7` elliptical closing is strictly isolated to connected-component border-vs-dash classification so un-closed dash centroids and border edges remain geometrically sharp, while the adaptive `LapVar` Blur Gate scales down `D-term` derivative noise only on blurred frames (leaving sharp frames `100%` unchanged).
 
 ---
 
@@ -105,21 +111,21 @@ stateDiagram-v2
 
 ## 4. Live Configuration Parameters (`VisionConfig.for_live_camera()`)
 
-| Parameter | Live Default | Simulator Legacy | Purpose |
+| Parameter | Live Default (`for_live_camera()`) | Base `VisionConfig()` (internal fallback) | Purpose |
 | :--- | :---: | :---: | :--- |
-| `bev_width × bev_height` | `400 × 251` | `320 × 220` | Expanded metric BEV (`k = 1.25`, `y_bot = 0.96`) |
-| `ipm_top_y / bot_y` | `0.60 / 0.96` | `0.44 / 0.90` | Live camera horizon vs. simulator horizon |
+| `bev_width × bev_height` | `400 × 251` | `320 × 240` | Expanded metric BEV (`k = 1.25`, `y_bot = 0.96`) |
+| `ipm_top_y / bot_y` | `0.60 / 0.96` | `0.58 / 0.90` | Live camera horizon vs. base fallback horizon |
 | `ipm_top_cx / bot_cx` | `0.5137 / 0.4755` | `0.50 / 0.50` | A4-calibrated camera yaw alignment |
-| `bev_px_to_meters` | `1 / 880` | `1 / 880` | Isotropic metric BEV scale |
-| `wheelbase_m` | `0.040 m` | `0.000 m` | Rear-to-front axle distance (measured) |
-| `camera_blind_spot_m` | `0.0755 m` | `0.060 m` | Front axle to BEV bottom (`y = 0.96`) |
-| `min_turn_radius_right / left` | `0.125 / 0.180 m` | `0.125 / 0.125 m` | Physical `25 cm` R vs. `36 cm` L turning diameters |
-| `steer_gain / progressive_alpha` | `1.25 / 3.0` | `1.00 / 0.0` | Live Pure Pursuit gain + $C^1$ hairpin authority |
-| `lookahead (str / def / sharp)` | `0.60 / 0.38 / 0.25` | `0.60 / 0.44 / 0.35` | Adaptive BEV lookahead ratios |
-| `la_ema_alpha_down / up` | `0.80 / 0.30` | `0.25 / 0.25` | Fast corner attack / responsive straight release |
-| `bumper_margin / max_steer` | `0.62 / 18.0%` | `0.56 / 18.0%` | Return-aware lowest-observed-row Virtual Bumper |
+| `bev_px_to_meters` | `1 / 880` | `1 / 320` | Isotropic metric BEV scale |
+| `wheelbase_m` | `0.040 m` | `0.100 m` | Rear-to-front axle distance |
+| `camera_blind_spot_m` | `0.0755 m` | `0.140 m` | Front axle to BEV bottom (`y = 0.96` live) |
+| `min_turn_radius_right / left` | `0.125 / 0.180 m` | `0.0 / 0.0` (symmetric) | Physical `25 cm` R vs. `36 cm` L turning diameters |
+| `steer_gain / progressive_alpha` | `1.25 / 3.0` | `1.28 / 0.0` | Live Pure Pursuit gain + $C^1$ hairpin authority |
+| `lookahead (str / def / sharp)` | `0.60 / 0.38 / 0.25` | `0.56 / 0.45 / 0.34` | Adaptive BEV lookahead ratios |
+| `la_ema_alpha_down / up` | `0.80 / 0.30` | `0.80 / 0.30` | Fast corner attack / responsive straight release |
+| `bumper_margin / max_steer` | `0.62 / 18.0%` | `0.56 / 26.0%` | Return-aware lowest-observed-row Virtual Bumper |
 | `wall_hold_max / border_max` | `20 / 40 frames` | `20 / 40 frames` | Blind turn-hold caps (`0.80 s` / `1.60 s`) |
-| `live_corner_floor / cap` | `14.5% / 16.0%` | N/A | Live motor stall floor & straight ceiling |
+| `live_corner_floor / cap` | `14.8% (0x93) / 17.0%` | N/A | Live motor stall floor & straight ceiling |
 
 ---
 
@@ -138,9 +144,8 @@ Per-car physical calibration is managed by `calibrate.py` and loaded centrally b
 
 ## 6. Sim-to-Real Validation Architecture
 
-| Mode | Tracks | Vehicle Model | Latency | Vision Profile |
+| Simulator | Tracks | Vehicle Model | Latency | Vision Profile |
 | :--- | :--- | :--- | :---: | :--- |
-| **Legacy Simulator** (`src/simulator.py`) | `[1] lab`, `[2] original`, `[3] white` | Symmetric bicycle | `0 ms` | `VisionConfig()` |
-| **Realistic Sim-to-Real** (`src/realistic_sim.py`) | `[4] pink_realistic`, `[5] white_realistic` (`CW` / `CCW`) | Asymmetric `RealisticVehicle` (`25/36 cm`, servo slew `0.20 s`, inertia) | `200 ms` (`5`-frame FIFO @ 25 FPS) | `VisionConfig.for_live_camera()` |
+| **Realistic Sim-to-Real** (`src/realistic_sim.py`) | `[1] pink_realistic`, `[2] white_realistic`, `[3] dark_realistic` (`CW` / `CCW`) | Asymmetric `RealisticVehicle` (`25/36 cm`, servo slew `0.20 s`, inertia) | `200 ms` (`5`-frame FIFO @ 25 FPS) | `VisionConfig.for_live_camera()` |
 
-Both realistic tracks share an identical C-shaped physical track layout with tight U-turns and closely spaced parallel return lanes so `black_on_pink` vs. `black_on_white` vision behavior can be compared cleanly in controlled A/B tests, backed by a Virtual A4 perspective verification test (`< 5%` scale error, `< 3%` parallelism error).
+All three realistic tracks share an identical C-shaped physical track layout with tight 180° U-turns and closely spaced parallel return lanes so `black_on_pink`, `black_on_white`, and `white_on_dark` vision behavior can be compared cleanly in controlled A/B tests, backed by a Virtual A4 perspective verification test (`< 5%` scale error, `< 3%` parallelism error).

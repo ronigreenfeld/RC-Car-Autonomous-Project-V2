@@ -12,8 +12,11 @@ Features:
       1..9, 0             set speed preset directly (10%..90%, 0 = 100%)
   - Safety:
       Window focus check  if the control window loses focus, the car stops & centers
-      SPACE               emergency stop
+      SPACE               emergency stop (latched)
+      E                   clear E-STOP latch and resume driving
       Q / ESC / close X   clean exit (stops & centers the car)
+  - Calibration:
+      Loads `car_calibration.json` by default (`--no-calibration` falls back to defaults)
 
 Live video integration:
   By default (`enable_video=True`), overlays the HUD directly onto the live
@@ -358,18 +361,21 @@ def run_manual_drive(
                         cv2.imwrite(path, last_rendered)
                         print(f"Saved screenshot: {path}")
 
-                    # Live speed adjustment (edge-triggered)
-                    if (
-                        poller.was_just_pressed(VK_UP)
-                        or poller.was_just_pressed(VK_OEM_PLUS)
-                        or poller.was_just_pressed(VK_ADD)
-                    ):
+                    # Live speed adjustment (edge-triggered — poll all keys unconditionally so
+                    # short-circuiting never skips updating _prev_down on secondary keys)
+                    inc_pressed = any((
+                        poller.was_just_pressed(VK_UP),
+                        poller.was_just_pressed(VK_OEM_PLUS),
+                        poller.was_just_pressed(VK_ADD),
+                    ))
+                    dec_pressed = any((
+                        poller.was_just_pressed(VK_DOWN),
+                        poller.was_just_pressed(VK_OEM_MINUS),
+                        poller.was_just_pressed(VK_SUBTRACT),
+                    ))
+                    if inc_pressed:
                         speed_pct = min(100, speed_pct + 10)
-                    elif (
-                        poller.was_just_pressed(VK_DOWN)
-                        or poller.was_just_pressed(VK_OEM_MINUS)
-                        or poller.was_just_pressed(VK_SUBTRACT)
-                    ):
+                    elif dec_pressed:
                         speed_pct = max(10, speed_pct - 10)
 
                     for digit in range(1, 10):

@@ -1,67 +1,78 @@
 # Real-Time Autonomous Control of RC Cars (Ex4: The Amazing Race)
 
-A real-time, closed-loop autonomous driving framework for a mini WiFi FPV RC car (`640×360 @ 25 FPS`, `~200 ms` RTSP latency), built under the **KISS** principle in pure Python (`OpenCV`, `NumPy`, `FastAPI`, `Uvicorn`).
-
-* **Full Technical Specification:** [docs/SRS.md](docs/SRS.md) (exact algorithms, thresholds, state machines, API endpoints, and calibration schema)
-* **Architecture & Pipeline Guide:** [ARCHITECTURE.md](ARCHITECTURE.md)
-* **Hardware Protocol & Calibration:** [docs/HARDWARE_INTERFACE.md](docs/HARDWARE_INTERFACE.md)
-* **Testing & Sim-to-Real Benchmarks:** [docs/TESTING_STRATEGY.md](docs/TESTING_STRATEGY.md) | [docs/SIMULATION_REVIEW.md](docs/SIMULATION_REVIEW.md)
+A real-time autonomous driving system for a mini WiFi FPV RC car that runs smoothly on a regular CPU laptop (`OpenCV`, `NumPy`, `FastAPI`). Designed under the **KISS** principle, it turns a live onboard camera stream into smooth steering and speed commands—handling `~200 ms` wireless delay, tight 180° U-turns, and changing room lighting without needing any GPU or machine-learning dataset.
 
 ---
 
-## 60-Second, 3-Lap Autonomous Driving Demo (Overhead + FPV)
+## 60-Second, 3-Lap Autonomous Driving Demo
 
-Autonomous closed-loop runs on the physical pink vinyl race track (`CAP 16%`, `live_corner_floor = 14.5%`, `~200 ms` RTSP latency, `~3.0 laps/min`):
+![60s 3-Lap Autonomous Demo Preview](docs/media/demo_preview.jpg)
 
-| View | Clip (60 s / 3 Laps) | Notes |
-|---|---|---|
-| **Combined Overhead + FPV** | [demo_60s_3laps_side_by_side.mp4](docs/media/demo_60s_3laps_side_by_side.mp4) | Synchronized 60 s segment from the verified 8-lap milestone pair (`run_45`, `~3 laps/min`) |
-| **Overhead Camera** | [demo_60s_3laps_overhead.mp4](docs/media/demo_60s_3laps_overhead.mp4) | External top-down view of the same 60 s, 3-lap sequence |
-| **Onboard FPV + Overlay** | [demo_60s_3laps_fpv.mp4](docs/media/demo_60s_3laps_fpv.mp4) | Verified `60.7 s`, 3-lap `0.00% TRACK LOST` run (`run61`, `e25a0d3`) with BEV/Pure-Pursuit HUD |
+Real closed-loop autonomous runs on the physical pink race track (`~200 ms` RTSP latency, `0.00% TRACK LOST`):
+
+| View | Video Clip (60 s / 3 Laps) | Description |
+| :--- | :--- | :--- |
+| **Combined Overhead + FPV** | [demo_60s_3laps_side_by_side.mp4](docs/media/demo_60s_3laps_side_by_side.mp4) | Synchronized overhead camera + onboard FPV from a verified 3-lap/min run |
+| **Overhead Camera** | [demo_60s_3laps_overhead.mp4](docs/media/demo_60s_3laps_overhead.mp4) | External top-down view of the same 60-second autonomous sequence |
+| **Onboard FPV + Overlay** | [demo_60s_3laps_fpv.mp4](docs/media/demo_60s_3laps_fpv.mp4) | Onboard camera view with live lane-detection & steering HUD (`60.7 s`, 3 laps, `0.00%` lost) |
 
 ---
 
-## Key Verified Capabilities (`86/86` Tests Passing)
+## How It Works (At a Glance)
 
-* **Illumination-Adaptive Metric BEV Vision (`src/vision_core.py`):**
-  * `400×251` metric BEV (`k = 1.25`, `y_bot = 0.96`, `1/880 m/px`) with eroded `valid_bev_mask`.
-  * Adaptive CIELAB & blackhat thresholds (`a_min = 133..136`, `ab_min = 10..13`, `bh_thresh = 12..18`) in both `_resolve_polarity()` and `_lab_masks()` supporting `black_on_pink`, `black_on_white`, and `white_on_dark`.
-  * Dual polarity locks (`lock_pink_polarity=True`, `lock_white_polarity=True` in live mode) so drifting onto bright gray lab floor immediately triggers `TRACK LOST` (`0.0%` throttle) instead of flipping polarity.
-  * Geometry & noise guards: `7×7` glare-crack closing, calibrated `min_half_w` (`47.12 px` live) + `_lane_half_width_ema` outlier rejection (`<= 1.25×`) and `[0.75, 1.15]×` clamping, per-frame `L ↔ R` border swap lock, `V3` dash-anchor rule for dual-edge `d == 0` corridors, `3-clique` sign rejection, forward-only wall-bounded dash chaining, and adaptive `LapVar` Blur Gate.
-* **Latency-Aware 3-Layer Control & State Hygiene (`src/vision_core.py`):**
-  * Asymmetric rear-axle Pure Pursuit (`R_right = 0.125 m`, `R_left = 0.180 m`, `steer_gain = 1.25`, $C^1$ `alpha = 3.0`, localized $C^1$ center-softening `c = 0.70` for `|u| < 0.35`), cliff-free smooth straightaway `la_ratio` (`>= 0.45`, `alpha_up = 0.30`), blur-damped `D-term` (`kd_cte = 6.5`, `±14%`), and Return-Aware Virtual Bumper (`±18%`, smoothly suppressed when returning toward center).
-  * Directional Heading-Invariant **Bend Guard** (`d >= 3`) clamping `eff_tx` onto the bend side, zeroing opposing bumper/`D-term`, and locking corner floor before sharp turns.
-  * Full state reset (`_smooth_poly`, `_smooth_target_x`, `_smooth_d_cte`) on every `HOLD`/`LOST -> PP` exit, plus `40 px`-span forward-horizon speed planner with crooked-car floor gate (`|W - 50| > 15%`).
-  * Unified Wall-Hold (`|lastW - 50| >= 25%`, `38.0°` slope guard with `h <= 19` cap, `H6` `d == 2` reversal guard, `3`-frame `walls_px < 800` debounce on `40f -> 20f` cap) + Frame-1 `TRACK LOST` (`0.0%` throttle).
-* **Hardware Safety & 3-Tab Web Dashboard (`src/hardware/`, `src/app.py`, `calibrate.py`):**
-  * Thread-safe `40 Hz` UDP `CarController` with atomic `_estop_latched`, `0.5 s` command-age watchdog + `touch_watchdog()` keepalive, NaN/Inf clamping, and consecutive `OSError` neutral reset.
-  * Low-latency FFmpeg RTSP `VideoStream`, live `Ctrl Hz | Cam Hz | dt_ms` dashboard badge, 4-module `calibrate.py` -> gitignored `car_calibration.json`, and downloadable run artifacts (`raw.mp4`, `overlay.mp4`, `telemetry.csv`, `rc_run_artifacts.zip`).
-* **Sim-to-Real Stress Simulator (`src/realistic_sim.py`, `run_sim.py`):**
-  * `pink_realistic` & `white_realistic` (`CW`/`CCW`, `200 ms` 5-frame FIFO latency, asymmetric kinematics) with calibrated `--lighting {normal,dim,uneven}` and deterministic `--faults` (`GaussianBlur` bursts, border flicker, top-edge 2-blob noise, `±1.0°` optical pitch jitter).
+```mermaid
+flowchart LR
+    A["Onboard FPV Camera<br/>(640×360 @ 25 FPS)"] --> B["Bird's-Eye Lane Detection<br/>(OpenCV Metric BEV)"]
+    B --> C["Steering & Speed Control<br/>(Pure Pursuit + Lookahead)"]
+    C --> D["WiFi RC Car & Safety Stop<br/>(UDP + E-STOP + Watchdog)"]
+```
+
+![Vision Pipeline Stages](docs/media/pipeline_stages.png)
+
+- **Automatic 3-Surface Vision (No ML Training Needed):** Works automatically on pink, white, and dark-asphalt tracks using fast CPU-only OpenCV (`~4–7 ms/frame`), adapting to dim or uneven lighting and overhead glare.
+- **Built for Real `200 ms` Latency:** Smooth geometric Pure Pursuit steering with adaptive corner lookahead, early bend preparation, and blind U-turn recovery (`Wall-Hold`).
+- **Fail-Safe by Default:** Instant motor stop (`0%` throttle) when leaving the track, atomic one-click Emergency Stop, and an automatic `0.5 s` hardware safety watchdog.
+- **Realistic Sim-to-Real Testbench:** Built-in Python simulator matching the real car's `200 ms` delay, asymmetric turning radii, 3 track colors, lighting stress, and camera faults.
+- **Interactive Web Dashboard & Guided Calibration:** Browser control for Live Drive, Simulator, and Recorded Video replay—plus a 4-step `calibrate.py` wizard and `94/94` automated tests.
 
 ---
 
 ## Quick Start
 
+**Prerequisites:** Python 3.10+ (pure Python dependencies). FFmpeg on PATH is only needed for low-latency live RTSP streaming from the physical RC car—not for the simulator, offline video replay, or unit tests.
+
 ```powershell
-# Install dependencies
+# 1. Install dependencies (pure Python — no GPU or Unity/Unreal binaries)
 pip install -r requirements.txt
 
-# 1. Launch the FastAPI Web Dashboard (http://localhost:8000)
+# 2. Launch the Web Dashboard (open http://localhost:8000 in your browser)
 python -m uvicorn src.app:app --host 0.0.0.0 --port 8000
 
-# 2. Run the Realistic Simulator (with optional --lighting dim|uneven --faults --seed 42)
-python run_sim.py --realistic --track pink_realistic --direction cw --lighting uneven --faults --seed 42
+# 3. Run the Realistic Simulator (default: pink_realistic; press [1]/[2]/[3] to switch pink/white/dark)
+python run_sim.py
+# Optional lighting & vision-fault stress test:
+# python run_sim.py --track pink_realistic --direction cw --lighting uneven --faults --seed 42
 
-# 3. Run a 60s headless stress benchmark (skipping MP4 encoding)
-python run_sim.py --realistic --track pink_realistic --direction cw --lighting uneven --faults --seed 42 --headless --no-video --duration 60
-
-# 4. Calibrate a physical car (Modules 1-4; add --dry-run to test offline)
+# 4. Calibrate a physical car (4 guided steps; add --dry-run to preview offline)
 python calibrate.py
 
-# 5. Run the full automated unit & integration test suite (86 tests)
+# 5. Run the automated test suite (94/94 tests)
 python -m unittest tests/test_system.py -v
 ```
+
+---
+
+## Documentation Map
+
+For full engineering specifications, algorithms, and benchmark numbers, see:
+
+| Document | Contents |
+| :--- | :--- |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | System overview, 6-stage vision/control pipeline, state machine, and design trade-offs |
+| [docs/SRS.md](docs/SRS.md) | Full Software Requirements Specification (exact algorithms, thresholds, API & calibration schema) |
+| [docs/SIMULATION_REVIEW.md](docs/SIMULATION_REVIEW.md) | Comparison with DonkeyCar / Duckietown / CARLA, Sim-to-Real design, and 60s benchmarks |
+| [docs/TESTING_STRATEGY.md](docs/TESTING_STRATEGY.md) | 3-tier testing pyramid, 5-step tuning loop, KPIs, and live-track milestones |
+| [docs/HARDWARE_INTERFACE.md](docs/HARDWARE_INTERFACE.md) | WiFi UDP packet protocol, RTSP camera stream, and 4-module car calibration guide |
 
 ---
 
@@ -69,27 +80,26 @@ python -m unittest tests/test_system.py -v
 
 ```text
 .
-├── README.md                  # Project overview, 60s 3-lap demo & quick start
-├── ARCHITECTURE.md            # High-level architecture & pipeline diagrams
+├── README.md                  # Accessible project overview, 60s demo & quick start
+├── ARCHITECTURE.md            # High-level architecture, pipeline & design rationale
 ├── requirements.txt           # Minimal Python dependencies
 ├── calibrate.py               # 4-module interactive car calibration CLI
-├── run_sim.py                 # Legacy & Realistic Sim-to-Real simulator CLI
-├── run_video.py               # Offline FPV video overlay & telemetry exporter
+├── run_sim.py                 # Realistic Sim-to-Real simulator CLI (pink/white/dark)
+├── run_video.py               # Offline FPV video overlay & telemetry CSV exporter
 ├── manual_drive.py            # Standalone Hold-to-Drive manual controller
 ├── docs/
-│   ├── SRS.md                 # Code-faithful Software Requirements Specification (v3.1)
-│   ├── SIMULATION_REVIEW.md   # Legacy & Realistic simulator design review
-│   ├── TESTING_STRATEGY.md    # Verification pyramid & benchmark matrix
+│   ├── SRS.md                 # Software Requirements Specification (v3.1)
+│   ├── SIMULATION_REVIEW.md   # External simulator review & Realistic Sim-to-Real architecture
+│   ├── TESTING_STRATEGY.md    # Verification pyramid, tuning loop & benchmarks
 │   ├── HARDWARE_INTERFACE.md  # WiFi UDP protocol, RTSP stream & calibration guide
-│   └── media/                 # Compressed GitHub-ready 60s 3-lap demo clips (.mp4)
+│   └── media/                 # Demo videos (.mp4), preview thumbnail & technical figures
 ├── src/
 │   ├── vision_core.py         # Metric BEV vision, Blur Gate, 3-layer control & Wall-Hold
-│   ├── simulator.py           # Legacy RCVehicle kinematics & 3 procedural tracks
-│   ├── realistic_sim.py       # Realistic tracks, 200 ms FIFO, dim/uneven lighting & faults
-│   ├── app.py                 # FastAPI + MJPEG 3-tab Web Dashboard
+│   ├── realistic_sim.py       # Unified 3-polarity simulator, 200 ms FIFO, lighting & faults
+│   ├── app.py                 # FastAPI + MJPEG Web Dashboard (Live Control + Logs & Downloads)
 │   └── hardware/              # car_config.py, calibration.py, car_control.py, video_stream.py
 ├── tests/
-│   └── test_system.py         # 86 automated unit & FastAPI integration tests
-├── data/                      # Local recordings, Golden Suite & reports (gitignored)
+│   └── test_system.py         # 94 automated unit & FastAPI integration tests
+├── data/                      # Local recordings & reports (gitignored)
 └── runs/                      # Generated raw.mp4, overlay.mp4, telemetry.csv (gitignored)
 ```

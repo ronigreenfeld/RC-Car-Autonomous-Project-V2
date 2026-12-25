@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import csv
 import glob
+import math
 import os
 from pathlib import Path
 import shutil
@@ -50,12 +51,12 @@ def process_video(
         if width <= 0 or height <= 0:
             raise RuntimeError(f"Invalid video dimensions ({width}x{height}) for {src_path}")
         raw_fps = cap.get(cv2.CAP_PROP_FPS)
-        fps = raw_fps if (raw_fps and raw_fps > 1.0) else 25.0
+        fps = float(raw_fps) if (raw_fps and math.isfinite(raw_fps) and 1.0 < raw_fps <= 240.0) else 25.0
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         dt = 1.0 / fps
 
         raw_out = run_dir / "raw.mp4"
-        if not raw_out.exists():
+        if not raw_out.exists() or src_path.resolve() != raw_out.resolve():
             shutil.copy2(src_path, raw_out)
 
         overlay_out = run_dir / "overlay.mp4"

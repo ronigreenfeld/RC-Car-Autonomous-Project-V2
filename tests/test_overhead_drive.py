@@ -22,7 +22,7 @@ from src.overhead_drive.controller import (
 from src.overhead_drive.types import OverheadDriveConfig
 from src.referee.detector_tracker import extract_long_axis_rad
 from src.referee.types import CarPose, OverheadWorldState, TrackGeometry
-from src.simulator import RCVehicle
+from src.overhead_drive.sim_env import RCVehicle
 
 
 def _make_circle_waypoints(cx: float, cy: float, r: float, n: int = 80, cw: bool = True) -> list[tuple[float, float]]:
@@ -2281,8 +2281,10 @@ class TestOverheadAutonomousDriving(unittest.TestCase):
                 self.assertAlmostEqual(d_after["steering_gain"], d_before["steering_gain"], places=2)
                 self.assertAlmostEqual(d_after["live_corner_floor"], d_before["live_corner_floor"], places=2)
 
-                # Verify mechanical shifter UI contract in HTML/JS
+                # Verify mechanical shifter UI contract across index.html & v2_tabs.js
                 html = client.get("/").text
+                v2_js = client.get("/static/v2_tabs.js").text
+                combined = html + "\n" + v2_js
                 for token in (
                     'id="odGearShifter"',
                     'id="odGearKnob"',
@@ -2293,7 +2295,7 @@ class TestOverheadAutonomousDriving(unittest.TestCase):
                     "Math.abs(spd)",
                     "Gear (D/R)",
                 ):
-                    self.assertIn(token, html, f"Missing mechanical shifter UI token: {token}")
+                    self.assertIn(token, combined, f"Missing mechanical shifter UI token: {token}")
             finally:
                 svc.disconnect()
 

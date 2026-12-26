@@ -188,10 +188,13 @@ _state: dict = {
     "manual_speed": MANUAL_SPEED_DEFAULT,
     "sim_direction": "cw",
     "sim_speed_mult": 1.0,
-    # [V2 HOOK] Unified Scenario Simulator (SIM · FPV ONLY)
+    # [V2 HOOK] Unified Scenario Simulator (SIM · FPV ONLY) & Pedestrian AEB
     "sim_pipeline": "fpv_only",
     "scenario_id": "clean",
     "scenario_metrics": None,
+    "aeb_enabled": True,
+    "aeb_state": "CLEAR",
+    "aeb_info": None,
     "rtsp_status": "",
     "rtsp_transport": "",
     "rtsp_last_error": "",
@@ -241,8 +244,9 @@ class OptionsRequest(BaseModel):
     manual_speed: Optional[float] = None
     sim_direction: Optional[str] = None
     sim_speed_mult: Optional[float] = None
-    # [V2 HOOK] Unified Scenario Simulator
+    # [V2 HOOK] Unified Scenario Simulator & Pedestrian AEB
     scenario: Optional[str] = None
+    aeb_enabled: Optional[bool] = None
 
 
 class PreCornerCoastBrake:
@@ -509,6 +513,14 @@ def _run_live_car_loop(
             coast_brake = PreCornerCoastBrake()
             measured_fps = 0.0
             track_lost_since: Optional[float] = None
+            # [V2 HOOK] Non-blocking Pedestrian AEB worker for Live Auto
+            from src.perception import AebConfig, PedestrianAebGate, PerceptionWorker, render_pedestrian_overlay
+            _live_aeb_gate = PedestrianAebGate(AebConfig(enabled=True, horizon_y=202.0))
+            _live_perc_worker = PerceptionWorker()
+            with _state_lock:
+                _live_aeb_on = bool(_state.get("aeb_enabled", True))
+            if mode == "live:auto" and _live_aeb_on and _live_perc_worker.available:
+                _live_perc_worker.start()
 
             while not _stop_event.is_set():
                 now = time.perf_counter()
@@ -581,6 +593,12 @@ def _run_live_car_loop(
                     with _state_lock:
                         speed_cap = float(_state["speed_cap"])
                         corner_floor = float(_state["corner_floor"])
+                        live_aeb_enabled = bool(_state.get("aeb_enabled", True))
+                    _live_aeb_gate.cfg.enabled = live_aeb_enabled
+                    if live_aeb_enabled and _live_perc_worker.available:
+                        if _live_perc_worker._thread is None:
+                            _live_perc_worker.start()
+                        _live_perc_worker.submit_frame(raw_frame, timestamp_s=now)
                     # Critical path: run pure vision+control WITHOUT overlay, then actuate immediately
                     res = controller.process_frame(raw_frame, dt=dt, draw_overlay=False)
                     in_wall_hold = bool(getattr(controller, "_wall_fallback_hold_frames", 0) > 0)
@@ -614,6 +632,16 @@ def _run_live_car_loop(
                         )
                         cmd_wheel = res.wheel
                     algo_speed = 0.0 if (res.track_lost and cmd_speed == 0.0) else res.speed
+                    # [V2 HOOK] External Pedestrian AEB safety gate (after vision_core, before car.drive)
+                    _l_dets, _l_ts, _ = _live_perc_worker.get_latest()
+                    _l_aeb_dec = _live_aeb_gate.update(
+                        _l_dets, raw_frame.shape[1], raw_frame.shape[0], now_s=now, gear="D", result_ts_s=_l_ts
+                    )
+                    if _l_aeb_dec.state == "YIELD_STOP":
+                        cmd_speed, cmd_wheel, algo_speed = 0.0, 50.0, 0.0
+                    elif _l_aeb_dec.state == "SLOWING":
+                        cmd_speed = min(cmd_speed, min(speed_cap, corner_floor) * _l_aeb_dec.speed_scale)
+                        algo_speed = algo_speed * _l_aeb_dec.speed_scale
                     car.drive(throttle_pct=cmd_speed, steering_pct=cmd_wheel)
                     # Render visual overlay AFTER UDP command is already on the wire
                     vis_frame = (
@@ -621,6 +649,16 @@ def _run_live_car_loop(
                         if show_overlay
                         else raw_frame.copy()
                     )
+                    if show_overlay:
+                        vis_frame = render_pedestrian_overlay(
+                            vis_frame,
+                            _l_aeb_dec,
+                            _live_aeb_gate.cfg,
+                            override_hud_cmd=(cmd_wheel, algo_speed),
+                        )
+                    with _state_lock:
+                        _state["aeb_state"] = _l_aeb_dec.state
+                        _state["aeb_info"] = _l_aeb_dec.to_status_dict()
                     coast_tag = " (COAST)" if is_coasting else ""
                     label_auto = (
                         f"LIVE AUTO | TRACK LOST - STOPPED"
@@ -694,6 +732,8 @@ def _run_live_car_loop(
         with _state_lock:
             _state["rtsp_status"] = f"ERROR: {type(exc).__name__}"
     finally:
+        if "_live_perc_worker" in locals():
+            _live_perc_worker.stop(timeout_s=1.5)
         with _state_lock:
             _active_car = None
             if not had_error:
@@ -753,9 +793,15 @@ def run_simulation_loop() -> None:
             )
             # [V2 HOOK] External Unified Scenario Simulator wrapper (0 diff in realistic_sim.py)
             from src.sim_scenarios import RealisticSimAdapter, ScenarioEngine
+            from src.perception import AebConfig, PedestrianAebGate, PerceptionWorker, render_pedestrian_overlay
             with _state_lock:
                 _sim_scenario_id = str(_state.get("scenario_id", "clean"))
+                _aeb_on = bool(_state.get("aeb_enabled", True))
             _scenario_engine = ScenarioEngine(RealisticSimAdapter(env), scenario_id=_sim_scenario_id)
+            _aeb_gate = PedestrianAebGate(AebConfig(enabled=_aeb_on, horizon_y=float(env.horizon_y)))
+            _perc_worker = PerceptionWorker()
+            _sim_dets: list = []
+            _sim_dets_ts: float = 0.0
             sx, sy, stheta = env.spawn_pose()
             veh_cfg = RealisticVehicleConfig(
                 wheelbase_m=vcfg_r.wheelbase_m,
@@ -800,6 +846,8 @@ def run_simulation_loop() -> None:
                         sim_mult = float(_state.get("sim_speed_mult", 1.0))
                         speed_cap_sim = float(_state.get("speed_cap", LIVE_SPEED_CAP))
                         show_overlay = bool(_state.get("show_overlay", True))
+                        aeb_enabled_sim = bool(_state.get("aeb_enabled", True))
+                    _aeb_gate.cfg.enabled = aeb_enabled_sim
                     did_step_once = False
                     if paused:
                         if _step_once_event.wait(timeout=0.03):
@@ -814,6 +862,14 @@ def run_simulation_loop() -> None:
                     # [V2 HOOK] Step & composite scenario entities before vision_core / recording (no-op when clean)
                     _sc_metrics = _scenario_engine.step(dt=dt, ego_x_m=car.x, ego_y_m=car.y, ego_theta=car.theta)
                     fpv, _ = _scenario_engine.render_fpv(fpv, car.x, car.y, car.theta)
+                    # Frame-locked sync inference in Simulator mode: every frame whenever approaching/visible
+                    # (zero box blinking & instant 2-tick confirm), every 2nd frame in empty CLEAR / YIELD_STOP
+                    if aeb_enabled_sim and _perc_worker.available:
+                        if (_aeb_gate.state != "YIELD_STOP" and (_aeb_gate.state == "SLOWING" or bool(_sim_dets))) or (step % 2 == 0):
+                            _sim_dets = _perc_worker.infer_sync(fpv, timestamp_s=sim_time_s)
+                            _sim_dets_ts = sim_time_s
+                    else:
+                        _sim_dets = []
                     res = controller.process_frame(fpv, dt=dt, draw_overlay=True)
 
                     if res.track_lost:
@@ -831,19 +887,35 @@ def run_simulation_loop() -> None:
                         sn = float(np.clip((res.speed - lo_s) / (hi_s - lo_s), 0.0, 1.0))
                         cmd_speed = min_ts + sn * (speed_cap_sim - min_ts)
                         cmd_wheel = res.wheel
+                    # [V2 HOOK] External Pedestrian AEB safety gate (after vision_core, before actuation)
+                    _aeb_dec = _aeb_gate.update(
+                        _sim_dets, fpv.shape[1], fpv.shape[0], now_s=sim_time_s, gear="D", result_ts_s=_sim_dets_ts
+                    )
+                    algo_spd = 0.0 if (res.track_lost and cmd_speed == 0.0) else res.speed
+                    if _aeb_dec.state == "YIELD_STOP":
+                        cmd_speed, cmd_wheel, algo_spd = 0.0, 50.0, 0.0
+                    elif _aeb_dec.state == "SLOWING":
+                        cmd_speed = min(cmd_speed, min(speed_cap_sim, LIVE_CORNER_FLOOR) * _aeb_dec.speed_scale)
+                        algo_spd = algo_spd * _aeb_dec.speed_scale
                     delayed = cmd_queue.push_pop((cmd_wheel, cmd_speed))
                     act_w, act_s = delayed if delayed is not None else (50.0, 0.0)
                     car.update(act_w, act_s, dt)
-                    log_wheel, log_speed, algo_spd = cmd_wheel, cmd_speed, res.speed
+                    log_wheel, log_speed = cmd_wheel, cmd_speed
 
                     on_track, laps = env.check_state(car.x, car.y)
 
                     if show_overlay:
                         mini = env.render_global_map(car.x, car.y, car.theta, size=128)
-                        # [V2 HOOK] Draw synchronized scenario markers on minimap
+                        # [V2 HOOK] Draw synchronized scenario markers on minimap & AEB overlay on FPV
                         mini = _scenario_engine.render_minimap_overlay(mini, env.map_w_px)
+                        ov_with_aeb = render_pedestrian_overlay(
+                            res.overlay_frame,
+                            _aeb_dec,
+                            _aeb_gate.cfg,
+                            override_hud_cmd=(cmd_wheel, algo_spd),
+                        )
                         pip = _compose_fast_pip(
-                            res.overlay_frame, mini, laps, on_track, env.off_track_events
+                            ov_with_aeb, mini, laps, on_track, env.off_track_events
                         )
                         tag = f"REALISTIC | {sim_dir.upper()} | 200ms | {sim_mult:g}x"
                         cv2.putText(pip, tag, (10, 44), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 220, 255), 1, cv2.LINE_AA)
@@ -879,6 +951,8 @@ def run_simulation_loop() -> None:
                         "elapsed_s": round(sim_time_s, 1),
                         "frame": step,
                         "scenario_metrics": _sc_metrics.to_summary_dict(),
+                        "aeb_state": _aeb_dec.state,
+                        "aeb_info": _aeb_dec.to_status_dict(),
                     }
                     with _state_lock:
                         _state.update(telem)
@@ -892,6 +966,7 @@ def run_simulation_loop() -> None:
 
                     step += 1
             finally:
+                _perc_worker.stop(timeout_s=1.5)
                 _stop_io_worker(log_q, io_thread, raw_writer, overlay_writer)
         else:
             vid_name = mode.split(":", 1)[1]
@@ -1195,6 +1270,10 @@ async def api_set_options(req: OptionsRequest) -> dict:
                 }
             _state["scenario_id"] = norm_sid
             _state["scenario_metrics"] = None
+        if req.aeb_enabled is not None:
+            _state["aeb_enabled"] = bool(req.aeb_enabled)
+            if not _state["aeb_enabled"]:
+                _state["aeb_state"] = "CLEAR"
         if req.sim_speed_mult is not None:
             v_mult = float(req.sim_speed_mult)
             if v_mult < 0.75:

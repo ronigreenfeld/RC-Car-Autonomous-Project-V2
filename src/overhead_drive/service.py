@@ -50,6 +50,13 @@ from src.overhead_drive.types import (
     OverheadDriveConfig,
     OverheadDriveState,
 )
+from src.perception import (
+    AebConfig,
+    AebDecision,
+    PedestrianAebGate,
+    PerceptionWorker,
+    render_pedestrian_overlay,
+)
 from src.referee.calibration import list_profiles
 from src.referee.camera_discovery import (
     discover_usb_cameras,
@@ -262,6 +269,9 @@ class OverheadDriveService:
         self._fpv_source_url: str = DEFAULT_FPV_RTSP_URL
         self._fpv_bound_to_referee: bool = False
         self._run_recorder = RaceArtifactRecorder(base_dir=OVERHEAD_EXPORTS_ROOT)
+        self._perception_worker = PerceptionWorker()
+        self._aeb_gate = PedestrianAebGate(AebConfig(enabled=True, horizon_y=115.0))
+        self._last_aeb_decision = AebDecision(state="CLEAR")
 
         self._run_started_wall_s: Optional[float] = None
         self._elapsed_s: float = 0.0
@@ -690,6 +700,9 @@ class OverheadDriveService:
             self._mode = target_mode
             self._stop_event.clear()
             self._ctrl.reset_to_idle()
+            self._aeb_gate.reset()
+            self._perception_worker.clear()
+            self._last_aeb_decision = AebDecision(state="BYPASSED_R" if self._cfg.gear == "R" else "CLEAR")
             if self._car_hw is not None and hasattr(self._car_hw, "clear_estop"):
                 try:
                     self._car_hw.clear_estop()
@@ -762,6 +775,18 @@ class OverheadDriveService:
                 self._push_live_overlay(self._last_output, force=True)
 
             self._connected = True
+            self._aeb_gate.cfg = (
+                AebConfig.for_overhead_sim(enabled=bool(self._cfg.aeb_enabled))
+                if target_mode == "sim"
+                else AebConfig(enabled=bool(self._cfg.aeb_enabled), horizon_y=202.0)
+            )
+            self._aeb_gate.reset()
+            self._sim_aeb_dets = []
+            self._sim_aeb_ts = 0.0
+            self._sim_aeb_step = 0
+            self._last_aeb_decision = AebDecision(state="BYPASSED_R" if self._cfg.gear == "R" else "CLEAR")
+            if target_mode == "live" and self._cfg.aeb_enabled and self._perception_worker.available:
+                self._perception_worker.start()
             self._ctrl_thread = threading.Thread(
                 target=self._control_loop,
                 name="OverheadDriveControl",
@@ -852,6 +877,7 @@ class OverheadDriveService:
     def disconnect(self) -> None:
         """Stop driving, clear overlay on referee worker, release hardware & authority lock."""
         self._stop_event.set()
+        self._perception_worker.stop(timeout_s=1.5)
         self._fpv_recorder.stop_and_flush(timeout_s=2.0)
         self._run_recorder.abort_or_close()
         ct = self._ctrl_thread
@@ -870,6 +896,9 @@ class OverheadDriveService:
             self._authority.release(ControlOwner.OVERHEAD_AUTO)
             self._clear_live_overlay()
             self._ctrl.reset_to_idle()
+            self._aeb_gate.reset()
+            self._perception_worker.clear()
+            self._last_aeb_decision = AebDecision(state="BYPASSED_R" if self._cfg.gear == "R" else "CLEAR")
             if self._car_hw is not None and hasattr(self._car_hw, "clear_estop"):
                 try:
                     self._car_hw.clear_estop()
@@ -954,6 +983,9 @@ class OverheadDriveService:
             self._close_telemetry_csv_locked()
             self._run_started_wall_s = None
             self._ctrl.reset_to_idle()
+            self._aeb_gate.reset()
+            self._perception_worker.clear()
+            self._last_aeb_decision = AebDecision(state="BYPASSED_R" if self._cfg.gear == "R" else "CLEAR")
             if self._car_hw is not None and hasattr(self._car_hw, "clear_estop"):
                 try:
                     self._car_hw.clear_estop()
@@ -1116,6 +1148,9 @@ class OverheadDriveService:
             self._send_actuator(50.0, 0.0)
             self._authority.release(ControlOwner.OVERHEAD_AUTO)
             self._ctrl.reset_to_idle()
+            self._aeb_gate.reset()
+            self._perception_worker.clear()
+            self._last_aeb_decision = AebDecision(state="BYPASSED_R" if self._cfg.gear == "R" else "CLEAR")
             if self._car_hw is not None and hasattr(self._car_hw, "clear_estop"):
                 try:
                     self._car_hw.clear_estop()
@@ -1201,6 +1236,14 @@ class OverheadDriveService:
 
             self._cfg = new_cfg
             self._ctrl.update_config(self._cfg)
+            self._aeb_gate.cfg.enabled = bool(self._cfg.aeb_enabled)
+            if not self._cfg.aeb_enabled:
+                self._aeb_gate.reset()
+                self._last_aeb_decision = AebDecision(state="CLEAR")
+            elif self._cfg.gear == "R":
+                self._last_aeb_decision = AebDecision(state="BYPASSED_R", reason="Bypassed in Reverse (R)")
+            elif self._connected and self._perception_worker.available:
+                self._perception_worker.start()
 
             if self._mode == "sim" and self._sim is not None:
                 self._sim.latency_ms = self._cfg.sim_latency_ms
@@ -1275,14 +1318,48 @@ class OverheadDriveService:
                     n_sub = 2 if (self._cfg.sim_speed_mult >= 2 and self._ctrl.fsm_state == "DRIVING") else 1
                     ws = self._sim.last_world_state
                     out = self._last_output
+                    # Render current FPV frame first so sim AEB inference is 100% frame-locked (zero shift/lag)
+                    fpv_fr = self._sim.render_fpv()
+                    is_driving_sim = self._ctrl.fsm_state == "DRIVING"
+                    self._sim_aeb_step = getattr(self, "_sim_aeb_step", 0) + 1
+                    if is_driving_sim and self._cfg.aeb_enabled and self._cfg.gear == "D" and self._perception_worker.available:
+                        prev_dets = getattr(self, "_sim_aeb_dets", [])
+                        if (self._aeb_gate.state != "YIELD_STOP" and (self._aeb_gate.state == "SLOWING" or bool(prev_dets))) or (self._sim_aeb_step % 2 == 0):
+                            self._sim_aeb_dets = self._perception_worker.infer_sync(fpv_fr, timestamp_s=self._sim.sim_time_s)
+                            self._sim_aeb_ts = self._sim.sim_time_s
+                        aeb_dec = self._aeb_gate.update(
+                            getattr(self, "_sim_aeb_dets", []),
+                            640,
+                            360,
+                            now_s=self._sim.sim_time_s,
+                            gear=self._cfg.gear,
+                            result_ts_s=getattr(self, "_sim_aeb_ts", 0.0),
+                        )
+                    else:
+                        self._sim_aeb_dets = []
+                        if not is_driving_sim:
+                            self._aeb_gate.reset()
+                        aeb_dec = AebDecision(
+                            state="BYPASSED_R" if self._cfg.gear == "R" else "CLEAR",
+                            reason="Bypassed in Reverse (R)" if self._cfg.gear == "R" else "Parked",
+                        )
+                    self._last_aeb_decision = aeb_dec
                     for _ in range(n_sub):
                         out = self._ctrl.step(ws, now_s=self._sim.sim_time_s)
-                        self._last_output = out
                         if out.fsm_state == "DRIVING":
+                            act_w, act_s = out.wheel_pct, out.speed_pct
+                            if aeb_dec.state == "YIELD_STOP":
+                                act_w, act_s = 50.0, 0.0
+                                out.wheel_pct, out.speed_pct = 50.0, 0.0
+                            elif aeb_dec.state == "SLOWING":
+                                act_s = out.speed_pct * aeb_dec.speed_scale
+                                out.speed_pct = act_s
+                            self._last_output = out
                             self._log_telemetry_row_locked(ws, out, now_s=self._sim.sim_time_s)
-                            ws = self._sim.step(out.wheel_pct, out.speed_pct, dt=sim_dt)
+                            ws = self._sim.step(act_w, act_s, dt=sim_dt)
                             self._elapsed_s = self._sim.sim_time_s
                         else:
+                            self._last_output = out
                             # Keep simulator parked while IDLE / SAFETY_PAUSE / E_STOP
                             self._send_actuator(50.0, 0.0)
                             if out.fsm_state == "E_STOP":
@@ -1306,11 +1383,10 @@ class OverheadDriveService:
                         self._publish_sim_jpeg(ov_frame)
                         if self._run_recorder.active and self._sim.last_raw_frame is not None:
                             self._run_recorder.enqueue_frames(self._sim.last_raw_frame, ov_frame)
-                    # Render simulated FPV for PiP and optional fpv_raw.mp4
-                    fpv_fr = self._sim.render_fpv()
                     if self._fpv_recorder.is_active:
                         self._fpv_recorder.push_frame(fpv_fr)
-                    self._publish_sim_fpv_pip(fpv_fr)
+                    fpv_vis = render_pedestrian_overlay(fpv_fr, aeb_dec, self._aeb_gate.cfg)
+                    self._publish_sim_fpv_pip(fpv_vis)
                     target_dt = sim_dt
                 else:
                     # Live mode: 50 Hz control tick consuming non-blocking OverheadWorldState
@@ -1455,6 +1531,9 @@ class OverheadDriveService:
                     if (self._mode == "sim" and self._sim is not None)
                     else None
                 ),
+                aeb_enabled=bool(self._cfg.aeb_enabled),
+                aeb_state=self._last_aeb_decision.state,
+                aeb_info=self._last_aeb_decision.to_status_dict(),
                 last_message=self._last_message,
                 config=self._cfg.to_dict(),
             )

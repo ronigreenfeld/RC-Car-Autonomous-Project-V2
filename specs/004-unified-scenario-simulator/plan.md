@@ -117,16 +117,32 @@ tests/
    - `S6`: Parking-bay geometry, containment (`in_parking_bay`), and `parking_heading_err_deg`.
    - `S7`: Procedural vector fallback when PNG assets are absent + CPU frame-time budget (`< 3.0 ms/frame`).
 
-### Wave 2 — Dual-Simulator Integration, Pit-Wall UI, Exports & Full Regression Gate (`S8–S12`)
-1. **`SIM · FPV ONLY` Integration (`src/app.py` minimal `# [V2 HOOK]`):**
-   - Externally compose `ScenarioEngine` + `RealisticSimAdapter` around `env.render_fpv()` and `env.render_global_map()`, expose `sim_pipeline="fpv_only"` + `scenario_id` + scenario metrics in `/status`, accept `scenario` in `/options` (only when stopped or clean reset), and append scenario summary fields backward-compatibly.
-2. **`SIM · OVERHEAD + FPV` Integration (`src/overhead_drive/`):**
-   - Wire `ScenarioEngine` + `OverheadSimAdapter` inside `ClosedLoopOverheadSim` (synchronized FPV PiP + overhead diagnostic overlay; `inject_overhead_raw=False` default), expose `sim_pipeline="overhead_fpv"` + scenario metrics in `/api/overhead_drive/status`, enforce `IDLE`/`E_STOP`-only scenario changes, and append scenario fields at the end of `summary.json`, `summary.csv`, and `telemetry.csv`.
-3. **Pit-Wall UI (`index.html`, `v2_tabs.css`, `v2_tabs.js`):**
-   - Add compact Scenario selector + Ground-Truth pill strictly inside Simulator mode in both `FPV Drive` and `Overhead Drive`, label active pipelines clearly (`SIM · FPV ONLY` / `SIM · OVERHEAD + FPV`) with zero header overlap and strict `100vh` zero vertical scrolling.
-4. **Integration Tests & Full Regression Gate (`S8–S12` + 162 existing tests):**
-   - `S8`: Dual-view world synchronization in `ClosedLoopOverheadSim` (overhead overlay + FPV PiP zero frame skew, solo tracking intact).
-   - `S9`: `FPV Drive` API contract (`/options` scenario switching, `/status` ground truth, `clean` parity).
-   - `S10`: `Overhead Drive` API contract (scenario switching rejected while `DRIVING`, allowed in `IDLE`/`E_STOP`, backward-compatible CSV/JSON export columns).
-   - `S11`: UI contract check (DOM IDs, simulator-only visibility hooks, JS syntax `node --check`, zero missing handlers).
-   - `S12`: Full `python -m unittest discover -s tests -v` (`100%` green across all `162` existing tests + `S1–S11`) and strictly empty `git diff origin/main -- src/vision_core.py src/hardware src/realistic_sim.py src/static/styles.css`.
+### Wave 2 — Dual-Simulator Integration, Pit-Wall UI, Exports & Full Regression Gate (`S8–S12`) *(Completed — Checkpoint `e486dfb`)*
+1. **`SIM · FPV ONLY` Integration (`src/app.py` minimal `# [V2 HOOK]`):** Completed (`0` diff in `src/realistic_sim.py`).
+2. **`SIM · OVERHEAD + FPV` Integration (`src/overhead_drive/`):** Completed (`inject_overhead_raw=False` default, `1.35×` visual scale in `OverheadSimAdapter`).
+3. **Pit-Wall UI (`index.html`, `v2_tabs.css`, `v2_tabs.js`):** Completed (`100vh` zero scroll, simulator-only visibility, `parking_bay` scoped to `Overhead Drive`).
+4. **Integration Tests & Full Regression Gate (`S8–S12` + 162 existing tests):** Completed (`173 / 173` green).
+
+---
+
+### Wave 3 — Playmobil Pedestrian Detection & Yield-to-Pedestrian AEB (`P1–P8`)
+- **Architecture (`src/perception/` — Zero Ground-Truth Cheating, Zero PyTorch Runtime):**
+  - `src/perception/types.py`: Extensible `DetectedObject(kind: "pedestrian" | "obstacle" | "lead_vehicle", bbox, mask_bottom_xy, confidence, in_corridor)` + `AebState` (`CLEAR | SLOWING | YIELD_STOP | BYPASSED_R`) + `AebConfig`.
+  - `src/perception/yolo_seg_onnx.py`: Pure **`onnxruntime` (CPU) + OpenCV/NumPy** wrapper for `models/yolo11n-seg-480.onnx` (letterbox `480×480` preprocess, NMS + prototype mask decoding for COCO class `0=person`, graceful `available=False` fallback if `.onnx` or `onnxruntime` is absent).
+  - `src/perception/worker.py`: Non-blocking latest-frame-wins background inference thread (`queue_size=1`, clean `stop()` join) so the `< 5 ms` FPV driving loop and `22–50 Hz` overhead control loop are never blocked.
+  - `src/perception/aeb_gate.py`: **Feet-in-Corridor ROI** (checks whether bottom-most opaque mask pixels fall inside the forward road trapezoid, rejecting off-road room clutter) + `PedestrianAebGate` FSM (`CLEAR -> SLOWING -> YIELD_STOP -> auto-resume after 1.0 s continuous clear`), plus `render_pedestrian_overlay()` drawing mask/bbox, `PED` confidence, corridor trapezoid, and `YIELD: PEDESTRIAN` alert.
+  - `scripts/export_yolo11n_seg_onnx.py` (or `src/perception/export_model.py`): Tiny helper to export/copy `models/yolo11n-seg-480.onnx` under gitignored `models/` (adding `models/` to `.gitignore`).
+- **Dual-Pipeline Wiring (Minimal `# [V2 HOOK]` Only):**
+  - `FPV Drive` (`src/app.py`): Submit each raw FPV frame non-blockingly to `PerceptionWorker`, apply `PedestrianAebGate` externally **after** `vision_core.process_frame()` and **before** `car.drive()` / simulator `car.update()`, render AEB overlay on display frame, expose `aeb_enabled` & `aeb_state` in `/api/options` & `/api/status`.
+  - `Overhead Drive` (`src/overhead_drive/service.py`): Submit nose FPV PiP frames in `gear == "D"` (automatically bypassed in `gear == "R"` with `AEB: BYPASSED (R)`), cut throttle cleanly to `0` on `YIELD_STOP` without latching `E_STOP`, and auto-resume once clear for `1.0 s`.
+- **Pit-Wall UI (`index.html`, `v2_tabs.css`, `v2_tabs.js`):** Compact AEB toggle + live status pill (`AEB: CLEAR` / `SLOW` / `YIELD` / `BYPASSED (R)`) in both `FPV Drive` and `Overhead Drive` (`100vh` zero scroll).
+- **Wave 3 Pass Gate (`tests/test_pedestrian_aeb.py`, `P1–P12` — Completed & Sim-Verified):** Passes `pedestrian_crossing` (adult + child) in BOTH `FPV Drive` and `Overhead Drive` with **`0` pedestrian collisions**, realistic close-mid stopping distance (`~161 px` in Overhead), clean auto-resume, **`0` phantom AEB stops** across all `clean` themes (`pink`, `white`, `dark`, `Overhead`), and **`0` false AEB stops** on `static_obstacles` (`185 / 185` full suite green).
+
+---
+
+## Standalone Follow-Up Specs (Out of Scope for `004`)
+
+To keep every spec clean and focused (**1 SPEC = 1 capability**), upcoming autonomous scenario algorithms are implemented in dedicated standalone specs while **Issue `#5`** (pending live hardware validation) and **Issue `#6`** (master simulator testbed) remain open:
+- **`005` (Issue `#8`):** Non-Pedestrian Obstacle Detection & Left-Side Overtaking (`static_obstacles`)
+- **`006` (Issue `#9`):** Lead-Vehicle Following / Adaptive Cruise Control (`lead_vehicle`)
+- **`007` (Issue `#7`):** Autonomous Reverse Parking & Mixed Traffic (`parking_bay`, `mixed_traffic`)

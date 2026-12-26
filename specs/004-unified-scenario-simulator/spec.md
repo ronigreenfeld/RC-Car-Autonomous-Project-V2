@@ -164,5 +164,21 @@ As a user operating the Pit-Wall dashboard, I want a compact, professional Scena
    - **Recommended default for Issue #6**: Draw scenario entities onto the **FPV PiP frame** (so FPV perception sees them 100% realistically) AND onto the **overhead display/diagnostic overlay frame** (so the operator sees full synchronized dual-view motion), while keeping an explicit toggle (`inject_overhead_raw=False` by default for solo-tracker safety, settable to `True` when Issues #8/#9 add multi-car overhead tracking).
 2. **Sprite Asset Extraction**:
    - Transparent PNG sprites for adult Playmobil, child Playmobil, orange cone, and obstacle block will be extracted once from `%USERPROFILE%\Desktop\playmobil_test\` (resized cleanly to compact `~128–192 px` tall PNGs totaling `< 250 KB`) and committed under `src/sim_scenarios/assets/`.
-3. **Passive World vs. Active Reaction**:
-   - Issue #6 builds the **scenario world, rendering, and ground-truth metrics only**. Autonomous braking for pedestrians (`#5`), reverse parking maneuvers (`#7`), left-side overtaking (`#8`), and adaptive cruise control (`#9`) will be implemented in their respective upcoming Issues on top of this testbed.
+3. **Scoped Spec Boundary & Issue Lifecycle (Waves 1–3 Complete; Standalone Specs for Upcoming Capabilities):**
+   - **Waves 1–2 (Completed — Local Checkpoint `e486dfb`, Issue `#6` Foundation):** Established the unified dual-pipeline scenario simulator (`SIM · FPV ONLY` and `SIM · OVERHEAD + FPV`), `src/sim_scenarios/` Frenet engine, 6 built-in presets, real-photo RGBA sprites, homography ground-width FPV projection, Pit-Wall UI controls, and `S1–S11` benchmarks.
+   - **Wave 3 (Completed & Sim-Verified — Issue `#5` Sim Phase + Issue `#6` Pedestrian Scenario):**
+     - **FR-012 (Zero Ground-Truth Cheating — NON-NEGOTIABLE):** Every perception and planning module MUST operate strictly from simulated/real camera pixels (`yolo11n-seg-480.onnx` on FPV frames). Controllers MUST NEVER read `ScenarioTickMetrics` or simulator ground truth; ground truth is strictly for evaluation and automated pass/fail gates.
+     - **FR-013 (Playmobil Pedestrian Detection & Yield-to-Pedestrian AEB):**
+       - Decoupled `src/perception/` package with extensible `DetectedObject(kind: "pedestrian" | "obstacle" | "lead_vehicle")` contract.
+       - Pretrained `yolo11n-seg-480.onnx` running purely on `onnxruntime` (CPU) + OpenCV/NumPy (zero PyTorch/Ultralytics runtime dependency; weights under gitignored `models/yolo11n-seg-480.onnx` with export helper and graceful fallback).
+       - Non-blocking background inference worker (latest-frame-wins) + camera-aware **Feet-in-Corridor ROI** (upright aspect-ratio & min-height gates, 2-tick entry confirmation) + `PedestrianAebGate` FSM (`CLEAR -> SLOWING -> YIELD_STOP -> automatic resume after 1.0 s continuous clear`).
+       - Wired to BOTH `FPV Drive` (external post-vision safety gate before actuation/sim step) AND `Overhead Drive` (active on nose FPV in `gear == "D"`, automatically bypassed in `gear == "R"` with `AEB: BYPASSED (R)` badge).
+       - Live FPV overlay rendering all `PED` detections (`SIDE`/`FAR`/braking), segmentation mask, corridor trapezoid, `YIELD: PEDESTRIAN` banner, and post-AEB HUD readout + Pit-Wall AEB toggle & status pill (`100vh` zero scroll).
+       - **Wave 3 Pass Gate (`P1–P12`):** Passes `pedestrian_crossing` (both adult and child crossing pedestrians) in BOTH `FPV Drive` and `Overhead Drive` with **`0` collisions**, clean auto-resume, **`0` phantom stops** across all `clean` themes (`pink`, `white`, `dark`, `Overhead`), and **`0` false stops** on `static_obstacles`.
+   - **Issue Status & Future Standalone Specs (1 SPEC = 1 Capability):**
+     - **Issue `#5` (Pedestrian AEB):** Simulator phase complete & verified (`P1–P12`); **stays OPEN** until validated in a live run on the physical RC car and mat.
+     - **Issue `#6` (Master Unified Scenario Simulator):** **Stays OPEN** as the master simulator testbed until all scenario algorithms pass end-to-end.
+     - Upcoming autonomous algorithms are tracked in their own standalone specs rather than inside `004`:
+       - `005` — **Issue `#8`**: Non-Pedestrian Obstacle Detection & Left-Side Overtaking (`static_obstacles`)
+       - `006` — **Issue `#9`**: Lead-Vehicle Following / Adaptive Cruise Control (`lead_vehicle`)
+       - `007` — **Issue `#7`**: Autonomous Reverse Parking & Mixed Traffic (`parking_bay`, `mixed_traffic`)

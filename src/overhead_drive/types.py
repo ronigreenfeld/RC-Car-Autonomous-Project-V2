@@ -31,6 +31,7 @@ class OverheadDriveConfig:
     sim_speed_mult: int = 1              # 1 or 2 (2x sim playback using fixed dt)
     sim_lighting_perturb: bool = True    # Enable room-lighting/shadow perturbations in sim
     scenario_id: str = "clean"           # Unified scenario preset ("clean" default)
+    aeb_enabled: bool = True             # Yield-to-Pedestrian AEB enabled in Drive (D); auto-bypassed in R
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -59,6 +60,7 @@ class OverheadDriveConfig:
         cfg.sim_speed_mult = 2 if int(cfg.sim_speed_mult) >= 2 else 1
         from src.sim_scenarios.types import normalize_scenario_id
         cfg.scenario_id = normalize_scenario_id(cfg.scenario_id) or "clean"
+        cfg.aeb_enabled = bool(cfg.aeb_enabled)
         return cfg
 
 
@@ -136,6 +138,9 @@ class OverheadDriveState:
     sim_pipeline: str = "overhead_fpv"
     scenario_id: str = "clean"
     scenario_metrics: Optional[dict[str, Any]] = None
+    aeb_enabled: bool = True
+    aeb_state: str = "CLEAR"
+    aeb_info: Optional[dict[str, Any]] = None
     last_message: str = "Ready"
     config: dict[str, Any] = field(default_factory=dict)
 

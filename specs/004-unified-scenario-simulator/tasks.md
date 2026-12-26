@@ -74,11 +74,59 @@
   - `S9`: `FPV Drive` API contract (`POST /options` stopped-only scenario switching + rejection while running, `GET /status` `sim_pipeline="fpv_only"` and `scenario_metrics`, `clean` parity).
   - `S10`: `Overhead Drive` API & export contract (stopped-only scenario switching + rejection while `DRIVING`, `GET /api/overhead_drive/status` `sim_pipeline="overhead_fpv"`, backward-compatible CSV/JSON export columns).
   - `S11`: Pit-Wall UI contract test (DOM IDs `#fpvScenarioSel`, `#fpvScenarioGtPill`, `#odScenarioSel`, `#odScenarioGtPill`, `SIM · FPV ONLY` / `SIM · OH+FPV` labels, `node --check` JS syntax, zero missing HTML handlers).
-- [x] T016 (`S12` Final Verification Gate): Run `node --check src/static/v2_tabs.js`, `node --check src/static/app.js`, full `python -m unittest discover -s tests -v` (`100%` green across all `162` existing tests + `S1–S11`), and confirm `git diff origin/main -- src/vision_core.py src/hardware src/realistic_sim.py src/static/styles.css` is strictly empty (`0` diff). Do NOT commit or push without explicit user approval.
+- [x] T016 (`S12` Final Verification Gate): Run `node --check src/static/v2_tabs.js`, `node --check src/static/app.js`, full `python -m unittest discover -s tests -v` (`100%` green across all `162` existing tests + `S1–S11`), and confirm `git diff origin/main -- src/vision_core.py src/hardware src/realistic_sim.py src/static/styles.css` is strictly empty (`0` diff). *(Completed — Checkpoint `e486dfb`, 173/173 green.)*
 
 ---
 
-## Dependencies & Execution Order
+## Wave 3 — Playmobil Pedestrian Detection & Yield-to-Pedestrian AEB (`T017–T026`)
 
-- **Wave 1**: `T001` & `T002` (parallel) → `T003` & `T004` (parallel) → `T005` → `T006` → `T007` (YOLO sanity check) & `T008` (`S1–S7`) → `T009` (Wave 1 gate & STOP).
-- **Wave 2**: `T010` (`FPV Drive`) & `T011` (`ClosedLoopOverheadSim`) in parallel → `T012` (`OverheadDriveService`/`Router`) → `T013` (`index.html`/`v2_tabs.css`) → `T014` (`v2_tabs.js`/`app.js`) → `T015` (`S8–S11`) → `T016` (`S12` full regression gate).
+**Goal**: Deliver real CPU-only `yolo11n-seg` ONNX pedestrian perception + Feet-in-Corridor ROI + `PedestrianAebGate` FSM (`src/perception/`) wired to BOTH `FPV Drive` and `Overhead Drive` (zero ground-truth cheating, zero PyTorch/Ultralytics at runtime), passing `pedestrian_crossing` with **`0` collisions** and clean auto-resume AND **`0` false AEB stops on `static_obstacles`**.
+
+### Phase 3A: Model Setup, `.gitignore` & Core Perception Package (`src/perception/`)
+
+- [x] T017 [P] Add `models/` to `.gitignore` and install lightweight `onnxruntime` (CPU-only, no PyTorch/Ultralytics) in the active Python environment (plus add `onnxruntime` to `requirements.txt` if appropriate or keep optional with graceful fallback); copy/export `models/yolo11n-seg-480.onnx` locally from `%TEMP%\yolo_playmobil_probe\yolo11n-seg_480.onnx` and provide a clean helper `src/perception/export_model.py`.
+- [x] T018 [P] Create `src/perception/types.py` defining extensible `DetectedObject` (`kind: "pedestrian" | "obstacle" | "lead_vehicle"`, `bbox`, `mask_polygon` / `mask_bottom_xy`, `confidence`, `in_corridor`, `corridor_depth_norm`), `AebState` (`"CLEAR" | "SLOWING" | "YIELD_STOP" | "BYPASSED_R"`), `AebConfig`, and `AebDecision`.
+- [x] T019 Implement pure `onnxruntime` + OpenCV/NumPy `YoloSegOnnxDetector` in `src/perception/yolo_seg_onnx.py` (depends on T018): `480×480` letterbox preprocessing, COCO class `0=person` score filtering (`conf >= 0.35`), NMS, prototype mask decoding (`(1, 32, 120, 120)` -> frame mask), exact bottom-edge `mask_bottom_xy` extraction, and graceful `available=False` no-op degradation if `models/yolo11n-seg-480.onnx` or `onnxruntime` is missing.
+- [x] T020 Implement `PerceptionWorker` in `src/perception/worker.py` (depends on T018, T019): non-blocking latest-frame-wins background thread (`queue_size=1`, clean `start()`/`stop()` join, stale-result expiry) so neither the `< 5 ms` FPV loop nor `22–50 Hz` overhead loop ever stalls.
+- [x] T021 Implement `PedestrianAebGate` + `render_pedestrian_overlay()` in `src/perception/aeb_gate.py` (depends on T018):
+  - Forward road trapezoid **Feet-in-Corridor ROI** (rejects off-road room clutter & side-of-frame people; evaluates `mask_bottom_xy` depth for `SLOWING` vs `YIELD_STOP`).
+  - Debounced FSM: `CLEAR -> SLOWING` (scale throttle smoothly) `-> YIELD_STOP` (`throttle = 0`, never latches `E_STOP`) `-> CLEAR` (automatic resume after `1.0 s` continuous clear).
+  - Reverse-gear bypass: when `gear == "R"`, returns `BYPASSED_R` (no throttle cut).
+  - Clean diagnostic overlay drawing segmentation mask/bbox, `PED 0.xx` label, forward corridor trapezoid, and prominent `YIELD: PEDESTRIAN` banner; export public API in `src/perception/__init__.py`.
+
+### Phase 3B: Dual-Pipeline Integration & Pit-Wall UI
+
+- [x] T022 Wire `PerceptionWorker` + `PedestrianAebGate` into **`FPV Drive`** (`src/app.py` minimal `# [V2 HOOK]` only, `0` diff in `src/vision_core.py` & `src/realistic_sim.py`):
+  - Submit raw FPV frames non-blockingly in Simulator AND Live Auto modes.
+  - Apply `PedestrianAebGate` externally **after** `vision_core.process_frame()` and **before** `car.drive()` / simulator `car.update()`.
+  - Render `render_pedestrian_overlay()` onto the display frame when overlay is ON, expose `aeb_enabled` (default `True`) and `aeb_state` in `/api/options` and `/api/status`, and cleanly shut down `PerceptionWorker` on stop/lifespan exit.
+- [x] T023 Wire `PerceptionWorker` + `PedestrianAebGate` into **`Overhead Drive`** (`src/overhead_drive/service.py`, `types.py`, `router.py`):
+  - Submit nose FPV PiP frames (sim or live passive FPV) in `gear == "D"`; automatically bypass in `gear == "R"` (`AEB: BYPASSED (R)`).
+  - Apply `PedestrianAebGate` before actuation/sim step (halting cleanly on `YIELD_STOP` and auto-resuming after `1.0 s` clear without triggering `SAFETY_PAUSE` or `E_STOP`), render AEB overlay on FPV PiP, and expose `aeb_enabled` + `aeb_state` in config/status.
+- [x] T024 Add compact Pit-Wall **AEB Toggle + Live Status Pill** (`AEB: CLEAR` / `SLOW` / `YIELD` / `BYPASSED (R)`) to both `FPV Drive` and `Overhead Drive` in `src/static/index.html`, `src/static/v2_tabs.css`, and `src/static/v2_tabs.js` (minimal `# [V2 HOOK]` in `app.js`, strictly `100vh` zero vertical scroll, `0` diff in `src/static/styles.css`).
+
+### Phase 3C: Wave 3 Automated Pass Gate (`P1–P12`) & Full Regression Gate
+
+- [x] T025 Create `tests/test_pedestrian_aeb.py` (`P1–P12`):
+  - `P1`: `YoloSegOnnxDetector` graceful fallback when weights missing + real ONNX inference accuracy (`person` on projected Playmobil, `0` FP on cone).
+  - `P2`: Feet-in-Corridor ROI rejects off-road room clutter (`x > 570`) while triggering on in-lane Playmobil feet.
+  - `P3`: `PedestrianAebGate` FSM transitions (`CLEAR -> SLOWING -> YIELD_STOP -> 1.0 s auto-resume`), 2-tick entry confirmation, flat road-dash rejection, and `gear == "R"` bypass (`BYPASSED_R`).
+  - `P4`: `PerceptionWorker` non-blocking latest-frame-wins throughput & clean thread shutdown.
+  - `P5`: **End-to-End `SIM · FPV ONLY` (`RealisticTrackEnvironment`) `pedestrian_crossing` Pass Gate** — real `yolo11n-seg-480.onnx` + `PedestrianAebGate` achieves **`0` pedestrian collisions**, halts before the crossing Playmobil, and auto-resumes cleanly after clear.
+  - `P6`: **End-to-End `SIM · OVERHEAD + FPV` (`ClosedLoopOverheadSim`) `pedestrian_crossing` Pass Gate** — achieves **`0` pedestrian collisions** in `D` and bypasses cleanly in `R`.
+  - `P7`: **Negative Test (`static_obstacles`)** — **`0` false AEB stops** on orange cones and obstacle blocks in BOTH simulators.
+  - `P8`: API & Pit-Wall UI contract (`aeb_enabled` toggle, `aeb_state` status, zero missing handlers).
+  - `P9`: Live `src/app.py` simulator AEB loop (`speed == 0.0`, `algo_speed == 0.0` on `YIELD_STOP`, `0` collisions) + static Playmobil IoU (`0.952`, `center_dx = 0.0 px`).
+  - `P10`: Both crossing pedestrians (`ped_adult_1` & `ped_child_2`) cross and clear without deadlock + awareness (`SIDE`/`FAR`) rendering + post-AEB HUD override card.
+  - `P11`: **Zero Phantom AEB Stops** on `scenario="clean"` across `pink`, `white`, `dark` (`FPV Drive`) AND `Overhead Drive`.
+  - `P12`: **Overhead Close-Mid Stop Distance (`<= 190 px`)**, clearing & auto-resume, plus high-contrast `ped_child_2` recall (`conf >= 0.50` at `~135 px`).
+- [x] T026 Verify Wave 3 gate: `node --check` on JS files, full `python -m unittest discover -s tests -v` (`185 / 185` green), and `git diff origin/main -- src/vision_core.py src/hardware src/realistic_sim.py src/static/styles.css` strictly empty (`0` diff).
+
+---
+
+## Standalone Follow-Up Specs (1 SPEC = 1 Capability)
+
+All Wave 1–3 tasks under `004` are complete (`185 / 185` green). **Issue `#5`** remains open pending live physical RC car & mat validation, and **Issue `#6`** remains open until all scenario capabilities pass end-to-end in their own standalone specs:
+- **`005` (Issue `#8`):** Non-Pedestrian Obstacle Detection & Left-Side Overtaking (`static_obstacles`)
+- **`006` (Issue `#9`):** Lead-Vehicle Following / Adaptive Cruise Control (`lead_vehicle`)
+- **`007` (Issue `#7`):** Autonomous Reverse Parking & Mixed Traffic (`parking_bay`, `mixed_traffic`)

@@ -295,6 +295,13 @@
           <span>Record</span><span class="switch-track"></span>
         </button>
       </div>
+      <!-- [V2 HOOK] Pedestrian AEB Toggle & Live Status Pill (Default ON) -->
+      <div id="fpvAebRow" class="v2-scenario-row">
+        <button id="chkFpvAeb" class="toggle-pill active" style="flex:1;" onclick="v2ToggleFpvAeb()" title="Yield-to-Pedestrian AEB (yolo11n-seg ONNX)">
+          <span>Pedestrian AEB</span><span class="switch-track"></span>
+        </button>
+        <span id="fpvAebPill" class="v2-gt-pill tabular ok" title="Pedestrian AEB Status">AEB: CLEAR</span>
+      </div>
 
       <!-- 3. Clear Action Hierarchy -->
       <div class="actions-stack">
@@ -579,6 +586,14 @@
               <input id="odChkFpvStream" type="checkbox" checked onchange="odApplyConfig()" />
               <span>FPV PiP</span><span class="switch-track"></span>
             </label>
+          </div>
+          <!-- [V2 HOOK] Pedestrian AEB Toggle & Live Status Pill (Active in D, Bypassed in R) -->
+          <div id="odAebRow" class="v2-scenario-row">
+            <label class="v2-toggle-pill" style="flex:1;" title="Yield-to-Pedestrian AEB on nose FPV (auto-bypassed in Reverse R)">
+              <input id="odChkAeb" type="checkbox" checked onchange="odApplyConfig()" />
+              <span>Pedestrian AEB</span><span class="switch-track"></span>
+            </label>
+            <span id="odAebPill" class="v2-gt-pill tabular ok" title="Pedestrian AEB Status">AEB: CLEAR</span>
           </div>
         </div>
 

@@ -256,8 +256,8 @@ class ScenarioRenderer:
                 continue
 
             # Project left & right ground-width endpoints perpendicular to camera look axis via H
-            # Apply a modest 1.35x visual scale strictly in OverheadSimAdapter (smaller PiP window)
-            oh_scale = 1.35 if isinstance(adapter, OverheadSimAdapter) else 1.0
+            # Apply 1.85x visual scale strictly in OverheadSimAdapter (wider FOV & smaller PiP window)
+            oh_scale = 1.85 if isinstance(adapter, OverheadSimAdapter) else 1.0
             w_frac = DEFAULT_WIDTH_LANE_FRAC.get(ent.subtype, 0.18) * oh_scale
             half_w_m = 0.5 * (w_frac * lane_w_m)
             p_l = self._project_point(H, (ent.x_m - right_x * half_w_m) * ppm, (ent.y_m - right_y * half_w_m) * ppm)

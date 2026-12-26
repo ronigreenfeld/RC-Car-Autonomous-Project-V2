@@ -83,6 +83,44 @@
       } catch (e) {}
     }
 
+    function _v2FormatAebPill(pillEl, enabled, aebState) {
+      if (!pillEl) return;
+      if (!enabled) {
+        pillEl.textContent = 'AEB: OFF';
+        pillEl.className = 'v2-gt-pill tabular';
+        return;
+      }
+      const st = String(aebState || 'CLEAR').toUpperCase();
+      if (st === 'YIELD_STOP') {
+        pillEl.textContent = 'AEB: YIELD';
+        pillEl.className = 'v2-gt-pill tabular warn';
+      } else if (st === 'SLOWING') {
+        pillEl.textContent = 'AEB: SLOW';
+        pillEl.className = 'v2-gt-pill tabular active';
+      } else if (st === 'BYPASSED_R') {
+        pillEl.textContent = 'AEB: BYPASSED (R)';
+        pillEl.className = 'v2-gt-pill tabular';
+      } else {
+        pillEl.textContent = 'AEB: CLEAR';
+        pillEl.className = 'v2-gt-pill tabular ok';
+      }
+    }
+
+    let _fpvAebEnabled = true;
+    async function v2ToggleFpvAeb() {
+      _fpvAebEnabled = !_fpvAebEnabled;
+      const btn = document.getElementById('chkFpvAeb');
+      if (btn) btn.classList.toggle('active', _fpvAebEnabled);
+      try {
+        await fetch('/api/options', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ aeb_enabled: _fpvAebEnabled }),
+        });
+        if (typeof refreshStatus === 'function') refreshStatus();
+      } catch (e) {}
+    }
+
     window._v2SyncFpvScenario = function (data) {
       const sel = document.getElementById('fpvScenarioSel');
       const pill = document.getElementById('fpvScenarioGtPill');
@@ -93,6 +131,12 @@
         sel.disabled = !!data.running;
       }
       _v2FormatGtPill(pill, data.scenario_id, data.scenario_metrics);
+      if (typeof data.aeb_enabled === 'boolean') {
+        _fpvAebEnabled = data.aeb_enabled;
+        const aebBtn = document.getElementById('chkFpvAeb');
+        if (aebBtn) aebBtn.classList.toggle('active', _fpvAebEnabled);
+      }
+      _v2FormatAebPill(document.getElementById('fpvAebPill'), _fpvAebEnabled, data.aeb_state);
     };
 
     function _setCalFeedback(text, level = '') {
@@ -1447,6 +1491,7 @@ function showRefSubtab(name, btn) {
       const lat = Number(document.getElementById('odSlLatency').value);
       const recFpv = !!document.getElementById('odChkRecFpv').checked;
       const fpvStream = !!(document.getElementById('odChkFpvStream') && document.getElementById('odChkFpvStream').checked);
+      const aebOn = !!(document.getElementById('odChkAeb') ? document.getElementById('odChkAeb').checked : true);
       if (odGear === 'D') {
         odUserFpvPrefInD = fpvStream;
       }
@@ -1472,6 +1517,7 @@ function showRefSubtab(name, btn) {
           sim_speed_mult: odMode === 'sim' ? odSimMult : 1,
           record_fpv_video: recFpv,
           fpv_stream_enabled: fpvStream,
+          aeb_enabled: aebOn,
         },
       });
     }
@@ -1546,6 +1592,11 @@ function showRefSubtab(name, btn) {
           odScSel.disabled = (st.fsm_state === 'DRIVING' || st.fsm_state === 'SAFETY_PAUSE');
         }
         _v2FormatGtPill(odScPill, st.scenario_id, st.scenario_metrics);
+        const odAebChk = document.getElementById('odChkAeb');
+        if (odAebChk && typeof st.aeb_enabled === 'boolean' && document.activeElement !== odAebChk) {
+          odAebChk.checked = st.aeb_enabled;
+        }
+        _v2FormatAebPill(document.getElementById('odAebPill'), st.aeb_enabled !== false, st.aeb_state);
 
         const hint = document.getElementById('odStageHint');
         if (hint) {

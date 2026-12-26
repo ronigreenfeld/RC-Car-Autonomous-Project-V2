@@ -36,7 +36,7 @@ def build_preset_entities(scenario_id: str) -> list[ScenarioEntity]:
 
     if sid == "pedestrian_crossing":
         return [
-            # Adult Playmobil down the opening straight (~2-3s approach runway from start)
+            # Adult Playmobil down the opening straight (~2-3s approach runway, crosses fully off road)
             _make_entity(
                 "ped_adult_1",
                 "pedestrian",
@@ -44,21 +44,27 @@ def build_preset_entities(scenario_id: str) -> list[ScenarioEntity]:
                 s=0.105,
                 d=0.0,
                 crossing_mode="triggered_crossing",
-                trigger_dist_m=0.85,
-                d_start=0.62,
+                trigger_dist_m=1.45,
+                d_start=0.72,
                 d_target=0.0,
-                d_end=-0.72,
-                cross_speed_mps=0.18,
-                pause_duration_s=1.4,
+                d_end=-1.25,
+                cross_speed_mps=0.22,
+                pause_duration_s=1.0,
             ),
-            # Child Playmobil standing inside lane further along the loop
+            # Child Playmobil further along the loop — ALSO a full crossing pedestrian (never deadlocks!)
             _make_entity(
                 "ped_child_2",
                 "pedestrian",
                 "playmobil_child",
                 s=0.52,
-                d=0.08,
-                crossing_mode="stationary",
+                d=0.0,
+                crossing_mode="triggered_crossing",
+                trigger_dist_m=1.25,
+                d_start=-0.72,
+                d_target=0.0,
+                d_end=1.25,
+                cross_speed_mps=0.22,
+                pause_duration_s=1.0,
             ),
         ]
 

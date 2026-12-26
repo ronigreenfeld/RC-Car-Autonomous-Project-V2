@@ -13,6 +13,7 @@ venv/
 runs/
 data/
 profiles/
+models/
 
 # Local per-car hardware calibration utilities & profiles (keep repo hardware-agnostic)
 calibrate_car.py

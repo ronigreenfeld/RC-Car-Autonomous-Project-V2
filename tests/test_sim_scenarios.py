@@ -423,6 +423,51 @@ class TestUnifiedScenarioSimulator(unittest.TestCase):
         self.assertIn("SIM · OH+FPV", v2_js)
         self.assertIn("function v2SetFpvScenario", v2_js)
         self.assertIn("function odSetScenario", v2_js)
+        self.assertIn("function odSyncScenarioOptionsForGear", v2_js)
+
+    # ------------------------------------------------------------------
+    # S12: Overhead Drive Reverse (R) Gear Restricts Forward-Only Scenarios
+    # ------------------------------------------------------------------
+    def test_s12_overhead_reverse_gear_restricts_forward_only_scenarios(self) -> None:
+        from fastapi.testclient import TestClient
+        from src.app import app
+
+        with TestClient(app) as client:
+            try:
+                client.post("/api/overhead_drive/connect", json={"mode": "sim"})
+                # Set forward-only scenario while in D
+                r_ped = client.post("/api/overhead_drive/config", json={"config": {"gear": "D", "scenario_id": "pedestrian_crossing"}}).json()
+                self.assertFalse(r_ped.get("rejected"))
+                self.assertEqual(r_ped["config"]["scenario_id"], "pedestrian_crossing")
+
+                # Shift to R -> must auto-reset scenario_id to "clean" with 0 entities & BYPASSED_R AEB
+                r_shift = client.post("/api/overhead_drive/config", json={"config": {"gear": "R"}}).json()
+                self.assertFalse(r_shift.get("rejected"))
+                self.assertEqual(r_shift["config"]["gear"], "R")
+                self.assertEqual(r_shift["config"]["scenario_id"], "clean")
+                st_r = client.get("/api/overhead_drive/status").json()
+                self.assertEqual(st_r["scenario_id"], "clean")
+                self.assertEqual(st_r["aeb_state"], "BYPASSED_R")
+                self.assertEqual(len((st_r.get("scenario_metrics") or {}).get("entities", [])), 0)
+
+                # Forward-only scenarios must be rejected while in R
+                for fwd_sc in ("pedestrian_crossing", "static_obstacles", "lead_vehicle", "mixed_traffic"):
+                    r_bad = client.post("/api/overhead_drive/config", json={"config": {"scenario_id": fwd_sc}}).json()
+                    self.assertTrue(r_bad.get("rejected"), f"{fwd_sc} must be rejected in R gear")
+                    self.assertIn("Drive (D)", r_bad.get("message", ""))
+                    self.assertEqual(r_bad["config"]["scenario_id"], "clean")
+
+                # Allowed R-gear scenarios: parking_bay and clean
+                r_park = client.post("/api/overhead_drive/config", json={"config": {"scenario_id": "parking_bay"}}).json()
+                self.assertFalse(r_park.get("rejected"))
+                self.assertEqual(r_park["config"]["scenario_id"], "parking_bay")
+
+                r_clean = client.post("/api/overhead_drive/config", json={"config": {"scenario_id": "clean"}}).json()
+                self.assertFalse(r_clean.get("rejected"))
+                self.assertEqual(r_clean["config"]["scenario_id"], "clean")
+            finally:
+                client.post("/api/overhead_drive/config", json={"config": {"gear": "D", "scenario_id": "clean"}})
+                client.post("/api/overhead_drive/disconnect")
 
 
 if __name__ == "__main__":

@@ -1182,6 +1182,7 @@ class OverheadDriveService:
             gear_changed = req_gear != old_gear
 
             req_sc_raw = updates.get("scenario_id")
+            from src.sim_scenarios.presets import OVERHEAD_REVERSE_ALLOWED_SCENARIOS
             if req_sc_raw is not None:
                 from src.sim_scenarios.types import normalize_scenario_id
                 norm_sc = normalize_scenario_id(str(req_sc_raw))
@@ -1192,6 +1193,10 @@ class OverheadDriveService:
                 if norm_sc != old_scenario and self._ctrl.fsm_state in ("DRIVING", "SAFETY_PAUSE"):
                     self._last_config_rejected = True
                     self._last_message = "Change scenario only while stopped (IDLE/E-STOP)"
+                    return self._cfg.to_dict()
+                if req_gear == "R" and norm_sc not in OVERHEAD_REVERSE_ALLOWED_SCENARIOS:
+                    self._last_config_rejected = True
+                    self._last_message = "Scenario only available in Drive (D) gear"
                     return self._cfg.to_dict()
                 updates = dict(updates)
                 updates["scenario_id"] = norm_sc
@@ -1210,6 +1215,10 @@ class OverheadDriveService:
                 # unless direction was explicitly provided in the same payload.
                 if "direction" not in updates:
                     merged["direction"] = "ccw" if req_gear == "R" else "cw"
+                # Auto-reset forward-only scenarios to "clean" when shifting into Reverse (R)
+                if req_gear == "R" and "scenario_id" not in updates and old_scenario not in OVERHEAD_REVERSE_ALLOWED_SCENARIOS:
+                    merged["scenario_id"] = "clean"
+                    scenario_changed = True
             merged.update(updates)
             if gear_changed:
                 # Re-assert safe defaults for fields not explicitly overridden in this request

@@ -1242,6 +1242,31 @@ function showRefSubtab(name, btn) {
       if (sl) sl.disabled = isLive;
     }
 
+    let _odAllScenarioOpts = null;
+    const _OD_REV_SCENARIOS = new Set(['clean', 'parking_bay']);
+
+    function odSyncScenarioOptionsForGear(gear, activeScenarioId) {
+      const sel = document.getElementById('odScenarioSel');
+      if (!sel) return;
+      if (!_odAllScenarioOpts) {
+        _odAllScenarioOpts = Array.from(sel.options).map(o => ({ value: o.value, text: o.textContent }));
+      }
+      const isRev = String(gear || odGear).toUpperCase() === 'R';
+      const wantMode = isRev ? 'R' : 'D';
+      const curVal = activeScenarioId || sel.value || 'clean';
+      if (sel.dataset.gearFilter !== wantMode) {
+        const filtered = isRev
+          ? _odAllScenarioOpts.filter(o => _OD_REV_SCENARIOS.has(o.value))
+          : _odAllScenarioOpts;
+        sel.innerHTML = filtered.map(o => `<option value="${o.value}">${o.text}</option>`).join('');
+        sel.dataset.gearFilter = wantMode;
+      }
+      const validVal = (isRev && !_OD_REV_SCENARIOS.has(curVal)) ? 'clean' : curVal;
+      if (document.activeElement !== sel && sel.value !== validVal) {
+        sel.value = validVal;
+      }
+    }
+
     function odSyncGearUi(gearOverride, fsmOverride) {
       const g = (String(gearOverride || odGear).toUpperCase() === 'R') ? 'R' : 'D';
       odGear = g;
@@ -1260,6 +1285,7 @@ function showRefSubtab(name, btn) {
       if (bD) bD.classList.toggle('active-d', !isRev);
       if (bR) bR.classList.toggle('active-r', isRev);
       if (revBadge) revBadge.style.display = isRev ? 'inline-block' : 'none';
+      odSyncScenarioOptionsForGear(g);
     }
 
     function odSyncSlidersFromCfg(cfg) {
@@ -1325,6 +1351,8 @@ function showRefSubtab(name, btn) {
       }
       if (data && data.config) {
         odSyncGearUi(data.config.gear || target, odFsmState);
+        odSyncScenarioOptionsForGear(data.config.gear || target, data.config.scenario_id || 'clean');
+        _v2FormatGtPill(document.getElementById('odScenarioGtPill'), data.config.scenario_id || 'clean', null);
         if (chkFpv && payload.fpv_stream_enabled !== undefined) {
           chkFpv.checked = !!payload.fpv_stream_enabled;
           if (!chkFpv.checked) {

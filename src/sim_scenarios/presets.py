@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from src.sim_scenarios.types import DEFAULT_ENTITY_DIMS_M, ScenarioEntity, normalize_scenario_id
 
+# Reverse gear (R) in Overhead Drive supports only Clean Track and Reverse Parking Bay
+OVERHEAD_REVERSE_ALLOWED_SCENARIOS: frozenset[str] = frozenset({"clean", "parking_bay"})
+
 
 def _make_entity(
     eid: str,

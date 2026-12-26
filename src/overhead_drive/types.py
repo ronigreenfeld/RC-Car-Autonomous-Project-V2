@@ -30,6 +30,7 @@ class OverheadDriveConfig:
     sim_latency_ms: int = 150            # [0..250] simulated command delay (ms)
     sim_speed_mult: int = 1              # 1 or 2 (2x sim playback using fixed dt)
     sim_lighting_perturb: bool = True    # Enable room-lighting/shadow perturbations in sim
+    scenario_id: str = "clean"           # Unified scenario preset ("clean" default)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -56,6 +57,8 @@ class OverheadDriveConfig:
         cfg.fpv_stream_enabled = bool(cfg.fpv_stream_enabled)
         cfg.sim_latency_ms = max(0, min(250, int(cfg.sim_latency_ms)))
         cfg.sim_speed_mult = 2 if int(cfg.sim_speed_mult) >= 2 else 1
+        from src.sim_scenarios.types import normalize_scenario_id
+        cfg.scenario_id = normalize_scenario_id(cfg.scenario_id) or "clean"
         return cfg
 
 
@@ -130,6 +133,9 @@ class OverheadDriveState:
     fpv_status: str = "OFF"
     export_ready: bool = False
     last_export_id: Optional[str] = None
+    sim_pipeline: str = "overhead_fpv"
+    scenario_id: str = "clean"
+    scenario_metrics: Optional[dict[str, Any]] = None
     last_message: str = "Ready"
     config: dict[str, Any] = field(default_factory=dict)
 

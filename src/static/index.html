@@ -230,6 +230,17 @@
             <span>[X] Speed</span><span id="simSpdVal" class="val">1x</span>
           </button>
         </div>
+        <!-- [V2 HOOK] Unified Scenario Simulator (SIM · FPV ONLY — visible in Simulator mode only) -->
+        <div id="fpvScenarioRow" class="v2-scenario-row">
+          <select id="fpvScenarioSel" class="v2-select" onchange="v2SetFpvScenario(this.value)" title="Select Simulator Scenario (change while stopped)">
+            <option value="clean">Scenario: Clean Track</option>
+            <option value="pedestrian_crossing">Scenario: Pedestrian Crossing</option>
+            <option value="static_obstacles">Scenario: Static Obstacles</option>
+            <option value="lead_vehicle">Scenario: Lead Vehicle</option>
+            <option value="mixed_traffic">Scenario: Mixed Traffic</option>
+          </select>
+          <span id="fpvScenarioGtPill" class="v2-gt-pill tabular" title="Scenario Ground Truth">Clean</span>
+        </div>
         <button id="chkSimCountdown" class="toggle-pill active" onclick="toggleCountdownSetting()">
           <span>Countdown (3-2-1)</span><span class="switch-track"></span>
         </button>
@@ -505,6 +516,19 @@
             <button id="odBtnSpeedMult" class="pill-btn" style="flex:1;" onclick="odToggleSimSpeed()" title="Toggle 1x / 2x Simulator playback (Key X)">
               <span>[X] Sim Speed</span><span class="val">1x</span>
             </button>
+          </div>
+
+          <!-- [V2 HOOK] Unified Scenario Simulator (SIM · OH+FPV — visible in Simulator mode only) -->
+          <div id="odSimScenarioBox" class="v2-scenario-row">
+            <select id="odScenarioSel" class="v2-select" onchange="odSetScenario(this.value)" title="Select Simulator Scenario (change while stopped)">
+              <option value="clean">Scenario: Clean Track</option>
+              <option value="pedestrian_crossing">Scenario: Pedestrian Crossing</option>
+              <option value="static_obstacles">Scenario: Static Obstacles</option>
+              <option value="lead_vehicle">Scenario: Lead Vehicle</option>
+              <option value="parking_bay">Scenario: Parking Bay</option>
+              <option value="mixed_traffic">Scenario: Mixed Traffic</option>
+            </select>
+            <span id="odScenarioGtPill" class="v2-gt-pill tabular" title="Scenario Ground Truth">Clean</span>
           </div>
 
           <div id="odCamRow" class="v2-flex-row" style="display:none;">

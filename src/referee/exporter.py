@@ -209,6 +209,9 @@ class RaceArtifactRecorder:
             ]
             if "gear" in payload:
                 fieldnames.append("gear")
+            for extra_col in ("sim_pipeline", "scenario_id", "collision_count", "in_parking_bay"):
+                if extra_col in payload:
+                    fieldnames.append(extra_col)
             with csv_path.open("w", newline="", encoding="utf-8") as fh:
                 writer = csv.DictWriter(fh, fieldnames=fieldnames)
                 writer.writeheader()
@@ -218,6 +221,9 @@ class RaceArtifactRecorder:
                     row["car_id"] = c.get("car_id") or cid
                     if "gear" in fieldnames:
                         row["gear"] = c.get("gear") or payload.get("gear", "D")
+                    for extra_col in ("sim_pipeline", "scenario_id", "collision_count", "in_parking_bay"):
+                        if extra_col in fieldnames and row.get(extra_col) is None:
+                            row[extra_col] = payload.get(extra_col)
                     writer.writerow(row)
 
             return out_dir

@@ -26,6 +26,7 @@ from src.referee.calibration import compute_padded_homography
 from src.referee.types import OverheadWorldState, RefereeConfig
 from src.referee.vision_layer import OverheadVisionLayer
 from src.overhead_drive.sim_env import RCVehicle, TrackEnvironment, VehicleConfig
+from src.sim_scenarios import OverheadSimAdapter, ScenarioEngine
 
 
 class ClosedLoopOverheadSim:
@@ -42,6 +43,8 @@ class ClosedLoopOverheadSim:
         draw_aruco_corners: bool = True,
         direction: str = "cw",
         gear: str = "D",
+        scenario_id: str = "clean",
+        inject_overhead_raw: bool = False,
         seed: int = 42,
     ) -> None:
         self.width = int(width)
@@ -53,6 +56,7 @@ class ClosedLoopOverheadSim:
         self.draw_aruco_corners = bool(draw_aruco_corners)
         self.direction = "ccw" if str(direction).lower() == "ccw" else "cw"
         self.gear = "R" if str(gear).upper() == "R" else "D"
+        self.inject_overhead_raw = bool(inject_overhead_raw)
         self._seed = int(seed)
         self._rng = np.random.default_rng(self._seed)
 
@@ -153,7 +157,13 @@ class ClosedLoopOverheadSim:
         self._sim_laps: int = 0
         self._sim_lap_armed: bool = False
         self._sim_prev_signed_dist: Optional[float] = None
-        self.reset(direction=self.direction, gear=self.gear)
+        self._scenario_adapter = OverheadSimAdapter(self)
+        self.scenario_engine = ScenarioEngine(
+            self._scenario_adapter,
+            scenario_id=scenario_id,
+            seed=self._seed,
+        )
+        self.reset(direction=self.direction, gear=self.gear, scenario_id=scenario_id)
 
     def _env_to_td(self, x_env_px: float, y_env_px: float) -> tuple[float, float]:
         return (self._ox + x_env_px * self._scale, self._oy + y_env_px * self._scale)
@@ -216,6 +226,7 @@ class ClosedLoopOverheadSim:
         direction: Optional[str] = None,
         gear: Optional[str] = None,
         backwards: bool = False,
+        scenario_id: Optional[str] = None,
     ) -> OverheadWorldState:
         """Spawn the car on the start straight and return the initial real-vision world state."""
         if direction is not None:
@@ -247,6 +258,8 @@ class ClosedLoopOverheadSim:
         self._sim_time_s = 0.0
         self._step_idx = 0
         self.vision.tracker.reset_tracks()
+        self.scenario_engine.reset(scenario_id=scenario_id)
+        self.scenario_engine.step(0.0, self.car.x, self.car.y, self.car.theta)
 
         # Render frame 0 (stationary) through real OverheadVisionLayer
         return self._render_and_perceive(dt=1.0 / 22.0)
@@ -302,8 +315,15 @@ class ClosedLoopOverheadSim:
         return world_state
 
     def render_fpv(self) -> np.ndarray:
-        """Render the simulated car's FPV camera view reusing TrackEnvironment.render_fpv."""
-        return self.env.render_fpv(self.car.x, self.car.y, self.car.theta)
+        """Render the simulated car's FPV camera view with synchronized scenario entities."""
+        fpv = self.env.render_fpv(self.car.x, self.car.y, self.car.theta)
+        if not self.scenario_engine.is_clean:
+            fpv, _ = self.scenario_engine.render_fpv(fpv, self.car.x, self.car.y, self.car.theta)
+        return fpv
+
+    def render_scenario_overhead_overlay(self, td_bgr: np.ndarray) -> np.ndarray:
+        """Render synchronized scenario entity footprints onto overhead diagnostic overlay."""
+        return self.scenario_engine.render_overhead_overlay(td_bgr)
 
     def _step_reverse_kinematics(self, wheel_pct: float, speed_pct: float, dt: float) -> None:
         """Signed-velocity Ackermann bicycle step for reverse driving (keeps src/simulator.py untouched)."""
@@ -391,6 +411,7 @@ class ClosedLoopOverheadSim:
         self._step_idx += 1
         self.env.check_state(self.car.x, self.car.y)
         self._update_bidirectional_lap()
+        self.scenario_engine.step(dt, self.car.x, self.car.y, self.car.theta)
         return self._render_and_perceive(dt=dt)
 
     @property

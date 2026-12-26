@@ -276,10 +276,10 @@ function updateViewportPill(mode) {
   } else if (mode.startsWith('video:')) {
     el.textContent = 'VIDEO · ' + mode.slice(6);
   } else {
-    let trk = 'PINK-REAL';
-    if (mode === 'simulator:white_realistic') trk = 'WHITE-REAL';
-    else if (mode === 'simulator:dark_realistic') trk = 'DARK-REAL';
-    el.textContent = `SIM · ${trk} ${simDirection.toUpperCase()}`;
+    let trk = 'PINK';
+    if (mode === 'simulator:white_realistic') trk = 'WHITE';
+    else if (mode === 'simulator:dark_realistic') trk = 'DARK';
+    el.textContent = `SIM · FPV ONLY · ${trk} ${simDirection.toUpperCase()}`;
   }
 }
 
@@ -1096,6 +1096,8 @@ async function refreshStatus() {
     if (typeof data.sim_direction === 'string') simDirection = data.sim_direction;
     if (typeof data.sim_speed_mult === 'number') simSpeedMult = data.sim_speed_mult;
     syncModes(data.mode, data.available_videos || [], data.calibration || null);
+    // [V2 HOOK] Sync FPV Simulator scenario dropdown & ground-truth pill
+    if (typeof window._v2SyncFpvScenario === 'function') window._v2SyncFpvScenario(data);
 
     // Export footer & popover artifacts state
     const art = data.artifacts || {};

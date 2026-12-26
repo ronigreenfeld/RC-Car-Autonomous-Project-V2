@@ -820,3 +820,48 @@ label.v2-toggle-pill:has(input:checked) .switch-track::after {
   border-radius: var(--radius-sm);
   padding: 6px 8px;
 }
+
+/* Compact Unified Scenario Simulator Row + Ground-Truth Pill (Simulator mode ONLY, zero scroll) */
+.v2-scenario-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.v2-scenario-row .v2-select {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 27px;
+  font-size: 10.5px;
+  padding: 0 6px;
+}
+.v2-gt-pill {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  height: 27px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid var(--hairline-strong);
+  background: var(--bg-inset);
+  color: var(--text-secondary);
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 9.8px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.v2-gt-pill.active {
+  color: var(--cyan);
+  border-color: var(--cyan-border);
+  background: rgba(0, 212, 255, 0.08);
+}
+.v2-gt-pill.warn {
+  color: #ff6b81;
+  border-color: rgba(255, 42, 75, 0.55);
+  background: rgba(255, 42, 75, 0.14);
+}
+.v2-gt-pill.ok {
+  color: var(--green);
+  border-color: rgba(0, 230, 118, 0.48);
+  background: rgba(0, 230, 118, 0.10);
+}

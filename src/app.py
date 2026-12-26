@@ -188,6 +188,10 @@ _state: dict = {
     "manual_speed": MANUAL_SPEED_DEFAULT,
     "sim_direction": "cw",
     "sim_speed_mult": 1.0,
+    # [V2 HOOK] Unified Scenario Simulator (SIM · FPV ONLY)
+    "sim_pipeline": "fpv_only",
+    "scenario_id": "clean",
+    "scenario_metrics": None,
     "rtsp_status": "",
     "rtsp_transport": "",
     "rtsp_last_error": "",
@@ -237,6 +241,8 @@ class OptionsRequest(BaseModel):
     manual_speed: Optional[float] = None
     sim_direction: Optional[str] = None
     sim_speed_mult: Optional[float] = None
+    # [V2 HOOK] Unified Scenario Simulator
+    scenario: Optional[str] = None
 
 
 class PreCornerCoastBrake:
@@ -745,6 +751,11 @@ def run_simulation_loop() -> None:
                 direction=sim_dir,
                 live_vision_cfg=vcfg_r,
             )
+            # [V2 HOOK] External Unified Scenario Simulator wrapper (0 diff in realistic_sim.py)
+            from src.sim_scenarios import RealisticSimAdapter, ScenarioEngine
+            with _state_lock:
+                _sim_scenario_id = str(_state.get("scenario_id", "clean"))
+            _scenario_engine = ScenarioEngine(RealisticSimAdapter(env), scenario_id=_sim_scenario_id)
             sx, sy, stheta = env.spawn_pose()
             veh_cfg = RealisticVehicleConfig(
                 wheelbase_m=vcfg_r.wheelbase_m,
@@ -800,6 +811,9 @@ def run_simulation_loop() -> None:
 
                     sim_time_s = step * dt
                     fpv = env.render_fpv(car.x, car.y, car.theta)
+                    # [V2 HOOK] Step & composite scenario entities before vision_core / recording (no-op when clean)
+                    _sc_metrics = _scenario_engine.step(dt=dt, ego_x_m=car.x, ego_y_m=car.y, ego_theta=car.theta)
+                    fpv, _ = _scenario_engine.render_fpv(fpv, car.x, car.y, car.theta)
                     res = controller.process_frame(fpv, dt=dt, draw_overlay=True)
 
                     if res.track_lost:
@@ -826,6 +840,8 @@ def run_simulation_loop() -> None:
 
                     if show_overlay:
                         mini = env.render_global_map(car.x, car.y, car.theta, size=128)
+                        # [V2 HOOK] Draw synchronized scenario markers on minimap
+                        mini = _scenario_engine.render_minimap_overlay(mini, env.map_w_px)
                         pip = _compose_fast_pip(
                             res.overlay_frame, mini, laps, on_track, env.off_track_events
                         )
@@ -862,6 +878,7 @@ def run_simulation_loop() -> None:
                         "off_track": env.off_track_events,
                         "elapsed_s": round(sim_time_s, 1),
                         "frame": step,
+                        "scenario_metrics": _sc_metrics.to_summary_dict(),
                     }
                     with _state_lock:
                         _state.update(telem)
@@ -1158,6 +1175,26 @@ async def api_set_options(req: OptionsRequest) -> dict:
             )
         if req.sim_direction is not None and req.sim_direction.lower() in ("cw", "ccw"):
             _state["sim_direction"] = req.sim_direction.lower()
+        # [V2 HOOK] Stopped-only scenario switching for SIM · FPV ONLY
+        if req.scenario is not None:
+            from src.sim_scenarios import normalize_scenario_id
+            norm_sid = normalize_scenario_id(req.scenario)
+            if norm_sid is None:
+                raise HTTPException(status_code=400, detail=f"Invalid scenario: {req.scenario}")
+            if norm_sid == "parking_bay":
+                raise HTTPException(
+                    status_code=400,
+                    detail="Parking Bay scenario is only available in Overhead Drive Simulator",
+                )
+            if _state["running"]:
+                return {
+                    "ok": False,
+                    "rejected": True,
+                    "message": "Stop simulator before changing scenario",
+                    "scenario_id": _state.get("scenario_id", "clean"),
+                }
+            _state["scenario_id"] = norm_sid
+            _state["scenario_metrics"] = None
         if req.sim_speed_mult is not None:
             v_mult = float(req.sim_speed_mult)
             if v_mult < 0.75:

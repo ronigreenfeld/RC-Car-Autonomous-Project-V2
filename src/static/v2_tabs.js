@@ -28,6 +28,73 @@
       }
     }
 
+    function _v2FormatGtPill(pillEl, scenarioId, m) {
+      if (!pillEl) return;
+      const sid = String(scenarioId || 'clean');
+      if (sid === 'clean' || !m) {
+        pillEl.textContent = 'Clean';
+        pillEl.className = 'v2-gt-pill tabular';
+        return;
+      }
+      const hits = Number(m.collision_count || 0);
+      if (hits > 0) {
+        pillEl.textContent = `${hits} Hit${hits > 1 ? 's' : ''}`;
+        pillEl.className = 'v2-gt-pill tabular warn';
+        return;
+      }
+      if (sid === 'parking_bay') {
+        if (m.in_parking_bay) {
+          const err = m.parking_heading_err_deg != null ? `${Number(m.parking_heading_err_deg).toFixed(0)}°` : 'OK';
+          pillEl.textContent = `IN BAY ${err}`;
+          pillEl.className = 'v2-gt-pill tabular ok';
+        } else {
+          pillEl.textContent = 'Bay: Out';
+          pillEl.className = 'v2-gt-pill tabular active';
+        }
+        return;
+      }
+      if (m.nearest_pedestrian_dist_px != null) {
+        pillEl.textContent = `0H · Ped ${Math.round(Number(m.nearest_pedestrian_dist_px))}px`;
+      } else if (m.lead_vehicle_gap_px != null) {
+        pillEl.textContent = `0H · Gap ${Math.round(Number(m.lead_vehicle_gap_px))}px`;
+      } else if (m.nearest_obstacle_dist_px != null) {
+        pillEl.textContent = `0H · Obs ${Math.round(Number(m.nearest_obstacle_dist_px))}px`;
+      } else {
+        pillEl.textContent = '0 Hits';
+      }
+      pillEl.className = 'v2-gt-pill tabular active';
+    }
+
+    async function v2SetFpvScenario(val) {
+      try {
+        const res = await fetch('/api/options', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ scenario: val }),
+        });
+        const data = await res.json();
+        if (data && data.rejected) {
+          _v2Toast(data.message || 'Stop simulator before changing scenario');
+          const sel = document.getElementById('fpvScenarioSel');
+          if (sel && data.scenario_id) sel.value = data.scenario_id;
+          return;
+        }
+        if (typeof refreshStatus === 'function') refreshStatus();
+      } catch (e) {}
+    }
+
+    window._v2SyncFpvScenario = function (data) {
+      const sel = document.getElementById('fpvScenarioSel');
+      const pill = document.getElementById('fpvScenarioGtPill');
+      if (sel) {
+        if (data.scenario_id && document.activeElement !== sel) {
+          sel.value = data.scenario_id;
+        }
+        sel.disabled = !!data.running;
+      }
+      _v2FormatGtPill(pill, data.scenario_id, data.scenario_metrics);
+    };
+
     function _setCalFeedback(text, level = '') {
       const el = document.getElementById('refCalFeedback');
       if (!el) return;
@@ -1105,7 +1172,9 @@ function showRefSubtab(name, btn) {
         bLive.classList.toggle('active', isLive);
       }
       const simSpeedRow = document.getElementById('odSimSpeedRow');
+      const simScenarioBox = document.getElementById('odSimScenarioBox');
       if (simSpeedRow) simSpeedRow.style.display = isLive ? 'none' : 'flex';
+      if (simScenarioBox) simScenarioBox.style.display = isLive ? 'none' : 'flex';
       if (bMult) {
         bMult.style.display = isLive ? 'none' : 'flex';
         const valSpan = bMult.querySelector('.val');
@@ -1176,6 +1245,17 @@ function showRefSubtab(name, btn) {
         slLat.value = String(lat);
         document.getElementById('odValLatency').textContent = lat + ' ms';
       }
+    }
+
+    async function odSetScenario(val) {
+      const data = await odPost('/api/overhead_drive/config', { config: { scenario_id: val } });
+      if (data && data.rejected) {
+        _v2Toast(data.message || 'Change scenario only while stopped (IDLE/E-STOP)');
+        const sel = document.getElementById('odScenarioSel');
+        if (sel && data.config && data.config.scenario_id) sel.value = data.config.scenario_id;
+        return data;
+      }
+      return data;
     }
 
     async function odSetGear(gear) {
@@ -1446,14 +1526,26 @@ function showRefSubtab(name, btn) {
         const hdrStatusCls = st.fsm_state === 'DRIVING' ? 'running'
           : (st.fsm_state === 'SAFETY_PAUSE' ? 'paused'
             : (st.fsm_state === 'E_STOP' ? 'estop' : ''));
+        const modePipeTxt = st.mode === 'sim' ? 'SIM · OH+FPV' : 'LIVE';
         _v2UpdateHeader(
-          `${st.mode.toUpperCase()} · ${odGear} · ${odDirection.toUpperCase()}`,
+          `${modePipeTxt} · ${odGear} · ${odDirection.toUpperCase()}`,
           isRevGear,
           st.running ? `${st.control_fps} Hz` : '',
           st.running && st.fsm_state === 'DRIVING',
           st.fsm_state || 'IDLE',
           hdrStatusCls,
         );
+
+        // Sync Overhead Drive Simulator Scenario dropdown & compact Ground-Truth pill
+        const odScSel = document.getElementById('odScenarioSel');
+        const odScPill = document.getElementById('odScenarioGtPill');
+        if (odScSel) {
+          if (st.scenario_id && document.activeElement !== odScSel) {
+            odScSel.value = st.scenario_id;
+          }
+          odScSel.disabled = (st.fsm_state === 'DRIVING' || st.fsm_state === 'SAFETY_PAUSE');
+        }
+        _v2FormatGtPill(odScPill, st.scenario_id, st.scenario_metrics);
 
         const hint = document.getElementById('odStageHint');
         if (hint) {

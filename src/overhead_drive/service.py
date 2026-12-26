@@ -83,6 +83,13 @@ TELEMETRY_CSV_HEADER = [
     "wheelbase_px",
     "frame_age_ms",
     "gear",
+    "sim_pipeline",
+    "scenario_id",
+    "collision_count",
+    "nearest_ped_px",
+    "nearest_obs_px",
+    "lead_gap_px",
+    "in_parking_bay",
 ]
 
 
@@ -528,6 +535,45 @@ class OverheadDriveService:
                 round(self._cfg.wheelbase_px, 2),
                 frame_age_ms,
                 self._cfg.gear,
+                "overhead_fpv" if self._mode == "sim" else "live",
+                self._cfg.scenario_id if self._mode == "sim" else "clean",
+                (
+                    self._sim.scenario_engine.last_metrics.collision_count
+                    if (self._mode == "sim" and self._sim is not None)
+                    else 0
+                ),
+                (
+                    round(self._sim.scenario_engine.last_metrics.nearest_pedestrian_dist_px, 1)
+                    if (
+                        self._mode == "sim"
+                        and self._sim is not None
+                        and self._sim.scenario_engine.last_metrics.nearest_pedestrian_dist_px is not None
+                    )
+                    else ""
+                ),
+                (
+                    round(self._sim.scenario_engine.last_metrics.nearest_obstacle_dist_px, 1)
+                    if (
+                        self._mode == "sim"
+                        and self._sim is not None
+                        and self._sim.scenario_engine.last_metrics.nearest_obstacle_dist_px is not None
+                    )
+                    else ""
+                ),
+                (
+                    round(self._sim.scenario_engine.last_metrics.lead_vehicle_gap_px, 1)
+                    if (
+                        self._mode == "sim"
+                        and self._sim is not None
+                        and self._sim.scenario_engine.last_metrics.lead_vehicle_gap_px is not None
+                    )
+                    else ""
+                ),
+                (
+                    int(self._sim.scenario_engine.last_metrics.in_parking_bay)
+                    if (self._mode == "sim" and self._sim is not None)
+                    else 0
+                ),
             ])
         except Exception:
             pass
@@ -660,6 +706,7 @@ class OverheadDriveService:
                     lighting_perturb=self._cfg.sim_lighting_perturb,
                     direction=self._cfg.direction,
                     gear="D",
+                    scenario_id=self._cfg.scenario_id,
                 )
                 # Apply strict simulator-mode geometry & tuning defaults (never leaked to live mode)
                 prof = self._profile_defaults("sim", "D")
@@ -921,9 +968,20 @@ class OverheadDriveService:
             gear_snap = self._cfg.gear
             elapsed_snap = self._elapsed_s
             export_dir = self._last_export_dir
+            sc_snap = (
+                self._sim.scenario_engine.last_metrics.to_summary_dict()
+                if (self._mode == "sim" and self._sim is not None)
+                else None
+            )
 
         # Flush and close passive FPV recorder FIRST outside lock
         self._fpv_recorder.stop_and_flush(timeout_s=2.0)
+
+        sim_pipe_snap = "overhead_fpv" if mode_snap == "sim" else "live"
+        sc_id_snap = sc_snap["scenario_id"] if sc_snap else "clean"
+        sc_hits = int(sc_snap["collision_count"]) if sc_snap else 0
+        sc_by_kind = sc_snap["collisions_by_kind"] if sc_snap else {"pedestrian": 0, "obstacle": 0, "lead_vehicle": 0}
+        sc_in_bay = bool(sc_snap["in_parking_bay"]) if sc_snap else False
 
         summary_payload = {
             "source": f"overhead_drive:{mode_snap}",
@@ -931,6 +989,11 @@ class OverheadDriveService:
             "race_mode": "overhead_drive",
             "direction": dir_snap,
             "gear": gear_snap,
+            "sim_pipeline": sim_pipe_snap,
+            "scenario_id": sc_id_snap,
+            "collision_count": sc_hits,
+            "collisions_by_kind": sc_by_kind,
+            "in_parking_bay": sc_in_bay,
             "race_elapsed_s": elapsed_snap,
             "winner": "Car A" if laps > 0 else None,
             "win_gap_s": None,
@@ -945,6 +1008,10 @@ class OverheadDriveService:
                     "finished": True,
                     "finish_time_s": elapsed_snap,
                     "gear": gear_snap,
+                    "sim_pipeline": sim_pipe_snap,
+                    "scenario_id": sc_id_snap,
+                    "collision_count": sc_hits,
+                    "in_parking_bay": sc_in_bay,
                 }
             },
         }
@@ -1073,10 +1140,27 @@ class OverheadDriveService:
             old_fpv_enabled = bool(self._cfg.fpv_stream_enabled)
             old_dir = self._cfg.direction
             old_gear = self._cfg.gear
+            old_scenario = self._cfg.scenario_id
 
             req_gear_raw = updates.get("gear")
             req_gear = ("R" if str(req_gear_raw).upper() == "R" else "D") if req_gear_raw is not None else old_gear
             gear_changed = req_gear != old_gear
+
+            req_sc_raw = updates.get("scenario_id")
+            if req_sc_raw is not None:
+                from src.sim_scenarios.types import normalize_scenario_id
+                norm_sc = normalize_scenario_id(str(req_sc_raw))
+                if norm_sc is None:
+                    self._last_config_rejected = True
+                    self._last_message = f"Invalid scenario_id: {req_sc_raw}"
+                    return self._cfg.to_dict()
+                if norm_sc != old_scenario and self._ctrl.fsm_state in ("DRIVING", "SAFETY_PAUSE"):
+                    self._last_config_rejected = True
+                    self._last_message = "Change scenario only while stopped (IDLE/E-STOP)"
+                    return self._cfg.to_dict()
+                updates = dict(updates)
+                updates["scenario_id"] = norm_sc
+            scenario_changed = (updates.get("scenario_id", old_scenario) != old_scenario)
 
             merged = self._cfg.to_dict()
             if gear_changed:
@@ -1121,8 +1205,12 @@ class OverheadDriveService:
             if self._mode == "sim" and self._sim is not None:
                 self._sim.latency_ms = self._cfg.sim_latency_ms
                 self._sim.lighting_perturb = self._cfg.sim_lighting_perturb
-                if (requested_dir != old_dir or gear_changed) and self._ctrl.fsm_state in ("IDLE", "E_STOP"):
-                    self._last_world_state = self._sim.reset(direction=self._cfg.direction, gear=self._cfg.gear)
+                if (requested_dir != old_dir or gear_changed or scenario_changed) and self._ctrl.fsm_state in ("IDLE", "E_STOP"):
+                    self._last_world_state = self._sim.reset(
+                        direction=self._cfg.direction,
+                        gear=self._cfg.gear,
+                        scenario_id=self._cfg.scenario_id,
+                    )
                     self._publish_sim_fpv_pip(self._sim.render_fpv(), force=True)
             elif self._mode == "live":
                 self._push_live_overlay(self._last_output, force=True)
@@ -1214,6 +1302,7 @@ class OverheadDriveService:
                             self._sim.latency_ms,
                             gear=self._cfg.gear,
                         )
+                        ov_frame = self._sim.render_scenario_overhead_overlay(ov_frame)
                         self._publish_sim_jpeg(ov_frame)
                         if self._run_recorder.active and self._sim.last_raw_frame is not None:
                             self._run_recorder.enqueue_frames(self._sim.last_raw_frame, ov_frame)
@@ -1359,6 +1448,13 @@ class OverheadDriveService:
                 fpv_status=self._fpv_recorder.status_note if self._cfg.record_fpv_video else "OFF",
                 export_ready=self._export_ready,
                 last_export_id=self._last_export_id,
+                sim_pipeline="overhead_fpv" if self._mode == "sim" else "live",
+                scenario_id=self._cfg.scenario_id if self._mode == "sim" else "clean",
+                scenario_metrics=(
+                    self._sim.scenario_engine.last_metrics.to_summary_dict()
+                    if (self._mode == "sim" and self._sim is not None)
+                    else None
+                ),
                 last_message=self._last_message,
                 config=self._cfg.to_dict(),
             )

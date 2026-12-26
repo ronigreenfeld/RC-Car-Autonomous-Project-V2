@@ -2239,7 +2239,7 @@ class TestOverheadAutonomousDriving(unittest.TestCase):
 
                     trows = list(csv.reader(io.StringIO(zf.read("telemetry.csv").decode("utf-8"))))
                     self.assertEqual(trows[0], TELEMETRY_CSV_HEADER)
-                    self.assertEqual(trows[0][-1], "gear")
+                    self.assertEqual(trows[0][18], "gear")
                     self.assertGreaterEqual(len(trows), 3)
                     spd_idx = trows[0].index("speed_pct")
                     gear_idx = trows[0].index("gear")

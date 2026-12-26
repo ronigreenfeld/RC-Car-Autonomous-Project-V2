@@ -191,6 +191,84 @@ def _open_usb_camera(index: int, width: int, height: int) -> Optional[Any]:
     return LatestFrameCamera(cap, first_frame=test_frame)
 
 
+def _draw_checkered_finish_line(
+    img: np.ndarray,
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+    label: str = "FINISH",
+    rows: int = 2,
+    cell_px: float = 6.0,
+    accent_bgr: tuple[int, int, int] = (210, 224, 240),
+) -> None:
+    """Draw a crisp 2-row black-and-white checkered racing finish grid on an overlay image."""
+    x1, y1 = float(p1[0]), float(p1[1])
+    x2, y2 = float(p2[0]), float(p2[1])
+    dx, dy = x2 - x1, y2 - y1
+    seg_len = math.hypot(dx, dy)
+    if seg_len < 6.0:
+        return
+    ux, uy = dx / seg_len, dy / seg_len
+    nx, ny = -uy, ux  # perpendicular to the finish line (along track direction)
+
+    n_cols = max(4, int(round(seg_len / cell_px)))
+    step_u = seg_len / float(n_cols)
+    thick = rows * cell_px
+    half_t = 0.5 * thick
+
+    # Crisp outer dark + white border around the checkered strip
+    corners_outer = np.array(
+        [
+            [x1 - nx * (half_t + 1.5), y1 - ny * (half_t + 1.5)],
+            [x2 - nx * (half_t + 1.5), y2 - ny * (half_t + 1.5)],
+            [x2 + nx * (half_t + 1.5), y2 + ny * (half_t + 1.5)],
+            [x1 + nx * (half_t + 1.5), y1 + ny * (half_t + 1.5)],
+        ],
+        dtype=np.int32,
+    )
+    cv2.fillConvexPoly(img, corners_outer, (18, 22, 30), cv2.LINE_AA)
+
+    for r in range(rows):
+        n0 = -half_t + r * cell_px
+        n1 = n0 + cell_px
+        for c in range(n_cols):
+            u0 = c * step_u
+            u1 = (c + 1) * step_u
+            quad = np.array(
+                [
+                    [x1 + ux * u0 + nx * n0, y1 + uy * u0 + ny * n0],
+                    [x1 + ux * u1 + nx * n0, y1 + uy * u1 + ny * n0],
+                    [x1 + ux * u1 + nx * n1, y1 + uy * u1 + ny * n1],
+                    [x1 + ux * u0 + nx * n1, y1 + uy * u0 + ny * n1],
+                ],
+                dtype=np.int32,
+            )
+            col = (245, 248, 252) if (r + c) % 2 == 0 else (18, 22, 28)
+            cv2.fillConvexPoly(img, quad, col, cv2.LINE_AA)
+
+    cv2.polylines(img, [corners_outer], True, accent_bgr, 1, cv2.LINE_AA)
+
+    if label:
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        scale = 0.38
+        (tw, th), _ = cv2.getTextSize(label, font, scale, 1)
+        pad_x, pad_y = 5, 3
+        pill_w = tw + 2 * pad_x
+        pill_h = th + 2 * pad_y
+        # Offset pill cleanly outside the checkered strip along its normal at any angle
+        clear_dist = half_t + 6.0 + abs(nx) * (0.5 * pill_w) + abs(ny) * (0.5 * pill_h)
+        cx_lbl = 0.5 * (x1 + x2) + nx * clear_dist
+        cy_lbl = 0.5 * (y1 + y2) + ny * clear_dist
+        px1 = int(round(cx_lbl - 0.5 * pill_w))
+        py1 = int(round(cy_lbl - 0.5 * pill_h))
+        px1 = max(4, min(img.shape[1] - pill_w - 4, px1))
+        py1 = max(30, min(img.shape[0] - pill_h - 4, py1))
+        px2 = px1 + pill_w
+        py2 = py1 + pill_h
+        cv2.rectangle(img, (px1, py1), (px2, py2), (14, 18, 26), -1)
+        cv2.rectangle(img, (px1, py1), (px2, py2), accent_bgr, 1, cv2.LINE_AA)
+        cv2.putText(img, label, (px1 + pad_x, py2 - pad_y), font, scale, (242, 247, 255), 1, cv2.LINE_AA)
+
+
 def _render_referee_overlay(
     frame_bgr: np.ndarray,
     view_mode: str,
@@ -302,26 +380,12 @@ def _render_referee_overlay(
             cv2.LINE_AA,
         )
 
-    # Unified Start/Finish line (prominent magenta/white double-line + START/FINISH tag)
+    # Unified Start/Finish line (crisp 2-row black-and-white checkered racing grid)
     show_shared_finish = shared_finish is not None and not (
         cfg.race_mode == "pursuit" and engine.race_state == "RACING"
     )
     if show_shared_finish and shared_finish is not None:
-        p1 = (int(round(shared_finish.p1[0])), int(round(shared_finish.p1[1])))
-        p2 = (int(round(shared_finish.p2[0])), int(round(shared_finish.p2[1])))
-        cv2.line(out, p1, p2, (255, 255, 255), 5, cv2.LINE_AA)
-        cv2.line(out, p1, p2, (255, 60, 220), 2, cv2.LINE_AA)
-        mid = ((p1[0] + p2[0]) // 2, (p1[1] + p2[1]) // 2)
-        cv2.putText(
-            out,
-            "START/FINISH",
-            (mid[0] + 6, mid[1] - 6),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.48,
-            (255, 195, 255),
-            2,
-            cv2.LINE_AA,
-        )
+        _draw_checkered_finish_line(out, shared_finish.p1, shared_finish.p2, label="FINISH")
 
     # Per-car personal finish lines + footprints + labels
     for cid, tel in telemetry.items():
@@ -331,9 +395,16 @@ def _render_referee_overlay(
         color = prof.display_bgr if prof is not None else (0, 220, 255)
 
         if cfg.race_mode == "pursuit" and tel.personal_line is not None:
-            p1 = (int(round(tel.personal_line[0][0])), int(round(tel.personal_line[0][1])))
-            p2 = (int(round(tel.personal_line[1][0])), int(round(tel.personal_line[1][1])))
-            cv2.line(out, p1, p2, color, 3, cv2.LINE_AA)
+            p1 = (float(tel.personal_line[0][0]), float(tel.personal_line[0][1]))
+            p2 = (float(tel.personal_line[1][0]), float(tel.personal_line[1][1]))
+            short_id = cid.split()[-1] if cid else ""
+            _draw_checkered_finish_line(
+                out,
+                p1,
+                p2,
+                label=f"FINISH {short_id}".strip(),
+                accent_bgr=color,
+            )
 
         det = detections.get(cid)
         if det is not None and not det.lost:

@@ -23,15 +23,16 @@
       </span>
     </div>
     <nav class="v2-nav-tabs" aria-label="Workspace Tabs">
-      <button class="v2-tab-btn active" onclick="showTab('live', this)">Live Control</button>
-      <button class="v2-tab-btn" onclick="showTab('referee', this)">Overhead Referee</button>
-      <button class="v2-tab-btn" onclick="showTab('overhead-drive', this)">Overhead Drive</button>
+      <button id="navTabLive" class="v2-tab-btn active" onclick="showTab('live', this)">🎥 FPV Drive</button>
+      <button id="navTabOd" class="v2-tab-btn" onclick="showTab('overhead-drive', this)">🧭 Overhead Drive</button>
+      <button id="navTabRef" class="v2-tab-btn" onclick="showTab('referee', this)" title="Overhead Referee — Smart Referee">🏁 Smart Referee</button>
     </nav>
     <div class="header-right">
       <div id="fpsBadge" class="fps-badge tabular">-- FPS</div>
       <button id="btnMute" class="icon-btn" onclick="toggleMute()" title="Toggle Sound (M)">
         <span id="muteIcon">🔊</span><span id="muteText">Sound</span>
       </button>
+      <button id="btnQuickGuide" class="icon-btn help-btn" onclick="v2ToggleHelpModal(true)" title="Quick Guide">?</button>
       <div id="statusBadge" class="status-pill">STANDBY</div>
     </div>
   </header>
@@ -374,307 +375,549 @@
     </aside>
   </main>
 
-  <section id="tab-referee" class="v2-panel hidden">
-    <div class="ref-grid">
-      <div class="ref-stage" id="refStage" onclick="onRefCanvasClick(event)" onmousedown="onRefMouseDown(event)" onmousemove="onRefMouseMove(event)" onmouseup="onRefMouseUp()" onmouseleave="onRefMouseUp()">
-        <div id="refOfflineOverlay" class="ref-offline">
-          <strong>Overhead Smart Referee — Offline</strong>
-          <span>Select Synthetic Sim, USB Webcam, or click ⬆ Video to begin</span>
+  <!-- ==================== OVERHEAD DRIVE (PIT-WALL 2-COLUMN) ==================== -->
+  <main id="tab-overhead-drive" class="v2-workspace hidden">
+    <section class="left-col">
+      <!-- 1. Overhead Diagnostic Video Stage + Collapsible FPV PiP -->
+      <div id="odStage" class="viewport-frame">
+        <div id="odSafetyBanner" class="od-safety-banner"></div>
+        <div id="odOfflineOverlay" class="standby-overlay">
+          <div class="standby-scanline"></div>
+          <div class="standby-title">OVERHEAD STANDBY</div>
+          <div class="standby-sub">Select Simulator or Live Overhead, then press START or ENTER</div>
         </div>
-        <img id="refVideo" alt="" />
-        <div class="ref-hint">
-          <span id="refToolHint">Mode: Passive Monitor (Click Start to begin)</span>
-          <span id="refPerfMeta">OFFLINE</span>
-        </div>
-      </div>
-
-      <div class="ref-side">
-        <div class="ref-subtabs">
-          <button id="btnRefSubRace" class="ref-subbtn active" onclick="showRefSubtab('race', this)">Race &amp; Scoreboard</button>
-          <button id="btnRefSubCal" class="ref-subbtn" onclick="showRefSubtab('cal', this)">Calibration &amp; Config</button>
-        </div>
-
-        <div id="ref-sub-race" class="ref-subpanel active">
-          <div class="ref-row">
-            <select id="refSource" class="ref-select" onchange="refOnSourceChange()">
-              <option value="synthetic">Synthetic Overhead Sim</option>
-              <option value="usb:0">USB Webcam 0</option>
-              <option value="usb:1">USB Webcam 1</option>
-            </select>
-            <button class="ref-btn primary" style="flex:0 0 auto;" onclick="refStartWorker()">Start</button>
-            <button class="ref-btn danger" style="flex:0 0 auto;" onclick="refStopWorker()">Stop</button>
-            <button class="ref-btn" style="flex:0 0 auto;" onclick="document.getElementById('refVideoUploadInput').click()" title="Upload overhead video (starts PAUSED on Frame 0)">⬆ Video</button>
-            <input id="refVideoUploadInput" type="file" accept=".mp4,.avi,.mov,.mkv,video/*" style="display:none;" onchange="refUploadVideo(this)" />
-          </div>
-
-          <div class="ref-row">
-            <select id="refParticipantMode" class="ref-select" onchange="refApplyConfig()">
-              <option value="head_to_head">H2H (2 Cars)</option>
-              <option value="solo">Solo (1 Car)</option>
-            </select>
-            <select id="refRaceMode" class="ref-select" onchange="refApplyConfig()">
-              <option value="shared">Shared Line</option>
-              <option value="pursuit">Pursuit</option>
-            </select>
-            <select id="refWinRule" class="ref-select" onchange="refApplyConfig()">
-              <option value="laps:3">3 Laps</option>
-              <option value="laps:5">5 Laps</option>
-              <option value="timed:60">60s Timed</option>
-            </select>
-          </div>
-
-          <div class="ref-row">
-            <button class="ref-btn accent" onclick="refStartRace()">Start Race</button>
-            <button class="ref-btn" onclick="refPost('/api/referee/race/reset', {})">Reset</button>
-            <label style="flex:0 0 auto; display:flex; align-items:center; gap:4px; font-size:0.73rem; color:var(--muted); cursor:pointer;">
-              <input id="chkRecordRace" type="checkbox" checked onchange="refApplyConfig()" />
-              Rec MP4
-            </label>
-          </div>
-
-          <div id="refVideoCtrls" style="display:none; flex-direction:column; gap:4px; background:#101622; border:1px solid var(--border); border-radius:6px; padding:5px 7px;">
-            <div class="ref-row">
-              <button id="btnRefPause" class="ref-btn" onclick="refPost('/api/referee/video_control', {command:'toggle_pause'})">▶ Play</button>
-              <button class="ref-btn" style="flex:0 0 auto;" onclick="refPost('/api/referee/video_control', {command:'restart'})">⏮ 0s</button>
-              <span id="refVideoFrameLbl" style="flex:0 0 auto; font-size:0.71rem; color:var(--muted); font-variant-numeric:tabular-nums;">0/0</span>
-            </div>
-            <input id="refVideoSeek" type="range" min="0" max="1" value="0" style="width:100%; accent-color:var(--primary);" oninput="refOnVideoSeekInput(this.value)" onchange="refOnVideoSeekCommit(this.value)" />
-          </div>
-
-          <div id="refWinnerBanner" class="ref-winner"></div>
-          <div id="refScoreboard" style="display:flex; flex-direction:column; gap:6px;">
-            <div class="ref-car-card"><div class="ref-car-title">Waiting for Referee...</div><div class="ref-car-meta">IDLE</div></div>
-          </div>
-          <div id="refExportBadge" style="display:none; align-items:center; justify-content:space-between; gap:6px; background:rgba(16,185,129,0.12); border:1px solid var(--accent); border-radius:6px; padding:5px 7px; font-size:0.71rem; color:var(--accent);"></div>
-          <div id="refStatusMsg" style="font-size:0.73rem; color:#cbd5e1; background:#101622; border:1px solid var(--border); border-radius:6px; padding:4px 7px; min-height:24px;"></div>
-        </div>
-
-        <div id="ref-sub-cal" class="ref-subpanel">
-          <div id="refReadinessBar" style="display:flex; flex-wrap:wrap; gap:4px; font-size:0.69rem; color:var(--muted);">
-            <span id="rdBg">● BG</span><span id="rd4c">● 4C</span><span id="rdMask">● Mask</span><span id="rdCl">● CL</span><span id="rdSec">● S1-3</span><span id="rdCol">● Col</span>
-          </div>
-          <div id="refCalFeedback" class="ref-cal-feedback">Calibration ready</div>
-          <div class="ref-row">
-            <button class="ref-btn" onclick="refPost('/api/referee/capture_bg', {})">1. BG</button>
-            <button id="btnAutoCorners" class="ref-btn" onclick="refRunAuto('corners')">Auto 4C</button>
-            <button id="toolCorners" class="ref-btn" onclick="setRefTool('corners')">2. 4C</button>
-          </div>
-          <div class="ref-row">
-            <button id="btnAutoMask" class="ref-btn" onclick="refRunAuto('mask')">Auto Mask</button>
-            <button id="toolWand" class="ref-btn" onclick="setRefTool('wand')">3. Wand</button>
-            <button id="toolErase" class="ref-btn" onclick="setRefTool('erase')">🧹</button>
-            <button id="toolPaint" class="ref-btn" onclick="setRefTool('paint')">🖌</button>
-          </div>
-          <div class="ref-row">
-            <button id="toolFinish" class="ref-btn" onclick="setRefTool('finish')">4a. Finish</button>
-            <button id="toolSectors" class="ref-btn" onclick="setRefTool('sectors')">4b. S1-3</button>
-            <button id="toolSampleA" class="ref-btn" onclick="setRefTool('sampleA')">5a. A</button>
-            <button id="toolSampleB" class="ref-btn" onclick="setRefTool('sampleB')">5b. B</button>
-          </div>
-          <div class="ref-row">
-            <select id="refClearStepSel" class="ref-select">
-              <option value="corners">Clear: 4 Corners</option>
-              <option value="mask">Clear: Track Mask</option>
-              <option value="sectors">Clear: Sectors</option>
-              <option value="shared_line">Clear: Finish Line</option>
-              <option value="colors">Clear: Car Colors</option>
-            </select>
-            <button class="ref-btn danger" style="flex:0 0 auto;" onclick="refClearStep()">Clear</button>
-          </div>
-
-          <label style="display:flex; align-items:center; gap:6px; font-size:0.73rem; color:var(--muted); cursor:pointer;">
-            <input id="chkFgOnly" type="checkbox" onchange="refApplyConfig()" />
-            FG-Only Mode (no roof stickers)
-          </label>
-
-          <div class="ref-slider-row">
-            <span>Off-Track Threshold</span><strong id="valOffThresh">80%</strong>
-            <input id="slOffThresh" type="range" min="40" max="95" step="5" value="80" oninput="refApplyConfig()" />
-          </div>
-          <div class="ref-slider-row">
-            <span>Parallax Margin</span><strong id="valParallax">10 px</strong>
-            <input id="slParallax" type="range" min="0" max="25" step="1" value="10" oninput="refApplyConfig()" />
-          </div>
-          <div class="ref-slider-row">
-            <span>Debounce Frames</span><strong id="valDebounce">3</strong>
-            <input id="slDebounce" type="range" min="1" max="8" step="1" value="3" oninput="refApplyConfig()" />
-          </div>
-          <div class="ref-slider-row">
-            <span>Sticker Hue Tolerance</span><strong id="valHueTol">14</strong>
-            <input id="slHueTol" type="range" min="6" max="30" step="1" value="14" oninput="refApplyConfig()" />
-          </div>
-
-          <div class="ref-row">
-            <input id="refProfileName" class="ref-input" type="text" placeholder="profile_name" value="lab_track" />
-            <button class="ref-btn primary" onclick="refSaveProfile()">Save</button>
-          </div>
-          <div class="ref-row">
-            <select id="refProfileList" class="ref-select"></select>
-            <button class="ref-btn" onclick="refLoadProfile()">Load</button>
-          </div>
-        </div>
-      </div>
-    </div>
-  </section>
-
-  <section id="tab-overhead-drive" class="v2-panel hidden">
-    <div class="od-top-grid">
-      <div class="od-stage" id="odStage">
-        <div id="odOfflineOverlay" class="ref-offline">
-          <strong>Overhead Drive — Offline</strong>
-          <span>Click Simulator or Live Overhead to connect</span>
-        </div>
-        <img id="odVideo" class="od-main-img" alt="" />
+        <img id="odVideo" class="v2-stage-img" alt="Overhead Drive Stream" />
         <div id="odPipBox" class="od-pip">
           <div class="od-pip-hdr">
             <span>FPV</span>
             <button id="odPipToggle" class="od-pip-btn" onclick="odTogglePip()" title="Minimize / Show FPV PiP">—</button>
           </div>
-          <img id="odFpvPipImg" alt="FPV Preview" />
+          <div id="odPipStandby" class="od-pip-standby show">
+            <span>FPV STANDBY</span>
+          </div>
+          <img id="odFpvPipImg" alt="FPV Preview" style="display:none;" />
         </div>
-        <div class="ref-hint">
-          <span id="odStageHint">Mode: IDLE — Verify CW/CCW arrows, press Enter to Start</span>
+        <div class="v2-stage-footer">
+          <span id="odStageHint">Ready — verify direction arrows, then press START or Enter</span>
           <span id="odPerfMeta">OFFLINE</span>
         </div>
       </div>
 
-      <div class="od-side">
-        <div class="ref-row">
-          <button id="odBtnModeSim" class="ref-btn mode-applied" onclick="odSwitchMode('sim')">Simulator</button>
-          <button id="odBtnModeLive" class="ref-btn" onclick="odSwitchMode('live')">Live Overhead</button>
-          <button id="odBtnSpeedMult" class="ref-btn" style="flex:0 0 auto;" onclick="odToggleSimSpeed()" title="Toggle 1x / 2x Simulator playback (Key X)">[X] 1x</button>
+      <!-- 2. Slim 4px Progress Row -->
+      <div class="progress-row">
+        <div class="progress-track">
+          <div id="odProgFill" class="progress-fill"></div>
+        </div>
+        <span id="odProgText" class="progress-text tabular">0.0s · 0.0 LPM</span>
+      </div>
+
+      <!-- 3. GT Cockpit Telemetry Strip (5 horizontal cards — 108px) -->
+      <div class="cockpit-strip">
+        <!-- Card 1: Flat-Bottom GT Steering Wheel SVG -->
+        <div class="cockpit-card wheel-card">
+          <svg id="odSteerWheelG" class="wheel-svg" viewBox="0 0 120 120" preserveAspectRatio="xMidYMid meet" aria-label="Overhead Steering">
+            <path d="M 32 100 A 48 48 0 1 1 88 100 L 78 104 L 42 104 Z"
+                  fill="none" stroke="url(#carbonRim)" stroke-width="11.5" stroke-linejoin="round" stroke-linecap="round" />
+            <path d="M 35 95 A 42.5 42.5 0 1 1 85 95 L 77 98.5 L 43 98.5 Z"
+                  fill="none" stroke="rgba(255,255,255,0.14)" stroke-width="1.2" stroke-linejoin="round" />
+            <path d="M 18 57 L 45 55 L 47 67 L 20 67 Z" fill="url(#alloySpoke)" stroke="rgba(255,255,255,0.14)" stroke-width="0.8" />
+            <path d="M 102 57 L 75 55 L 73 67 L 100 67 Z" fill="url(#alloySpoke)" stroke="rgba(255,255,255,0.14)" stroke-width="0.8" />
+            <path d="M 52 72 L 68 72 L 66 101 L 54 101 Z" fill="url(#alloySpoke)" stroke="rgba(255,255,255,0.14)" stroke-width="0.8" />
+            <rect x="57" y="79" width="6" height="14" rx="2" fill="#0a0d12" />
+            <rect x="56.5" y="6.2" width="7" height="11.5" rx="1.5" fill="#00d4ff" />
+            <circle cx="60" cy="60" r="15.5" fill="#141a24" stroke="rgba(255,255,255,0.22)" stroke-width="1.4" />
+            <circle cx="60" cy="60" r="10.5" fill="#0b0f16" stroke="rgba(0,212,255,0.45)" stroke-width="1" />
+            <circle cx="60" cy="60" r="3" fill="#00d4ff" />
+          </svg>
+          <div id="odWheelVal" class="wheel-readout tabular">50%</div>
         </div>
 
-        <div id="odCamRow" class="ref-row" style="display:none;">
-          <select id="odCamSel" class="ref-select" onchange="odSwitchLiveCamera(this.value)" title="Select external USB overhead camera"></select>
+        <!-- Card 2: LAPS -->
+        <div class="cockpit-card stat-card">
+          <span class="stat-label">LAPS</span>
+          <span id="odLapsVal" class="stat-val tabular">0</span>
         </div>
 
-        <div class="ref-row" style="background:#101622; border:1px solid var(--border); border-radius:6px; padding:4px 7px; font-size:0.71rem;">
-          <span id="odCalPill" style="color:var(--muted);">● Cal: Checking...</span>
-          <button class="ref-btn" style="flex:0 0 auto; padding:2px 7px; font-size:0.69rem;" onclick="odJumpToCalibration()">Calibration →</button>
+        <!-- Card 3: OFF-TRACK -->
+        <div class="cockpit-card stat-card">
+          <span class="stat-label">OFF-TRACK</span>
+          <span id="odOffVal" class="stat-val tabular" style="color: var(--green);">0</span>
         </div>
 
-        <div class="od-dir-gear-row">
-          <div class="od-dir-col">
-            <div class="ref-row">
-              <button id="odBtnCw" class="ref-btn mode-applied" onclick="odSetDirection('cw')">↻ CW</button>
-              <button id="odBtnCcw" class="ref-btn" onclick="odSetDirection('ccw')">↺ CCW</button>
+        <!-- Card 4: TIME -->
+        <div class="cockpit-card stat-card">
+          <span class="stat-label">TIME</span>
+          <span id="odTimeVal" class="stat-val tabular">0.0s</span>
+        </div>
+
+        <!-- Card 5: 240° GT Speedometer SVG + Corner REV Pill -->
+        <div id="odSpeedCard" class="cockpit-card speed-card">
+          <span id="odRevBadge" class="rev-pill-corner" style="display:none;">REV</span>
+          <svg class="speed-svg" viewBox="0 0 200 158" preserveAspectRatio="xMidYMid meet" aria-label="Overhead Speed">
+            <defs>
+              <linearGradient id="odRevProgGrad" x1="0%" y1="100%" x2="100%" y2="0%">
+                <stop offset="0%" stop-color="#ffb020" />
+                <stop offset="100%" stop-color="#ff2a4b" />
+              </linearGradient>
+            </defs>
+            <path id="odSpdBaseArc" fill="none" stroke="rgba(255,255,255,0.09)" stroke-width="8" stroke-linecap="round" />
+            <path id="odSpdRedlineArc" fill="none" stroke="rgba(255,42,75,0.45)" stroke-width="8" stroke-linecap="round" />
+            <path id="odSpdProgArc" fill="none" stroke="url(#speedProgGrad)" stroke-width="8" stroke-linecap="round" />
+            <g id="odSpdTicks"></g>
+            <g id="odSpeedNeedle" transform="rotate(-120 100 92)">
+              <polygon points="98,92 102,92 100.8,37 99.2,37" fill="#ff2a4b" filter="url(#needleGlow)" />
+              <polygon points="99,92 101,92 100.4,40 99.6,40" fill="#ffffff" opacity="0.72" />
+            </g>
+            <circle cx="100" cy="92" r="9.5" fill="url(#hubMetal)" stroke="rgba(255,255,255,0.22)" stroke-width="1.2" />
+            <text id="odSpeedVal" x="100" y="132" text-anchor="middle" fill="#eef2f7" font-family="'Chakra Petch', sans-serif" font-weight="700" font-size="22">0%</text>
+            <text id="odCapSub" x="100" y="149" text-anchor="middle" fill="#00d4ff" font-family="'JetBrains Mono', monospace" font-weight="600" font-size="11">Cap 56%</text>
+          </svg>
+        </div>
+      </div>
+
+      <!-- 4. Slim 28px Shortcut Bar -->
+      <div class="shortcuts-bar">
+        <div class="shortcuts-list">
+          <span class="kbd-item"><kbd>Enter</kbd> Start</span>
+          <span class="kbd-item"><kbd>SPACE</kbd> E-STOP/Clear</span>
+          <span class="kbd-item"><kbd>R</kbd> Reset</span>
+          <span class="kbd-item"><kbd>ESC</kbd> Finish</span>
+          <span class="kbd-item"><kbd>G</kbd> Gear (D/R)</span>
+          <span class="kbd-item"><kbd>+</kbd>/<kbd>-</kbd> Cap ±1%</span>
+          <span class="kbd-item"><kbd>X</kbd> 1x/2x</span>
+          <span class="kbd-item"><kbd>D</kbd> CW/CCW</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- RIGHT CONSOLE (OVERHEAD DRIVE — SCROLLABLE BODY + STICKY ZIP FOOTER) -->
+    <aside class="right-col">
+      <div class="v2-console-body">
+        <!-- 1. Mode Switcher (Simulator / Live Overhead) -->
+        <div class="seg-control seg-2">
+          <button id="odBtnModeSim" class="seg-btn active mode-applied" onclick="odSwitchMode('sim')">Simulator</button>
+          <button id="odBtnModeLive" class="seg-btn" onclick="odSwitchMode('live')">Live Overhead</button>
+        </div>
+
+        <!-- 2. Context & Calibration Box -->
+        <div class="section-box">
+          <div id="odSimSpeedRow" class="v2-flex-row">
+            <button id="odBtnSpeedMult" class="pill-btn" style="flex:1;" onclick="odToggleSimSpeed()" title="Toggle 1x / 2x Simulator playback (Key X)">
+              <span>[X] Sim Speed</span><span class="val">1x</span>
+            </button>
+          </div>
+
+          <div id="odCamRow" class="v2-flex-row" style="display:none;">
+            <select id="odCamSel" class="v2-select" onchange="odSwitchLiveCamera(this.value)" title="Select external USB overhead camera"></select>
+          </div>
+
+          <div id="odCalBar" class="cal-inline-bar" style="display:none;">
+            <span id="odCalPill" style="color:var(--text-secondary);">● Cal: Checking...</span>
+            <button class="mini-link-btn" onclick="odJumpToCalibration()">Calibrate ↗</button>
+          </div>
+
+          <!-- Direction + Sculpted Vertical Mechanical Gear Shifter -->
+          <div class="od-cockpit-unit">
+            <div class="od-dir-stack">
+              <div class="v2-row-2">
+                <button id="odBtnCw" class="dir-btn mode-applied" onclick="odSetDirection('cw')">↻ CW</button>
+                <button id="odBtnCcw" class="dir-btn" onclick="odSetDirection('ccw')">↺ CCW</button>
+              </div>
+              <div class="fsm-meta-row">
+                <span id="odFsmBadge" class="fsm-chip">READY</span>
+                <span id="odFpvStatus" style="color:var(--text-secondary); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">FPV: Standby</span>
+              </div>
             </div>
-            <div class="ref-row" style="align-items:center; justify-content:space-between;">
-              <span id="odFsmBadge" class="badge" style="flex:0 0 auto; font-size:0.70rem; padding:3px 8px;">IDLE</span>
-              <span style="font-size:0.65rem; color:var(--muted);">Gear: <kbd style="font-size:0.63rem;">G</kbd></span>
+            <div id="odGearShifter" class="od-shifter gear-d" title="Mechanical Gear Shifter (D = Drive, R = Reverse; Key G; shift only while stopped)">
+              <div class="od-shifter-track"></div>
+              <div id="odGearKnob" class="od-shifter-knob"></div>
+              <button id="odBtnGearD" class="od-gear-slot active-d" onclick="odSetGear('D')">D</button>
+              <button id="odBtnGearR" class="od-gear-slot" onclick="odSetGear('R')">R</button>
             </div>
           </div>
-          <div id="odGearShifter" class="od-shifter gear-d" title="Mechanical Gear Shifter (D = Drive, R = Reverse; Key G; shift only while stopped)">
-            <div class="od-shifter-track"></div>
-            <div id="odGearKnob" class="od-shifter-knob"></div>
-            <button id="odBtnGearD" class="od-gear-slot active-d" onclick="odSetGear('D')">D</button>
-            <button id="odBtnGearR" class="od-gear-slot" onclick="odSetGear('R')">R</button>
+
+          <!-- Speed Cap Slider -->
+          <div class="slider-block" title="Max throttle % sent to the car (Keys +/- adjust ±1%)">
+            <div class="slider-head">
+              <span class="lbl">Speed Cap <small style="opacity:0.7;">(±1%: +/-)</small></span>
+              <span id="odValSpeedCap" class="num tabular">56%</span>
+            </div>
+            <input id="odSlSpeedCap" type="range" min="10" max="100" step="1" value="56" oninput="odApplyConfig()" />
+          </div>
+
+          <!-- Pit-Wall Cyan Toggle Pills -->
+          <div class="v2-row-2">
+            <label class="v2-toggle-pill" title="Record overhead + FPV videos for ZIP export">
+              <input id="odChkRecFpv" type="checkbox" checked onchange="odApplyConfig()" />
+              <span>Record</span><span class="switch-track"></span>
+            </label>
+            <label class="v2-toggle-pill" title="Toggle live FPV PiP preview (auto-OFF in Reverse R)">
+              <input id="odChkFpvStream" type="checkbox" checked onchange="odApplyConfig()" />
+              <span>FPV PiP</span><span class="switch-track"></span>
+            </label>
           </div>
         </div>
 
-        <div class="ref-slider-row" title="Max throttle % sent to the car (Keys +/- adjust ±1%)">
-          <span>Speed Cap <small style="opacity:0.72;">(±1%: +/-)</small></span><strong id="odValSpeedCap">56%</strong>
-          <input id="odSlSpeedCap" type="range" min="10" max="100" step="1" value="56" oninput="odApplyConfig()" />
+        <!-- 3. Clear Pit-Wall Action Hierarchy -->
+        <div class="actions-stack">
+          <button id="odBtnStart" class="btn-primary-smart start" onclick="odStartDrive()">
+            <span>▶</span><span>START</span>
+          </button>
+          <div class="v2-row-2">
+            <button id="odBtnReset" class="btn-secondary" onclick="odPost('/api/overhead_drive/reset', {})">↺ Reset</button>
+            <button id="odBtnFinish" class="btn-secondary finish-accent" onclick="odFinishRun()">■ Finish</button>
+          </div>
+          <button id="odBtnEstop" class="btn-estop" onclick="odToggleEstop()">
+            <span>🛑 E-STOP (SPACE)</span>
+          </button>
         </div>
 
-        <div class="ref-row" style="font-size:0.71rem; color:var(--muted); gap:8px;">
-          <label style="display:flex; align-items:center; gap:4px; cursor:pointer; color:var(--text);" title="Record overhead + FPV videos for ZIP export">
-            <input id="odChkRecFpv" type="checkbox" checked onchange="odApplyConfig()" />
-            Record Videos
-          </label>
-          <label style="display:flex; align-items:center; gap:4px; cursor:pointer; color:var(--text);" title="Toggle live FPV RTSP stream/PiP (turn OFF for zero car Wi-Fi RTSP traffic)">
-            <input id="odChkFpvStream" type="checkbox" checked onchange="odApplyConfig()" />
-            FPV Stream
-          </label>
-          <span id="odFpvStatus" style="flex:0 0 auto; font-size:0.66rem; color:var(--muted);">Ready</span>
-        </div>
-
-        <details id="odAdvDetails" class="od-adv">
-          <summary>⚙ Advanced Tuning</summary>
-          <div style="display:flex; flex-direction:column; gap:5px;">
-            <div class="ref-slider-row" title="Farther = smoother on straights, Closer = tighter in hairpins">
-              <span>Lookahead <small style="opacity:0.72;">(far/close)</small></span><strong id="odValLookahead">34 px</strong>
-              <input id="odSlLookahead" type="range" min="18" max="80" step="2" value="34" oninput="odApplyConfig()" />
+        <!-- 4. Collapsible Advanced Tuning Drawer (Closed by Default) -->
+        <details id="odAdvDetails" class="tuning-drawer">
+          <summary>
+            <span>⚙ Advanced Tuning</span>
+            <span class="chev">▾</span>
+          </summary>
+          <div class="drawer-content">
+            <div class="slider-block" title="Farther = smoother on straights, Closer = tighter in hairpins">
+              <div class="slider-head"><span class="lbl">Lookahead</span><span id="odValLookahead" class="num tabular">44 px</span></div>
+              <input id="odSlLookahead" type="range" min="18" max="80" step="2" value="44" oninput="odApplyConfig()" />
             </div>
-            <div class="ref-slider-row" title="Higher = sharper turn response, Lower = calmer steering">
-              <span>Steer Gain <small style="opacity:0.72;">(sharp/calm)</small></span><strong id="odValGain">1.05</strong>
-              <input id="odSlGain" type="range" min="0.50" max="2.20" step="0.05" value="1.05" oninput="odApplyConfig()" />
+            <div class="slider-block" title="Higher = sharper turn response, Lower = calmer steering">
+              <div class="slider-head"><span class="lbl">Steer Gain</span><span id="odValGain" class="num tabular">1.70</span></div>
+              <input id="odSlGain" type="range" min="0.50" max="2.20" step="0.05" value="1.70" oninput="odApplyConfig()" />
             </div>
-            <div id="odLatencyRow" class="ref-slider-row" title="Simulated camera + Wi-Fi command delay (Simulator only)">
-              <span>Sim Latency <small style="opacity:0.72;">(sim only)</small></span><strong id="odValLatency">150 ms</strong>
+            <div id="odLatencyRow" class="slider-block" title="Simulated camera + Wi-Fi command delay (Simulator only)">
+              <div class="slider-head"><span class="lbl">Sim Latency</span><span id="odValLatency" class="num tabular">150 ms</span></div>
               <input id="odSlLatency" type="range" min="0" max="250" step="10" value="150" oninput="odApplyConfig()" />
             </div>
-            <button class="ref-btn" style="padding:3px 7px; font-size:0.69rem;" onclick="odResetDefaults()">↺ Restore Defaults</button>
+            <button class="v2-btn" onclick="odResetDefaults()">↺ Restore Defaults</button>
           </div>
         </details>
 
-        <div id="odStatusMsg" class="ref-cal-feedback" style="margin-top:auto;">Ready — click Simulator or Live Overhead</div>
+        <div id="odStatusMsg" class="v2-status-line" style="display:none;">Ready</div>
+      </div>
+
+      <!-- 5. Sticky Bottom Export Footer -->
+      <div class="v2-sticky-footer">
+        <button id="odBtnDownloadZip" class="btn-export-main" style="width:100%;" disabled onclick="odDownloadZip()">
+          <span>⬇ Download Run (.zip)</span>
+          <span class="export-tag">ZIP</span>
+        </button>
+      </div>
+    </aside>
+  </main>
+
+  <!-- ==================== SMART REFEREE (PIT-WALL 2-COLUMN) ==================== -->
+  <main id="tab-referee" class="v2-workspace hidden">
+    <section class="left-col">
+      <!-- 1. Interactive Calibration / Referee Stage (ALL mouse handlers preserved) -->
+      <div id="refStage" class="viewport-frame" onclick="onRefCanvasClick(event)" onmousedown="onRefMouseDown(event)" onmousemove="onRefMouseMove(event)" onmouseup="onRefMouseUp()" onmouseleave="onRefMouseUp()">
+        <div id="refOfflineOverlay" class="standby-overlay">
+          <div class="standby-scanline"></div>
+          <div class="standby-title">SMART REFEREE STANDBY</div>
+          <div class="standby-sub">Select USB Cam, Simulator, or Video, then click Connect</div>
+        </div>
+        <img id="refVideo" class="v2-stage-img" alt="Overhead Referee Stream" />
+        <div id="refRecBadge" class="vp-rec-badge" style="bottom:32px;">
+          <span class="vp-rec-dot"></span>
+          <span>REC</span>
+        </div>
+        <div class="v2-stage-footer">
+          <span id="refToolHint">Select a source and click Connect to begin</span>
+          <span id="refPerfMeta">OFFLINE</span>
+        </div>
+      </div>
+
+      <!-- 2. Slim 4px Race Progress Row -->
+      <div class="progress-row">
+        <div class="progress-track">
+          <div id="refProgFill" class="progress-fill"></div>
+        </div>
+        <span id="refProgText" class="progress-text tabular">IDLE</span>
+      </div>
+
+      <!-- 3. Dynamic 5-Card GT Cockpit Telemetry Strip (Solo vs H2H) -->
+      <div class="cockpit-strip">
+        <div class="cockpit-card stat-card">
+          <span id="refKpiLbl1" class="stat-label">CAR A</span>
+          <span id="refKpiLapsA" class="stat-val tabular">0</span>
+        </div>
+        <div class="cockpit-card stat-card">
+          <span id="refKpiLbl2" class="stat-label">CAR B</span>
+          <span id="refKpiCarB" class="stat-val tabular">0</span>
+        </div>
+        <div class="cockpit-card stat-card">
+          <span id="refKpiLbl3" class="stat-label">FOULS (A/B)</span>
+          <span id="refKpiFouls" class="stat-val tabular" style="color: var(--green);">0 / 0</span>
+        </div>
+        <div class="cockpit-card stat-card">
+          <span id="refKpiLbl4" class="stat-label">RACE TIME</span>
+          <span id="refKpiTime" class="stat-val tabular">0.0s</span>
+        </div>
+        <div class="cockpit-card stat-card">
+          <span id="refKpiLbl5" class="stat-label">LEADER</span>
+          <span id="refKpiLpm" class="stat-val tabular" style="font-size:18px;">—</span>
+          <span id="refKpiFormat" class="stat-sub tabular">H2H · SHARED</span>
+        </div>
+      </div>
+
+      <!-- 4. Slim 28px Hint Bar -->
+      <div class="shortcuts-bar">
+        <div class="shortcuts-list">
+          <span class="kbd-item"><kbd>Click</kbd> Pick Corners / Wand / Finish Line</span>
+          <span class="kbd-item"><kbd>Drag</kbd> Paint / Erase Track Mask</span>
+          <span class="kbd-item"><kbd>Save</kbd> Store Calibration Profile</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- RIGHT CONSOLE (SMART REFEREE — ZERO CLIPPING + STICKY FOOTER) -->
+    <aside class="right-col">
+      <!-- 1. Subtab Switcher -->
+      <div class="seg-control seg-2">
+        <button id="btnRefSubRace" class="seg-btn active" onclick="showRefSubtab('race', this)">Race &amp; Score</button>
+        <button id="btnRefSubCal" class="seg-btn" onclick="showRefSubtab('cal', this)">Calibration</button>
+      </div>
+
+      <!-- Subpanel A: Race & Scoreboard -->
+      <div id="ref-sub-race" class="ref-subpanel active">
+        <div class="v2-console-body">
+          <!-- Clean 3-Way Source Switcher -->
+          <div class="section-box">
+            <span class="section-label">Video Source</span>
+            <div class="seg-control seg-3">
+              <button id="refSrcBtnUsb" class="seg-btn" onclick="refSelectSourceKind('usb')">USB Cam</button>
+              <button id="refSrcBtnSim" class="seg-btn active" onclick="refSelectSourceKind('synthetic')">Simulator</button>
+              <button id="refSrcBtnVid" class="seg-btn" onclick="refSelectSourceKind('video')">Video</button>
+            </div>
+
+            <!-- USB Camera Dropdown (ONLY visible in USB Cam mode) -->
+            <div id="refUsbCamRow" style="display:none;">
+              <select id="refSource" class="v2-select" onchange="refOnSourceChange()">
+                <option value="synthetic">Synthetic Overhead Sim</option>
+                <option value="usb:0">USB Webcam 0</option>
+                <option value="usb:1">USB Webcam 1</option>
+              </select>
+            </div>
+
+            <!-- Temporary Session Video Upload (ONLY visible in Video mode) -->
+            <div id="refVidUploadRow" style="display:none; flex-direction:column; gap:5px;">
+              <button class="v2-btn primary" style="width:100%;" onclick="document.getElementById('refVideoUploadInput').click()" title="Upload temporary session overhead video (starts paused on Frame 0)">⬆ Upload Session Video (.mp4)</button>
+              <input id="refVideoUploadInput" type="file" accept=".mp4,.avi,.mov,.mkv,video/*" style="display:none;" onchange="refUploadVideo(this)" />
+            </div>
+
+            <!-- Single Clean Connect / Disconnect Button -->
+            <div id="refConnectRow" class="v2-flex-row">
+              <button id="btnRefConnect" class="btn-secondary" style="flex:1;" onclick="refToggleConnect()">Connect Source</button>
+            </div>
+          </div>
+
+          <!-- Video Playback & Seek Controls (ONLY when a session video is loaded) -->
+          <div id="refVideoCtrls" class="ref-video-box">
+            <div class="v2-flex-row">
+              <button id="btnRefPause" class="v2-btn" style="flex:1;" onclick="refPost('/api/referee/video_control', {command:'toggle_pause'})">▶ Play</button>
+              <button class="v2-btn" onclick="refPost('/api/referee/video_control', {command:'restart'})">⏮ 0s</button>
+              <span id="refVideoFrameLbl" class="tabular" style="font-family:'JetBrains Mono',monospace; font-size:10.5px; color:var(--text-secondary);">0/0</span>
+            </div>
+            <input id="refVideoSeek" type="range" min="0" max="1" value="0" oninput="refOnVideoSeekInput(this.value)" onchange="refOnVideoSeekCommit(this.value)" />
+          </div>
+
+          <!-- Race Format & Prominent Start/Stop Race -->
+          <div class="section-box">
+            <span class="section-label">Race Format</span>
+            <div class="v2-row-3">
+              <select id="refParticipantMode" class="v2-select" onchange="refApplyConfig()">
+                <option value="head_to_head">H2H (2)</option>
+                <option value="solo">Solo (1)</option>
+              </select>
+              <select id="refRaceMode" class="v2-select" onchange="refApplyConfig()">
+                <option value="shared">Shared</option>
+                <option value="pursuit">Pursuit</option>
+              </select>
+              <select id="refWinRule" class="v2-select" onchange="refApplyConfig()">
+                <option value="laps:3">3 Laps</option>
+                <option value="laps:5">5 Laps</option>
+                <option value="timed:60">60s</option>
+              </select>
+            </div>
+            <label class="v2-toggle-pill">
+              <input id="chkRecordRace" type="checkbox" checked onchange="refApplyConfig()" />
+              <span>Record Race MP4</span><span class="switch-track"></span>
+            </label>
+          </div>
+
+          <div class="actions-stack">
+            <button id="btnRefStartRace" class="btn-primary-smart start" onclick="refToggleRace()">
+              <span>▶</span><span>START RACE</span>
+            </button>
+            <button class="btn-secondary" style="width:100%;" onclick="refPost('/api/referee/race/reset', {})">↺ Reset Race</button>
+          </div>
+
+          <div id="refWinnerBanner" class="ref-winner"></div>
+          <div id="refScoreboard" style="display:flex; flex-direction:column; gap:6px;">
+            <div class="ref-car-card"><div class="ref-car-title">Waiting for Referee...</div><div class="ref-car-meta">STANDBY</div></div>
+          </div>
+          <div id="refExportBadge" style="display:none;"></div>
+          <div id="refStatusMsg" class="v2-status-line" style="display:none;">Ready</div>
+        </div>
+
+        <!-- Sticky Bottom Export Footer -->
+        <div class="v2-sticky-footer">
+          <button id="btnRefDownloadZipSticky" class="btn-export-main" style="width:100%;" disabled onclick="refDownloadExport()">
+            <span>⬇ Download Race (.zip)</span>
+            <span class="export-tag">ZIP</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Subpanel B: Guided 4-Step Calibration Wizard -->
+      <div id="ref-sub-cal" class="ref-subpanel">
+        <div class="v2-console-body">
+          <div id="refReadinessBar" class="rd-strip">
+            <span id="rdBg" class="rd-chip">1.BG</span>
+            <span id="rd4c" class="rd-chip">2.4C</span>
+            <span id="rdMask" class="rd-chip">3.Mask</span>
+            <span id="rdCl" class="rd-chip">CL</span>
+            <span id="rdSec" class="rd-chip">4.Line</span>
+            <span id="rdCol" class="rd-chip">Cars</span>
+          </div>
+          <div id="refCalFeedback" class="v2-status-line">Follow steps 1–4 below to calibrate the mat</div>
+
+          <!-- Step 1: Background -->
+          <div id="calStep1" class="cal-step-row">
+            <div class="cal-step-hdr"><span>1. Empty Track Background</span><span id="calStep1St">○</span></div>
+            <button class="v2-btn" style="width:100%;" onclick="refPost('/api/referee/capture_bg', {})">Capture Empty Track</button>
+          </div>
+
+          <!-- Step 2: Track Corners -->
+          <div id="calStep2" class="cal-step-row">
+            <div class="cal-step-hdr"><span>2. Track Corners</span><span id="calStep2St">○</span></div>
+            <div class="v2-row-2">
+              <button id="btnAutoCorners" class="v2-btn" onclick="refRunAuto('corners')" title="Detect 4 ArUco corner markers automatically">Auto Detect</button>
+              <button id="toolCorners" class="v2-btn" onclick="setRefTool('corners')" title="Click TL, TR, BR, BL corners manually">Pick 4 Manual</button>
+            </div>
+          </div>
+
+          <!-- Step 3: Road Mask -->
+          <div id="calStep3" class="cal-step-row">
+            <div class="cal-step-hdr"><span>3. Road Mask</span><span id="calStep3St">○</span></div>
+            <div class="v2-row-4">
+              <button id="btnAutoMask" class="v2-btn" onclick="refRunAuto('mask')" title="Auto-detect drivable road loop">Auto</button>
+              <button id="toolWand" class="v2-btn" onclick="setRefTool('wand')" title="Click inside road surface to flood-fill">Wand</button>
+              <button id="toolPaint" class="v2-btn" onclick="setRefTool('paint')" title="Drag to paint missing road area">🖌</button>
+              <button id="toolErase" class="v2-btn" onclick="setRefTool('erase')" title="Drag to erase off-track area">🧹</button>
+            </div>
+          </div>
+
+          <!-- Step 4: Finish Line (+ optional custom sectors) -->
+          <div id="calStep4" class="cal-step-row">
+            <div class="cal-step-hdr"><span>4. Finish Line (Auto-Sectors)</span><span id="calStep4St">○</span></div>
+            <div class="v2-row-2">
+              <button id="toolFinish" class="v2-btn" onclick="setRefTool('finish')" title="Click 2 points across the track to set Finish Line & auto-place S1–S3">Draw Finish Line</button>
+              <button id="toolSectors" class="v2-btn" onclick="setRefTool('sectors')" title="Optional: override auto-placed S1–S3 gates manually">Custom S1–S3</button>
+            </div>
+          </div>
+
+          <!-- Car Detection Mode + Optional Sticker Sampling (auto-hidden in FG-Only) -->
+          <div class="section-box">
+            <label class="v2-toggle-pill" title="Track a single car by motion/foreground without roof color stickers">
+              <input id="chkFgOnly" type="checkbox" onchange="refApplyConfig()" />
+              <span>No Stickers (FG-Only)</span><span class="switch-track"></span>
+            </label>
+            <div id="refStickerRow" class="v2-row-2">
+              <button id="toolSampleA" class="v2-btn" onclick="setRefTool('sampleA')" title="Click on Car A's roof sticker to sample its color">Sample Car A</button>
+              <button id="toolSampleB" class="v2-btn" onclick="setRefTool('sampleB')" title="Click on Car B's roof sticker to sample its color">Sample Car B</button>
+            </div>
+            <div class="v2-flex-row">
+              <select id="refClearStepSel" class="v2-select" style="flex:1;">
+                <option value="corners">Clear: Track Corners</option>
+                <option value="mask">Clear: Road Mask</option>
+                <option value="shared_line">Clear: Finish Line</option>
+                <option value="sectors">Clear: Sectors</option>
+                <option value="colors">Clear: Car Colors</option>
+              </select>
+              <button class="v2-btn danger" onclick="refClearStep()">Clear</button>
+            </div>
+          </div>
+
+          <!-- Collapsible Calibration Thresholds Drawer with Explanatory Tooltips -->
+          <details class="tuning-drawer">
+            <summary>
+              <span>⚙ Thresholds &amp; Tolerance</span>
+              <span class="chev">▾</span>
+            </summary>
+            <div class="drawer-content">
+              <div class="slider-block" title="Percentage of car footprint outside the road border required to count an off-track foul (higher = stricter)">
+                <div class="slider-head"><span class="lbl">Off-Track Threshold</span><span id="valOffThresh" class="num tabular">80%</span></div>
+                <input id="slOffThresh" type="range" min="40" max="95" step="5" value="80" oninput="refApplyConfig()" />
+              </div>
+              <div class="slider-block" title="Extra pixel margin around the road border to compensate for angled overhead camera perspective">
+                <div class="slider-head"><span class="lbl">Parallax Margin</span><span id="valParallax" class="num tabular">10 px</span></div>
+                <input id="slParallax" type="range" min="0" max="25" step="1" value="10" oninput="refApplyConfig()" />
+              </div>
+              <div class="slider-block" title="Consecutive off-track frames required before recording a foul (prevents single-frame glare spikes)">
+                <div class="slider-head"><span class="lbl">Debounce Frames</span><span id="valDebounce" class="num tabular">3</span></div>
+                <input id="slDebounce" type="range" min="1" max="8" step="1" value="3" oninput="refApplyConfig()" />
+              </div>
+              <div id="refHueTolRow" class="slider-block" title="HSV color tolerance around sampled roof stickers (increase slightly under uneven room lighting)">
+                <div class="slider-head"><span class="lbl">Sticker Hue Tolerance</span><span id="valHueTol" class="num tabular">14</span></div>
+                <input id="slHueTol" type="range" min="6" max="30" step="1" value="14" oninput="refApplyConfig()" />
+              </div>
+            </div>
+          </details>
+
+          <div class="section-box">
+            <span class="section-label">Calibration Profile</span>
+            <div class="v2-flex-row">
+              <input id="refProfileName" class="v2-input" style="flex:1;" type="text" placeholder="profile_name" value="lab_track" />
+              <button class="v2-btn primary" onclick="refSaveProfile()">Save</button>
+            </div>
+            <div class="v2-flex-row">
+              <select id="refProfileList" class="v2-select" style="flex:1;"></select>
+              <button class="v2-btn" onclick="refLoadProfile()">Load</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Sticky Bottom Return Button -->
+        <div class="v2-sticky-footer">
+          <button class="btn-secondary" style="width:100%;" onclick="odReturnFromCalibration()">← Return to Overhead Drive</button>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <!-- ==================== QUICK GUIDE (?) MODAL ==================== -->
+  <div id="v2HelpModal" class="v2-modal-backdrop hidden" onclick="if (event.target === this) v2ToggleHelpModal(false)">
+    <div class="v2-modal-card" role="dialog" aria-modal="true" aria-label="Quick Guide">
+      <div class="v2-modal-hdr">
+        <span class="v2-modal-title">Pit-Wall Quick Guide</span>
+        <button class="icon-btn" onclick="v2ToggleHelpModal(false)" title="Close (ESC)">✕</button>
+      </div>
+      <div class="v2-modal-grid">
+        <div class="v2-guide-card">
+          <h4>🎥 FPV Drive</h4>
+          <p>First-person autonomous lane-keeping and manual Wi-Fi control from the car's nose camera, plus realistic multi-surface FPV simulation.</p>
+        </div>
+        <div class="v2-guide-card">
+          <h4>🧭 Overhead Drive</h4>
+          <p>Autonomous forward (D) and reverse (R) track-following guided by the overhead webcam, with mechanical gear shifting, watchdog safety, and closed-loop sim.</p>
+        </div>
+        <div class="v2-guide-card">
+          <h4>🏁 Smart Referee</h4>
+          <p>Passive overhead race officiating for Solo and Head-to-Head runs — lap timing, LPM pace, off-track foul detection, and 4-step mat calibration.</p>
+        </div>
+      </div>
+      <div class="v2-modal-shortcuts">
+        <div style="display:flex; align-items:center; gap:12px;">
+          <span><kbd>SPACE</kbd> Emergency Stop (while driving)</span>
+          <span><kbd>M</kbd> Mute Sound</span>
+        </div>
+        <span style="font-size:10.5px; color:var(--text-muted);">Tab-specific shortcuts are shown in each screen's bottom bar.</span>
       </div>
     </div>
-
-    <div class="od-kpi-row">
-      <div class="gauge-card">
-        <div class="gauge-title">Steering</div>
-        <svg viewBox="0 0 100 100" width="44" height="44" aria-label="Overhead Steering">
-          <g id="odSteerWheelG" class="steer-wheel-g">
-            <circle cx="50" cy="50" r="40" fill="none" stroke="#3b4963" stroke-width="10" />
-            <rect x="46" y="5" width="8" height="10" rx="2" fill="#ef4444" />
-            <line x1="50" y1="50" x2="14" y2="56" stroke="#475569" stroke-width="8" stroke-linecap="round" />
-            <line x1="50" y1="50" x2="86" y2="56" stroke="#475569" stroke-width="8" stroke-linecap="round" />
-            <line x1="50" y1="50" x2="50" y2="88" stroke="#475569" stroke-width="8" stroke-linecap="round" />
-            <circle cx="50" cy="50" r="12" fill="#1e293b" stroke="#3b82f6" stroke-width="2.5" />
-          </g>
-        </svg>
-        <div id="odWheelVal" class="gauge-digital">50%</div>
-      </div>
-
-      <div class="stat"><div class="label">Laps</div><div id="odLapsVal" class="val">0</div></div>
-      <div class="stat"><div class="label">Off-Track</div><div id="odOffVal" class="val">0</div></div>
-      <div class="stat"><div class="label">Time</div><div id="odTimeVal" class="val">0.0s</div></div>
-
-      <div class="gauge-card">
-        <div class="gauge-title">Speed <span id="odRevBadge" class="od-rev-badge" style="display:none;">REV</span></div>
-        <svg viewBox="0 0 120 76" width="76" height="44" aria-label="Overhead Speed">
-          <defs>
-            <linearGradient id="spdGrad" x1="0%" y1="0%" x2="100%" y2="0%">
-              <stop offset="0%" stop-color="#00e676" />
-              <stop offset="60%" stop-color="#ffb020" />
-              <stop offset="100%" stop-color="#ff2a4b" />
-            </linearGradient>
-          </defs>
-          <path d="M 14 66 A 46 46 0 0 1 106 66" fill="none" stroke="#263042" stroke-width="10" stroke-linecap="round" />
-          <path d="M 14 66 A 46 46 0 0 1 106 66" fill="none" stroke="url(#spdGrad)" stroke-width="8" stroke-linecap="round" opacity="0.9" />
-          <g id="odSpeedNeedle" class="speed-needle" style="transform: rotate(-90deg);">
-            <line x1="60" y1="66" x2="60" y2="22" stroke="#f8fafc" stroke-width="3.2" stroke-linecap="round" />
-            <circle cx="60" cy="66" r="6" fill="#3b82f6" stroke="#f8fafc" stroke-width="2" />
-          </g>
-        </svg>
-        <div id="odSpeedVal" class="gauge-digital">0%</div>
-        <div id="odCapSub" class="gauge-sub">Cap 56%</div>
-      </div>
-    </div>
-
-    <div class="controls" style="padding:7px 10px;">
-      <div class="od-actions-row">
-        <button id="odBtnStart" class="btn btn-start" onclick="odStartDrive()">Start</button>
-        <button id="odBtnEstop" class="btn btn-stop" onclick="odToggleEstop()">E-STOP</button>
-        <button id="odBtnReset" class="btn btn-restart" onclick="odPost('/api/overhead_drive/reset', {})">Reset</button>
-        <button id="odBtnFinish" class="btn btn-pause" onclick="odFinishRun()">Finish</button>
-        <button id="odBtnDownloadZip" class="btn btn-snap" disabled onclick="odDownloadZip()">⬇ Download ZIP</button>
-      </div>
-      <div class="hotkey-legend">
-        <span><kbd>Enter</kbd> Start</span>
-        <span><kbd>SPACE</kbd> E-STOP/Clear</span>
-        <span><kbd>R</kbd> Reset</span>
-        <span><kbd>ESC</kbd> Finish</span>
-        <span><kbd>G</kbd> Gear (D/R)</span>
-        <span><kbd>+</kbd>/<kbd>-</kbd> Speed Cap (±1%)</span>
-        <span><kbd>X</kbd> 1x/2x (Sim)</span>
-        <span><kbd>D</kbd> CW/CCW</span>
-      </div>
-    </div>
-  </section>
+  </div>
 
 
   <div id="toast"></div>

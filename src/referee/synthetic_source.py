@@ -77,7 +77,7 @@ class SyntheticOverheadSource:
             ),
             SyntheticCarSpec(
                 car_id="Car B",
-                s_start=0.48,  # Opposite side for Pursuit; moved near 0.94 in Shared
+                s_start=0.42,  # Opposite side for Pursuit (clean margin before S2=0.50); moved near 0.94 in Shared
                 speed_laps_per_s=0.165,
                 body_bgr=(65, 60, 50),
                 sticker_bgr=(40, 235, 50),  # Bright green

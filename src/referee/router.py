@@ -27,6 +27,13 @@ def get_referee_manager() -> RefereeProcessManager:
 
 def shutdown_referee() -> None:
     _manager.shutdown()
+    if UPLOADS_DIR.is_dir():
+        for fp in list(UPLOADS_DIR.iterdir()):
+            if fp.is_file():
+                try:
+                    fp.unlink()
+                except OSError:
+                    pass
 
 
 class SourceRequest(BaseModel):
@@ -154,6 +161,13 @@ async def api_referee_upload_video(file: UploadFile = File(...)) -> dict[str, An
     stem = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(orig_name).stem).strip("._-") or "overhead"
     safe_name = f"{stem}{ext}"
     UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    # Session-only temporary upload: clear previous uploaded files so no persistent history accumulates
+    for old_f in list(UPLOADS_DIR.iterdir()):
+        if old_f.is_file() and old_f.name != safe_name:
+            try:
+                old_f.unlink()
+            except OSError:
+                pass
     dest = UPLOADS_DIR / safe_name
 
     content = await file.read()

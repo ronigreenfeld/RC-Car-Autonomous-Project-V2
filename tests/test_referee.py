@@ -1225,6 +1225,81 @@ class TestOverheadSmartReferee(unittest.TestCase):
         self.assertEqual(len(cl_w), 200)
         self.assertGreater(hw_w, 15.0)
 
+    # ------------------------------------------------------------------
+    # R22: Pursuit Mode Counts Lap 1 for Both Cars Even When Starting Right Before a Sector
+    # ------------------------------------------------------------------
+    def test_r22_pursuit_first_lap_both_cars_and_armed_sector_crossing(self) -> None:
+        # Place Car B intentionally at s_start=0.49 (1% before S2=0.50) so it crosses S2
+        # while the engine is still ARMED waiting for Car A/B initial movement.
+        cars = [
+            SyntheticCarSpec(
+                car_id="Car A",
+                s_start=0.96,
+                speed_laps_per_s=0.18,
+                body_bgr=(55, 55, 65),
+                sticker_bgr=(35, 35, 245),
+                lane_offset_px=-4.0,
+            ),
+            SyntheticCarSpec(
+                car_id="Car B",
+                s_start=0.49,
+                speed_laps_per_s=0.165,
+                body_bgr=(65, 60, 50),
+                sticker_bgr=(40, 235, 50),
+                lane_offset_px=4.0,
+            ),
+        ]
+        synth = SyntheticOverheadSource(cars=cars)
+        cfg = RefereeConfig(
+            participant_mode="head_to_head",
+            race_mode="pursuit",
+            win_condition="laps",
+            target_laps=3,
+        )
+        engine = RaceEngine(cfg)
+        engine.configure(
+            cfg,
+            sector_gates=synth.ground_truth_sector_gates(),
+            shared_finish_line=synth.ground_truth_shared_finish_line(),
+            track_mask=synth.ground_truth_track_mask(),
+        )
+        synth.park_behind_start("pursuit", synth.ground_truth_shared_finish_line())
+        init_poses = {cid: (p[0], p[1]) for cid, p in synth.get_car_poses_topdown().items()}
+        engine.start_race(t_now=0.0, car_ids=["Car A", "Car B"], initial_positions=init_poses, armed=True)
+
+        dt = 1.0 / 22.0
+        t = 0.0
+        # 1 full lap for Car B at 0.165 laps/s is ~6.06s; run 6.8s (must count Lap 1 for BOTH cars!)
+        for _ in range(int(round(6.8 / dt))):
+            t += dt
+            synth.step(dt=dt, return_raw=False)
+            poses = synth.get_car_poses_topdown()
+            dets = {
+                cid: CarDetection(
+                    car_id=cid,
+                    x=p[0],
+                    y=p[1],
+                    vx=0.0,
+                    vy=0.0,
+                    heading_rad=p[2],
+                    is_moving=True,
+                    detected=True,
+                    lost=False,
+                    coast_frames=0,
+                    off_track_pct=0.0,
+                    is_off_track=False,
+                    off_track_event=False,
+                )
+                for cid, p in poses.items()
+            }
+            engine.update(t_now=t, detections=dets)
+
+        tel = engine.get_telemetry()
+        self.assertEqual(tel["Car A"].laps, 1, f"Car A should complete Lap 1 in 6.8s, got {tel['Car A'].laps}")
+        self.assertEqual(tel["Car B"].laps, 1, f"Car B should complete Lap 1 in 6.8s (not miss S2 during ARMED), got {tel['Car B'].laps}")
+        self.assertIsNotNone(tel["Car A"].personal_line)
+        self.assertIsNotNone(tel["Car B"].personal_line)
+
 
 if __name__ == "__main__":
     unittest.main()

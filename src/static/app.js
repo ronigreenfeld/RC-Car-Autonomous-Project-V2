@@ -262,6 +262,9 @@ function updateHotkeyLegend(mode) {
 }
 
 function updateViewportPill(mode) {
+  if (window.activeTab && window.activeTab !== 'live') return;
+  const pill = document.querySelector('.header-mode-pill');
+  if (pill) pill.classList.remove('rev-mode');
   const el = document.getElementById('vpModeText');
   if (!el) return;
   if (activeCategory === 'video' && !mode.startsWith('video:')) {

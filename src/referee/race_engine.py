@@ -464,13 +464,15 @@ class RaceEngine:
                                 tel.sectors_visited = 0
                                 tel.lap_armed = False
                 elif self.cfg.race_mode == "pursuit":
+                    if st.prev_xy is not None:
+                        self._update_sectors(st, st.prev_xy, curr_xy)
                     if st.start_p0 is None:
                         st.start_p0 = curr_xy
                     else:
                         v_init = (curr_xy[0] - st.start_p0[0], curr_xy[1] - st.start_p0[1])
                         if math.hypot(v_init[0], v_init[1]) >= self.cfg.per_car_init_move_px:
                             gate, normal = build_personal_finish_line(
-                                p0=curr_xy,
+                                p0=st.start_p0,
                                 v_init=v_init,
                                 track_mask=self._track_mask,
                                 parallax_margin_px=self.cfg.parallax_margin_px,

@@ -59,7 +59,7 @@ from src.referee.camera_discovery import (
 from src.referee.exporter import RaceArtifactRecorder
 from src.referee.router import get_referee_manager
 from src.referee.types import CarPose, OverheadWorldState, TrackGeometry
-from src.referee.worker import PROFILES_DIR
+from src.referee.worker import PROFILES_DIR, _draw_checkered_finish_line
 
 OVERHEAD_EXPORTS_ROOT = Path("runs/overhead_drive")
 
@@ -166,6 +166,17 @@ def render_sim_drive_overlay(
                 p0 = (int(round(pts_arr[i0, 0])), int(round(pts_arr[i0, 1])))
                 p1 = (int(round(pts_arr[i1, 0])), int(round(pts_arr[i1, 1])))
                 cv2.arrowedLine(img, p0, p1, (0, 215, 255), 2, cv2.LINE_AA, tipLength=0.45)
+
+            # Checkered racing Start/Finish line perpendicular to centerline at start waypoint (display overlay only)
+            s_pt = pts_arr[0]
+            t_vec = pts_arr[2] - pts_arr[-2]
+            t_norm = float(np.linalg.norm(t_vec))
+            if t_norm > 1e-3:
+                nx_f, ny_f = -float(t_vec[1]) / t_norm, float(t_vec[0]) / t_norm
+                half_w = max(12.0, float(world_state.track.mean_road_half_width_px) + 2.0)
+                fp1 = (float(s_pt[0]) - nx_f * half_w, float(s_pt[1]) - ny_f * half_w)
+                fp2 = (float(s_pt[0]) + nx_f * half_w, float(s_pt[1]) + ny_f * half_w)
+                _draw_checkered_finish_line(img, fp1, fp2, label="FINISH", rows=2, cell_px=5.0)
 
     # Planned steering arc & lookahead point
     if len(out.planned_arc) >= 2:
@@ -409,17 +420,18 @@ class OverheadDriveService:
         return note
 
     def _resolve_live_metrics_locked(self) -> tuple[int, float, int]:
-        """Return (laps, lpm, off_track_events) from active Referee race or standalone live counter."""
-        mgr = get_referee_manager()
-        if mgr.is_running():
-            ref_st = mgr.get_status()
-            if ref_st.get("race_state") in ("RACING", "FINISHED"):
-                car_a = (ref_st.get("cars") or {}).get("Car A") or {}
-                return (
-                    int(car_a.get("laps", 0)),
-                    float(car_a.get("lpm", 0.0)),
-                    int(car_a.get("fouls", 0)),
-                )
+        """Return (laps, lpm, off_track_events) isolated to Overhead Drive (no stale Referee bleed in IDLE)."""
+        if self._ctrl.fsm_state in ("DRIVING", "SAFETY_PAUSE"):
+            mgr = get_referee_manager()
+            if mgr.is_running():
+                ref_st = mgr.get_status()
+                if ref_st.get("race_state") == "RACING":
+                    car_a = (ref_st.get("cars") or {}).get("Car A") or {}
+                    return (
+                        int(car_a.get("laps", 0)),
+                        float(car_a.get("lpm", 0.0)),
+                        int(car_a.get("fouls", 0)),
+                    )
         return self._live_laps, self._live_lpm, self._live_off_track
 
     def _reset_live_metrics_locked(self) -> None:
@@ -1350,7 +1362,9 @@ class OverheadDriveService:
                 last_message=self._last_message,
                 config=self._cfg.to_dict(),
             )
-            return st.to_dict()
+            d = st.to_dict()
+            d["cte_px"] = round(out.cross_track_err_px, 1)
+            return d
 
 
 _SERVICE = OverheadDriveService()

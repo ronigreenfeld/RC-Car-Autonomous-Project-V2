@@ -199,6 +199,9 @@ _state: dict = {
     "overtake_state": "LANE_KEEP",
     "overtake_side": None,
     "overtake_reason": "none",
+    "acc_enabled": True,
+    "acc_state": "CRUISE",
+    "acc_gap_depth": 0.0,
     "rtsp_status": "",
     "rtsp_transport": "",
     "rtsp_last_error": "",
@@ -248,10 +251,11 @@ class OptionsRequest(BaseModel):
     manual_speed: Optional[float] = None
     sim_direction: Optional[str] = None
     sim_speed_mult: Optional[float] = None
-    # [V2 HOOK] Unified Scenario Simulator, Pedestrian AEB & Obstacle Overtake
+    # [V2 HOOK] Unified Scenario Simulator, Pedestrian AEB, Obstacle Overtake & Lead-Vehicle ACC
     scenario: Optional[str] = None
     aeb_enabled: Optional[bool] = None
     overtake_enabled: Optional[bool] = None
+    acc_enabled: Optional[bool] = None
 
 
 class PreCornerCoastBrake:
@@ -518,25 +522,38 @@ def _run_live_car_loop(
             coast_brake = PreCornerCoastBrake()
             measured_fps = 0.0
             track_lost_since: Optional[float] = None
-            # [V2 HOOK] Non-blocking Pedestrian AEB & Adaptive Obstacle Overtake for Live Auto
+            # [V2 HOOK] Non-blocking Pedestrian AEB, Obstacle Overtake & Lead-Vehicle ACC for Live Auto
             from src.perception import (
                 AebConfig,
                 HybridObstacleDetector,
+                LeadVehicleDetector,
+                LeadVehicleDetectorConfig,
                 ObstacleDetectorConfig,
                 PedestrianAebGate,
                 PerceptionWorker,
                 render_pedestrian_overlay,
             )
-            from src.planning import AdaptiveOvertakePlanner, OvertakeConfig, render_obstacle_overtake_overlay
+            from src.planning import (
+                AccConfig,
+                AccPlanner,
+                AdaptiveOvertakePlanner,
+                OvertakeConfig,
+                render_acc_overlay,
+                render_obstacle_overtake_overlay,
+            )
             _live_aeb_gate = PedestrianAebGate(AebConfig(enabled=True, horizon_y=202.0))
-            _live_perc_worker = PerceptionWorker(include_obstacles=True)
+            _live_perc_worker = PerceptionWorker(include_obstacles=True, include_vehicles=True)
+            _live_lead_det = LeadVehicleDetector(LeadVehicleDetectorConfig(horizon_y=202.0))
             _live_obs_det = HybridObstacleDetector(ObstacleDetectorConfig())
             _live_ovt_planner = AdaptiveOvertakePlanner(OvertakeConfig())
+            _live_acc_planner = AccPlanner(AccConfig())
             with _state_lock:
                 _live_aeb_on = bool(_state.get("aeb_enabled", True))
                 _live_ovt_on = bool(_state.get("overtake_enabled", True))
+                _live_acc_on = bool(_state.get("acc_enabled", True))
             _live_ovt_planner.cfg.enabled = _live_ovt_on
-            if mode == "live:auto" and (_live_aeb_on or _live_ovt_on) and _live_perc_worker.available:
+            _live_acc_planner.cfg.enabled = _live_acc_on
+            if mode == "live:auto" and (_live_aeb_on or _live_ovt_on or _live_acc_on) and _live_perc_worker.available:
                 _live_perc_worker.start()
 
             while not _stop_event.is_set():
@@ -649,18 +666,41 @@ def _run_live_car_loop(
                         )
                         cmd_wheel = res.wheel
                     algo_speed = 0.0 if (res.track_lost and cmd_speed == 0.0) else res.speed
-                    # [V2 HOOK] External Adaptive Obstacle Overtake (after vision_core, strictly before Pedestrian AEB)
+                    # [V2 HOOK] External Lead-Vehicle Detection -> Obstacle Overtake -> ACC -> Pedestrian AEB
                     with _state_lock:
                         _live_ovt_planner.cfg.enabled = bool(_state.get("overtake_enabled", True))
+                        _live_acc_on_now = bool(_state.get("acc_enabled", True))
+                    if not _live_acc_on_now and _live_acc_planner.cfg.enabled:
+                        _live_acc_planner.reset()
+                        _live_lead_det.reset()
+                    _live_acc_planner.cfg.enabled = _live_acc_on_now
                     _l_dets, _l_ts, _ = _live_perc_worker.get_latest()
-                    _l_obs = _live_obs_det.detect(raw_frame, yolo_detections=_l_dets) if _live_ovt_planner.cfg.enabled else []
+                    _l_leads = _live_lead_det.detect(raw_frame, yolo_detections=_l_dets, now_s=now) if _live_acc_on_now else []
+                    _l_acc_dec = _live_acc_planner.update(_l_leads, now_s=now, gear="D", is_new_frame=True)
+                    _l_lead_excl = _live_lead_det.get_obstacle_exclusions(now_s=now) if _live_acc_on_now else []
+                    # Pure lead following: suppress overtaking whenever any lead vehicle is detected (far, grace, or active)
+                    if _live_acc_on_now and (bool(_l_leads) or bool(_l_lead_excl) or _l_acc_dec.state in ("FOLLOW", "STOP_AND_GO")):
+                        _live_ovt_planner.reset()
+                        _l_obs = []
+                    else:
+                        _l_obs = (
+                            _live_obs_det.detect(raw_frame, yolo_detections=_l_dets, exclude_detections=_l_lead_excl)
+                            if _live_ovt_planner.cfg.enabled
+                            else []
+                        )
                     _l_ovt_dec = _live_ovt_planner.update(_l_obs, now_s=now, gear="D", is_new_frame=True)
                     if _l_ovt_dec.state == "BLOCKED":
                         cmd_speed, cmd_wheel, algo_speed = 0.0, 50.0, 0.0
                     elif _l_ovt_dec.state in ("SHIFT_OUT", "PASS_HOLD", "RETURN_CENTER"):
                         cmd_wheel = float(np.clip(cmd_wheel + _l_ovt_dec.fpv_steer_bias, 10.0, 90.0))
                         cmd_speed = min(cmd_speed, speed_cap * _l_ovt_dec.speed_cap_scale)
-                    # [V2 HOOK] External Pedestrian AEB safety gate (strictly preempts overtaking & lane following)
+                    # [V2 HOOK] External Lead-Vehicle ACC (modulates speed only; strictly before AEB)
+                    if _l_acc_dec.state == "STOP_AND_GO":
+                        cmd_speed, algo_speed = 0.0, 0.0
+                    elif _l_acc_dec.state == "FOLLOW":
+                        cmd_speed = cmd_speed * _l_acc_dec.speed_scale
+                        algo_speed = algo_speed * _l_acc_dec.speed_scale
+                    # [V2 HOOK] External Pedestrian AEB safety gate (strictly preempts ACC, overtaking & lane following)
                     _l_aeb_dec = _live_aeb_gate.update(
                         _l_dets, raw_frame.shape[1], raw_frame.shape[0], now_s=now, gear="D", result_ts_s=_l_ts
                     )
@@ -683,6 +723,13 @@ def _run_live_car_loop(
                             aeb_state=_l_aeb_dec.state,
                             override_hud_cmd=(cmd_wheel, algo_speed),
                         )
+                        vis_frame = render_acc_overlay(
+                            vis_frame,
+                            _l_acc_dec,
+                            aeb_state=_l_aeb_dec.state,
+                            overtake_state=_l_ovt_dec.state,
+                            override_hud_cmd=(cmd_wheel, algo_speed) if _l_aeb_dec.state == "CLEAR" else None,
+                        )
                         vis_frame = render_pedestrian_overlay(
                             vis_frame,
                             _l_aeb_dec,
@@ -695,6 +742,8 @@ def _run_live_car_loop(
                         _state["overtake_state"] = _l_ovt_dec.state
                         _state["overtake_side"] = _l_ovt_dec.pass_side
                         _state["overtake_reason"] = _l_ovt_dec.side_reason
+                        _state["acc_state"] = _l_acc_dec.state
+                        _state["acc_gap_depth"] = round(float(_l_acc_dec.gap_depth_norm), 3)
                     coast_tag = " (COAST)" if is_coasting else ""
                     label_auto = (
                         f"LIVE AUTO | TRACK LOST - STOPPED"
@@ -832,21 +881,33 @@ def run_simulation_loop() -> None:
             from src.perception import (
                 AebConfig,
                 HybridObstacleDetector,
+                LeadVehicleDetector,
+                LeadVehicleDetectorConfig,
                 ObstacleDetectorConfig,
                 PedestrianAebGate,
                 PerceptionWorker,
                 render_pedestrian_overlay,
             )
-            from src.planning import AdaptiveOvertakePlanner, OvertakeConfig, render_obstacle_overtake_overlay
+            from src.planning import (
+                AccConfig,
+                AccPlanner,
+                AdaptiveOvertakePlanner,
+                OvertakeConfig,
+                render_acc_overlay,
+                render_obstacle_overtake_overlay,
+            )
             with _state_lock:
                 _sim_scenario_id = str(_state.get("scenario_id", "clean"))
                 _aeb_on = bool(_state.get("aeb_enabled", True))
                 _ovt_on = bool(_state.get("overtake_enabled", True))
+                _acc_on = bool(_state.get("acc_enabled", True))
             _scenario_engine = ScenarioEngine(RealisticSimAdapter(env), scenario_id=_sim_scenario_id)
             _aeb_gate = PedestrianAebGate(AebConfig(enabled=_aeb_on, horizon_y=float(env.horizon_y)))
-            _perc_worker = PerceptionWorker(include_obstacles=True)
+            _perc_worker = PerceptionWorker(include_obstacles=True, include_vehicles=True)
+            _lead_det = LeadVehicleDetector(LeadVehicleDetectorConfig(horizon_y=float(env.horizon_y)))
             _obs_det = HybridObstacleDetector(ObstacleDetectorConfig(horizon_y=float(env.horizon_y)))
             _ovt_planner = AdaptiveOvertakePlanner(OvertakeConfig(enabled=_ovt_on))
+            _acc_planner = AccPlanner(AccConfig(enabled=_acc_on))
             _sim_dets: list = []
             _sim_dets_ts: float = 0.0
             sx, sy, stheta = env.spawn_pose()
@@ -895,8 +956,13 @@ def run_simulation_loop() -> None:
                         show_overlay = bool(_state.get("show_overlay", True))
                         aeb_enabled_sim = bool(_state.get("aeb_enabled", True))
                         ovt_enabled_sim = bool(_state.get("overtake_enabled", True))
+                        acc_enabled_sim = bool(_state.get("acc_enabled", True))
                     _aeb_gate.cfg.enabled = aeb_enabled_sim
                     _ovt_planner.cfg.enabled = ovt_enabled_sim
+                    if not acc_enabled_sim and _acc_planner.cfg.enabled:
+                        _acc_planner.reset()
+                        _lead_det.reset()
+                    _acc_planner.cfg.enabled = acc_enabled_sim
                     did_step_once = False
                     if paused:
                         if _step_once_event.wait(timeout=0.03):
@@ -936,16 +1002,34 @@ def run_simulation_loop() -> None:
                         sn = float(np.clip((res.speed - lo_s) / (hi_s - lo_s), 0.0, 1.0))
                         cmd_speed = min_ts + sn * (speed_cap_sim - min_ts)
                         cmd_wheel = res.wheel
-                    # [V2 HOOK] External Adaptive Obstacle Overtake (after vision_core, strictly before Pedestrian AEB)
+                    # [V2 HOOK] External Lead-Vehicle Detection -> Obstacle Overtake -> ACC -> Pedestrian AEB
                     algo_spd = 0.0 if (res.track_lost and cmd_speed == 0.0) else res.speed
-                    _sim_obs = _obs_det.detect(fpv, yolo_detections=_sim_dets) if ovt_enabled_sim else []
+                    _sim_leads = _lead_det.detect(fpv, yolo_detections=_sim_dets, now_s=sim_time_s) if acc_enabled_sim else []
+                    _acc_dec = _acc_planner.update(_sim_leads, now_s=sim_time_s, gear="D", is_new_frame=True)
+                    _sim_lead_excl = _lead_det.get_obstacle_exclusions(now_s=sim_time_s) if acc_enabled_sim else []
+                    # Pure lead following: suppress overtaking whenever any lead vehicle is detected (far, grace, or active)
+                    if acc_enabled_sim and (bool(_sim_leads) or bool(_sim_lead_excl) or _acc_dec.state in ("FOLLOW", "STOP_AND_GO")):
+                        _ovt_planner.reset()
+                        _sim_obs = []
+                    else:
+                        _sim_obs = (
+                            _obs_det.detect(fpv, yolo_detections=_sim_dets, exclude_detections=_sim_lead_excl)
+                            if ovt_enabled_sim
+                            else []
+                        )
                     _ovt_dec = _ovt_planner.update(_sim_obs, now_s=sim_time_s, gear="D", is_new_frame=True)
                     if _ovt_dec.state == "BLOCKED":
                         cmd_speed, cmd_wheel, algo_spd = 0.0, 50.0, 0.0
                     elif _ovt_dec.state in ("SHIFT_OUT", "PASS_HOLD", "RETURN_CENTER"):
                         cmd_wheel = float(np.clip(cmd_wheel + _ovt_dec.fpv_steer_bias, 10.0, 90.0))
                         cmd_speed = min(cmd_speed, speed_cap_sim * _ovt_dec.speed_cap_scale)
-                    # [V2 HOOK] External Pedestrian AEB safety gate (strictly preempts overtaking & lane following)
+                    # [V2 HOOK] External Lead-Vehicle ACC (modulates speed only; strictly before AEB)
+                    if _acc_dec.state == "STOP_AND_GO":
+                        cmd_speed, algo_spd = 0.0, 0.0
+                    elif _acc_dec.state == "FOLLOW":
+                        cmd_speed = cmd_speed * _acc_dec.speed_scale
+                        algo_spd = algo_spd * _acc_dec.speed_scale
+                    # [V2 HOOK] External Pedestrian AEB safety gate (strictly preempts ACC, overtaking & lane following)
                     _aeb_dec = _aeb_gate.update(
                         _sim_dets, fpv.shape[1], fpv.shape[0], now_s=sim_time_s, gear="D", result_ts_s=_sim_dets_ts
                     )
@@ -963,7 +1047,7 @@ def run_simulation_loop() -> None:
 
                     if show_overlay:
                         mini = env.render_global_map(car.x, car.y, car.theta, size=128)
-                        # [V2 HOOK] Draw synchronized scenario markers on minimap & Overtake + AEB overlays on FPV
+                        # [V2 HOOK] Draw synchronized scenario markers on minimap & Overtake + ACC + AEB overlays on FPV
                         mini = _scenario_engine.render_minimap_overlay(mini, env.map_w_px)
                         ov_with_obs = render_obstacle_overtake_overlay(
                             res.overlay_frame,
@@ -971,8 +1055,15 @@ def run_simulation_loop() -> None:
                             aeb_state=_aeb_dec.state,
                             override_hud_cmd=(cmd_wheel, algo_spd),
                         )
-                        ov_with_aeb = render_pedestrian_overlay(
+                        ov_with_acc = render_acc_overlay(
                             ov_with_obs,
+                            _acc_dec,
+                            aeb_state=_aeb_dec.state,
+                            overtake_state=_ovt_dec.state,
+                            override_hud_cmd=(cmd_wheel, algo_spd) if _aeb_dec.state == "CLEAR" else None,
+                        )
+                        ov_with_aeb = render_pedestrian_overlay(
+                            ov_with_acc,
                             _aeb_dec,
                             _aeb_gate.cfg,
                             override_hud_cmd=(cmd_wheel, algo_spd),
@@ -1019,6 +1110,8 @@ def run_simulation_loop() -> None:
                         "overtake_state": _ovt_dec.state,
                         "overtake_side": _ovt_dec.pass_side,
                         "overtake_reason": _ovt_dec.side_reason,
+                        "acc_state": _acc_dec.state,
+                        "acc_gap_depth": round(float(_acc_dec.gap_depth_norm), 3),
                     }
                     with _state_lock:
                         _state.update(telem)
@@ -1345,6 +1438,11 @@ async def api_set_options(req: OptionsRequest) -> dict:
             if not _state["overtake_enabled"]:
                 _state["overtake_state"] = "LANE_KEEP"
                 _state["overtake_side"] = None
+        if req.acc_enabled is not None:
+            _state["acc_enabled"] = bool(req.acc_enabled)
+            if not _state["acc_enabled"]:
+                _state["acc_state"] = "CRUISE"
+                _state["acc_gap_depth"] = 0.0
         if req.sim_speed_mult is not None:
             v_mult = float(req.sim_speed_mult)
             if v_mult < 0.75:

@@ -865,3 +865,22 @@ label.v2-toggle-pill:has(input:checked) .switch-track::after {
   border-color: rgba(0, 230, 118, 0.48);
   background: rgba(0, 230, 118, 0.10);
 }
+
+/* Compact 3-Row Safety Stack (AEB, OVT, ACC) — strictly preserves 100vh zero scroll at 1280x720+ */
+.v2-safety-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.v2-safety-row .toggle-pill,
+.v2-safety-row .v2-toggle-pill {
+  height: 24px;
+  min-height: 24px;
+  padding: 0 7px;
+  font-size: 10.2px;
+}
+.v2-safety-row .v2-gt-pill {
+  height: 24px;
+  padding: 0 6px;
+  font-size: 9.4px;
+}

@@ -33,6 +33,7 @@ class OverheadDriveConfig:
     scenario_id: str = "clean"           # Unified scenario preset ("clean" default)
     aeb_enabled: bool = True             # Yield-to-Pedestrian AEB enabled in Drive (D); auto-bypassed in R
     overtake_enabled: bool = True        # Adaptive obstacle overtaking in Drive (D); auto-bypassed in R
+    acc_enabled: bool = True             # Lead-vehicle ACC in Drive (D); auto-bypassed in R
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -63,6 +64,7 @@ class OverheadDriveConfig:
         cfg.scenario_id = normalize_scenario_id(cfg.scenario_id) or "clean"
         cfg.aeb_enabled = bool(cfg.aeb_enabled)
         cfg.overtake_enabled = bool(cfg.overtake_enabled)
+        cfg.acc_enabled = bool(cfg.acc_enabled)
         return cfg
 
 
@@ -146,6 +148,9 @@ class OverheadDriveState:
     overtake_enabled: bool = True
     overtake_state: str = "LANE_KEEP"
     overtake_side: Optional[str] = None
+    acc_enabled: bool = True
+    acc_state: str = "CRUISE"
+    acc_gap_depth: float = 0.0
     last_message: str = "Ready"
     config: dict[str, Any] = field(default_factory=dict)
 

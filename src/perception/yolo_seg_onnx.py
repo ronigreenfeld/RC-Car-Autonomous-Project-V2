@@ -17,8 +17,14 @@ from src.perception.types import DetectedObject
 
 DEFAULT_ONNX_MODEL_PATH = Path("models/yolo11n-seg-480.onnx")
 COCO_PERSON_CLASS_ID = 0
-# Vehicle classes reserved cleanly for Issue #9 (Lead-Vehicle ACC) — NEVER emitted as passable obstacles
-COCO_VEHICLE_CLASS_IDS: frozenset[int] = frozenset({2, 3, 5, 7})
+# Vehicle classes decoded at 0 ms extra ONNX cost for Issue #9 (Lead-Vehicle ACC) — NEVER emitted as passable obstacles
+COCO_VEHICLE_CLASS_NAMES: dict[int, str] = {
+    2: "car",
+    3: "motorcycle",
+    5: "bus",
+    7: "truck",
+}
+COCO_VEHICLE_CLASS_IDS: frozenset[int] = frozenset(COCO_VEHICLE_CLASS_NAMES.keys())
 # Common non-person, non-vehicle COCO obstacle classes extracted at 0 ms extra ONNX cost
 COCO_OBSTACLE_CLASS_NAMES: dict[int, str] = {
     10: "fire_hydrant",
@@ -114,8 +120,10 @@ class YoloSegOnnxDetector:
         conf_thresh: Optional[float] = None,
         include_obstacles: bool = False,
         obstacle_conf_thresh: float = 0.30,
+        include_vehicles: bool = False,
+        vehicle_conf_thresh: float = 0.30,
     ) -> list[DetectedObject]:
-        """Run synchronous CPU ONNX inference and return pedestrian (and optional non-person obstacle) detections."""
+        """Run synchronous CPU ONNX inference and return pedestrian (and optional obstacle/vehicle) detections."""
         if not self._available or self._session is None or frame_bgr is None or frame_bgr.size == 0:
             return []
 
@@ -195,7 +203,12 @@ class YoloSegOnnxDetector:
                     contour_pts = []
 
                 cid = int(cls_ids[idx])
-                lbl = "person" if cid == COCO_PERSON_CLASS_ID else COCO_OBSTACLE_CLASS_NAMES.get(cid, f"obj_{cid}")
+                if cid == COCO_PERSON_CLASS_ID:
+                    lbl = "person"
+                elif cid in COCO_VEHICLE_CLASS_NAMES:
+                    lbl = COCO_VEHICLE_CLASS_NAMES[cid]
+                else:
+                    lbl = COCO_OBSTACLE_CLASS_NAMES.get(cid, f"obj_{cid}")
                 out_list.append(
                     DetectedObject(
                         kind=kind_str,  # type: ignore[arg-type]
@@ -251,6 +264,27 @@ class YoloSegOnnxDetector:
                         float(obstacle_conf_thresh),
                         "obstacle",
                         "yolo_obj",
+                    )
+                )
+
+        # 3. Optional zero-cost COCO vehicle extraction (Layer 1 for Lead-Vehicle ACC)
+        if include_vehicles:
+            veh_ids = sorted(COCO_VEHICLE_CLASS_NAMES.keys())
+            veh_cols = [4 + cid for cid in veh_ids]
+            veh_mat = preds[:, veh_cols]
+            best_v_local = np.argmax(veh_mat, axis=1)
+            best_v_scores = veh_mat[np.arange(len(preds)), best_v_local]
+            v_mask = (best_v_scores >= float(vehicle_conf_thresh)) & (best_v_scores > person_scores)
+            if np.any(v_mask):
+                chosen_v_ids = np.array([veh_ids[i] for i in best_v_local[v_mask]], dtype=np.int32)
+                results.extend(
+                    _decode_class_candidates(
+                        preds[v_mask],
+                        best_v_scores[v_mask],
+                        chosen_v_ids,
+                        float(vehicle_conf_thresh),
+                        "lead_vehicle",
+                        "yolo_vehicle",
                     )
                 )
 

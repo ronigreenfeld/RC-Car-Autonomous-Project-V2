@@ -19,9 +19,11 @@ class PerceptionWorker:
         self,
         detector: Optional[YoloSegOnnxDetector] = None,
         include_obstacles: bool = False,
+        include_vehicles: bool = False,
     ) -> None:
         self._detector = detector or YoloSegOnnxDetector()
         self._include_obstacles = bool(include_obstacles)
+        self._include_vehicles = bool(include_vehicles)
         self._lock = threading.Lock()
         self._event = threading.Event()
         self._stop = threading.Event()
@@ -93,7 +95,11 @@ class PerceptionWorker:
     ) -> list[DetectedObject]:
         """Deterministic synchronous inference path for headless tests and offline analysis."""
         ts = time.perf_counter() if timestamp_s is None else float(timestamp_s)
-        dets = self._detector.detect(frame_bgr, include_obstacles=self._include_obstacles)
+        dets = self._detector.detect(
+            frame_bgr,
+            include_obstacles=self._include_obstacles,
+            include_vehicles=self._include_vehicles,
+        )
         with self._lock:
             self._latest_dets = dets
             self._latest_ts = ts
@@ -112,7 +118,11 @@ class PerceptionWorker:
                 self._pending_frame = None
             if frame is None:
                 continue
-            dets = self._detector.detect(frame, include_obstacles=self._include_obstacles)
+            dets = self._detector.detect(
+                frame,
+                include_obstacles=self._include_obstacles,
+                include_vehicles=self._include_vehicles,
+            )
             with self._lock:
                 self._latest_dets = dets
                 self._latest_ts = ts

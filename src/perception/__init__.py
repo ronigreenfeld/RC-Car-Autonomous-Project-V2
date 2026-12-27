@@ -1,6 +1,11 @@
 """Real-time CPU perception, Pedestrian AEB & Hybrid Obstacle Detection package."""
 
 from src.perception.aeb_gate import PedestrianAebGate, corridor_polygon, evaluate_feet_in_corridor, render_pedestrian_overlay
+from src.perception.lead_vehicle_detector import (
+    LeadVehicleDetector,
+    LeadVehicleDetectorConfig,
+    LeadVehicleDetectorProtocol,
+)
 from src.perception.obstacle_detector import HybridObstacleDetector, ObstacleDetectorConfig
 from src.perception.types import (
     AebConfig,
@@ -24,6 +29,9 @@ __all__ = [
     "DetectionSource",
     "HybridObstacleDetector",
     "LateralZone",
+    "LeadVehicleDetector",
+    "LeadVehicleDetectorConfig",
+    "LeadVehicleDetectorProtocol",
     "ObstacleDetectorConfig",
     "PedestrianAebGate",
     "PerceptionWorker",

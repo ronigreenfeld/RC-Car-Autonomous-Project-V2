@@ -78,6 +78,20 @@ def _bbox_iou(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> flo
     return float(inter) / float(area_a + area_b - inter)
 
 
+def _bbox_overlaps_excl(cand: tuple[int, int, int, int], excl: tuple[int, int, int, int]) -> bool:
+    """True if candidate significantly overlaps OR is mostly contained inside an excluded ped/lead box."""
+    ix1, iy1 = max(cand[0], excl[0]), max(cand[1], excl[1])
+    ix2, iy2 = min(cand[2], excl[2]), min(cand[3], excl[3])
+    inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+    if inter <= 0:
+        return False
+    area_c = max(1, (cand[2] - cand[0]) * (cand[3] - cand[1]))
+    area_e = max(1, (excl[2] - excl[0]) * (excl[3] - excl[1]))
+    iou = float(inter) / float(area_c + area_e - inter)
+    contain = float(inter) / float(area_c)
+    return (iou > 0.15) or (contain >= 0.45)
+
+
 class HybridObstacleDetector:
     """CPU-only 2-layer hybrid obstacle detector returning dual-side clearance metrics."""
 
@@ -173,8 +187,9 @@ class HybridObstacleDetector:
         self,
         frame_bgr: np.ndarray,
         yolo_detections: Sequence[DetectedObject] = (),
+        exclude_detections: Sequence[DetectedObject] = (),
     ) -> list[DetectedObject]:
-        """Run 2-layer hybrid obstacle detection strictly from pixels + optional YOLO output."""
+        """Run 2-layer hybrid obstacle detection strictly from pixels + optional YOLO/exclusion output."""
         if frame_bgr is None or frame_bgr.size == 0:
             return []
 
@@ -187,18 +202,25 @@ class HybridObstacleDetector:
         x0, y0, x1, y1 = self._roi_bounds
         roi_w, roi_h = x1 - x0, y1 - y0
 
-        # Build padded pedestrian exclusion mask inside ROI (Playmobil strictly owned by PedestrianAebGate)
-        ped_boxes: list[tuple[int, int, int, int]] = []
+        # Build padded exclusion mask inside ROI for pedestrians (PedestrianAebGate) and lead vehicles (AccPlanner)
+        excl_boxes: list[tuple[int, int, int, int]] = []
         person_excl = np.zeros((roi_h, roi_w), dtype=np.uint8)
         pad = int(cfg.person_pad_px)
-        for yd in yolo_detections:
-            if yd.kind != "pedestrian":
+        for yd in list(yolo_detections) + list(exclude_detections):
+            if yd.kind not in ("pedestrian", "lead_vehicle"):
                 continue
-            px1 = max(0, yd.bbox[0] - pad)
-            py1 = max(0, yd.bbox[1] - pad)
-            px2 = min(frame_w, yd.bbox[2] + pad)
-            py2 = min(frame_h, yd.bbox[3] + pad)
-            ped_boxes.append((px1, py1, px2, py2))
+            if yd.kind == "pedestrian":
+                px_pad, py_pad = pad, pad
+            else:
+                bw = max(1, yd.bbox[2] - yd.bbox[0])
+                bh = max(1, yd.bbox[3] - yd.bbox[1])
+                px_pad = max(18, int(round(0.25 * bw)))
+                py_pad = max(18, int(round(0.28 * bh)))
+            px1 = max(0, yd.bbox[0] - px_pad)
+            py1 = max(0, yd.bbox[1] - py_pad)
+            px2 = min(frame_w, yd.bbox[2] + px_pad)
+            py2 = min(frame_h, yd.bbox[3] + py_pad)
+            excl_boxes.append((px1, py1, px2, py2))
             rx1 = max(0, px1 - x0)
             ry1 = max(0, py1 - y0)
             rx2 = min(roi_w, px2 - x0)
@@ -206,7 +228,7 @@ class HybridObstacleDetector:
             if rx2 > rx1 and ry2 > ry1:
                 person_excl[ry1:ry2, rx1:rx2] = 255
             if len(yd.mask_contour) >= 3:
-                pts = np.array([[p[0] - x0, p[1] - y0] for p in yd.mask_contour], dtype=np.int32)
+                pts = np.array([[pt[0] - x0, pt[1] - y0] for pt in yd.mask_contour], dtype=np.int32)
                 cv2.fillPoly(person_excl, [pts], 255)
 
         # Layer 1: Retain in-corridor non-person YOLO obstacle detections (0 ms extra ONNX cost)
@@ -214,8 +236,8 @@ class HybridObstacleDetector:
         for yd in yolo_detections:
             if yd.kind != "obstacle" or yd.confidence < cfg.yolo_obj_min_conf:
                 continue
-            # Double-check zero overlap with any padded pedestrian box
-            if any(_bbox_iou(yd.bbox, pb) > 0.15 for pb in ped_boxes):
+            # Double-check zero overlap or containment inside any padded pedestrian or lead_vehicle box
+            if any(_bbox_overlaps_excl(yd.bbox, pb) for pb in excl_boxes):
                 continue
             yw = yd.bbox[2] - yd.bbox[0]
             # Reject wide background walls/baseboards or room furniture touching outer frame edges near horizon
@@ -309,7 +331,7 @@ class HybridObstacleDetector:
                 bx1, by1 = x0 + rx, y0 + ry
                 bx2, by2 = bx1 + rw, by1 + rh
                 bbox = (bx1, by1, bx2, by2)
-                if any(_bbox_iou(bbox, pb) > 0.15 for pb in ped_boxes):
+                if any(_bbox_overlaps_excl(bbox, pb) for pb in excl_boxes):
                     continue
                 # Deduplicate against Layer 1 YOLO detections
                 if any(_bbox_iou(bbox, m.bbox) >= cfg.dedup_iou_thresh for m in merged):

@@ -163,6 +163,44 @@
       } catch (e) {}
     }
 
+    function _v2FormatAccPill(pillEl, enabled, accState) {
+      if (!pillEl) return;
+      if (!enabled) {
+        pillEl.textContent = 'ACC: OFF';
+        pillEl.className = 'v2-gt-pill tabular';
+        return;
+      }
+      const st = String(accState || 'CRUISE').toUpperCase();
+      if (st === 'BYPASSED_R') {
+        pillEl.textContent = 'ACC: BYPASSED (R)';
+        pillEl.className = 'v2-gt-pill tabular';
+      } else if (st === 'STOP_AND_GO') {
+        pillEl.textContent = 'ACC: STOP';
+        pillEl.className = 'v2-gt-pill tabular warn';
+      } else if (st === 'FOLLOW') {
+        pillEl.textContent = 'ACC: FOLLOW';
+        pillEl.className = 'v2-gt-pill tabular active';
+      } else {
+        pillEl.textContent = 'ACC: CRUISE';
+        pillEl.className = 'v2-gt-pill tabular ok';
+      }
+    }
+
+    let _fpvAccEnabled = true;
+    async function v2ToggleFpvAcc() {
+      _fpvAccEnabled = !_fpvAccEnabled;
+      const btn = document.getElementById('chkFpvAcc');
+      if (btn) btn.classList.toggle('active', _fpvAccEnabled);
+      try {
+        await fetch('/api/options', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ acc_enabled: _fpvAccEnabled }),
+        });
+        if (typeof refreshStatus === 'function') refreshStatus();
+      } catch (e) {}
+    }
+
     window._v2SyncFpvScenario = function (data) {
       const sel = document.getElementById('fpvScenarioSel');
       const pill = document.getElementById('fpvScenarioGtPill');
@@ -185,6 +223,12 @@
         if (ovtBtn) ovtBtn.classList.toggle('active', _fpvOvtEnabled);
       }
       _v2FormatOvtPill(document.getElementById('fpvOvtPill'), _fpvOvtEnabled, data.overtake_state, data.overtake_side);
+      if (typeof data.acc_enabled === 'boolean') {
+        _fpvAccEnabled = data.acc_enabled;
+        const accBtn = document.getElementById('chkFpvAcc');
+        if (accBtn) accBtn.classList.toggle('active', _fpvAccEnabled);
+      }
+      _v2FormatAccPill(document.getElementById('fpvAccPill'), _fpvAccEnabled, data.acc_state);
     };
 
     function _setCalFeedback(text, level = '') {
@@ -1569,6 +1613,7 @@ function showRefSubtab(name, btn) {
       const fpvStream = !!(document.getElementById('odChkFpvStream') && document.getElementById('odChkFpvStream').checked);
       const aebOn = !!(document.getElementById('odChkAeb') ? document.getElementById('odChkAeb').checked : true);
       const ovtOn = !!(document.getElementById('odChkOvt') ? document.getElementById('odChkOvt').checked : true);
+      const accOn = !!(document.getElementById('odChkAcc') ? document.getElementById('odChkAcc').checked : true);
       if (odGear === 'D') {
         odUserFpvPrefInD = fpvStream;
       }
@@ -1596,6 +1641,7 @@ function showRefSubtab(name, btn) {
           fpv_stream_enabled: fpvStream,
           aeb_enabled: aebOn,
           overtake_enabled: ovtOn,
+          acc_enabled: accOn,
         },
       });
     }
@@ -1680,6 +1726,11 @@ function showRefSubtab(name, btn) {
           odOvtChk.checked = st.overtake_enabled;
         }
         _v2FormatOvtPill(document.getElementById('odOvtPill'), st.overtake_enabled !== false, st.overtake_state, st.overtake_side);
+        const odAccChk = document.getElementById('odChkAcc');
+        if (odAccChk && typeof st.acc_enabled === 'boolean' && document.activeElement !== odAccChk) {
+          odAccChk.checked = st.acc_enabled;
+        }
+        _v2FormatAccPill(document.getElementById('odAccPill'), st.acc_enabled !== false, st.acc_state);
 
         const hint = document.getElementById('odStageHint');
         if (hint) {

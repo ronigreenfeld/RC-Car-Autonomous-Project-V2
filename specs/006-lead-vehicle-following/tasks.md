@@ -1,0 +1,63 @@
+---
+description: "Wave-ordered implementation tasks for Lead-Vehicle Detection & Adaptive Cruise Control (Issue #9)"
+---
+
+# Tasks: Lead-Vehicle Detection & Adaptive Cruise Control (ACC / Stop-and-Go)
+
+**Input**: Design documents from `specs/006-lead-vehicle-following/`  
+**Prerequisites**: `spec.md`, `plan.md`, `research.md`, `data-model.md`, `contracts/lead-vehicle-acc-contract.md`, `quickstart.md`  
+**Branch**: `v2-platform` (GitHub Issue `#9`, sim-verified under master Issue `#6`; strictly **`0` diff** vs `origin/main` in `src/vision_core.py`, `src/hardware/*`, `src/realistic_sim.py`, and `src/static/styles.css`)
+
+---
+
+## Wave 1 — Swappable Lead-Vehicle Detector, `AccPlanner` FSM, Obstacle Exclusion & Unit/Benchmark Tests (`A1–A6`)
+
+**Goal**: Build and independently verify the zero-ground-truth-cheating `LeadVehicleDetector` behind `LeadVehicleDetectorProtocol`, `HybridObstacleDetector` lead-vehicle exclusion, and `AccPlanner` + `render_acc_overlay()` before touching `src/app.py`, `src/overhead_drive/service.py`, or UI files.
+
+- [x] T001 [P] Extend `DetectionSource` in `src/perception/types.py` per `data-model.md` (`DetectedObject.source` adding `"yolo_vehicle"` and `"rear_marker"`) while keeping all existing `DetectedObject` defaults and callers (`P1–P12`, `O1–O11`) 100% backward-compatible.
+- [x] T002 [US1] Extend `YoloSegOnnxDetector.detect()` in `src/perception/yolo_seg_onnx.py` and `PerceptionWorker` in `src/perception/worker.py` (depends on T001) per `contracts/lead-vehicle-acc-contract.md` with opt-in `include_vehicles: bool = False` (default `False` for full backward compatibility), decoding COCO vehicle classes `{2: "car", 3: "motorcycle", 5: "bus", 7: "truck"}` from the **same** ONNX forward pass (`0 ms` extra ONNX cost) as `DetectedObject(kind="lead_vehicle", source="yolo_vehicle")` while strictly excluding `person` (`class 0`) and non-vehicle obstacle classes.
+- [x] T003 [US1] Implement `LeadVehicleDetectorConfig`, `LeadVehicleDetectorProtocol`, and `LeadVehicleDetector` in `src/perception/lead_vehicle_detector.py` and export in `src/perception/__init__.py` (depends on T001, T002) per `data-model.md` (`LeadVehicleDetectorConfig.horizon_y`, `LeadVehicleDetectorConfig.corridor_top_y_offset_px`, `LeadVehicleDetectorConfig.corridor_top_half_w_frac`, `LeadVehicleDetectorConfig.corridor_bot_half_w_frac`, `LeadVehicleDetectorConfig.yolo_vehicle_min_conf`, `LeadVehicleDetectorConfig.enable_rear_marker_fallback`, `LeadVehicleDetectorConfig.person_pad_px`, `LeadVehicleDetectorConfig.min_pair_sep_px`, `LeadVehicleDetectorConfig.max_pair_sep_px`, `LeadVehicleDetectorConfig.max_pair_dy_px`, `LeadVehicleDetectorConfig.dedup_iou_thresh`) and `contracts/lead-vehicle-acc-contract.md`:
+  - **Layer 1 (Free YOLO Vehicle):** Filter in-corridor `yolo_vehicle` detections (`conf >= yolo_vehicle_min_conf`).
+  - **Layer 2 (Opt-Out Rear-Marker Fallback, `< 2.5 ms/frame` CPU):** Explicitly marked as a temporary simulator/miniature-RC visual fallback for live-hardware recalibration (`enable_rear_marker_fallback=True`), detecting paired horizontal symmetric red taillights inside the forward road corridor while strictly masking out padded active YOLO `person` masks/bboxes and rejecting single cones/blocks.
+  - IoU deduplication (`dedup_iou_thresh`) where Layer 1 always takes precedence over Layer 2.
+- [x] T004 [P] [US1] [US3] Update `HybridObstacleDetector.detect()` in `src/perception/obstacle_detector.py` (depends on T001) per `contracts/lead-vehicle-acc-contract.md` to accept optional `exclude_detections: Sequence[DetectedObject] = ()` and automatically mask out any confirmed `lead_vehicle` bboxes (padded `+8 px`) from both Layer 1 and Layer 2 obstacle outputs so a lead vehicle is followed rather than overtaken as a static obstacle.
+- [x] T005 [US1] [US2] [US3] Implement `AccState`, `AccConfig`, `AccDecision`, `AccPlanner`, and `render_acc_overlay()` in `src/planning/acc_planner.py` and export in `src/planning/__init__.py` (depends on T001, T003) per `data-model.md` (`AccState`, `AccConfig.enabled`, `AccConfig.entry_confirm_ticks`, `AccConfig.follow_depth_norm`, `AccConfig.stop_depth_norm`, `AccConfig.resume_depth_norm`, `AccConfig.min_follow_speed_scale`, `AccConfig.stop_hold_s`, `AccConfig.loss_ramp_s`, `AccConfig.max_scale_rate_per_s`, `AccDecision.state`, `AccDecision.speed_scale`, `AccDecision.gap_depth_norm`, `AccDecision.lead_count`, `AccDecision.active_lead`, `AccDecision.detections`, `AccDecision.reason`) and `contracts/lead-vehicle-acc-contract.md`:
+  - Deterministic sim-time-aware (`now_s`) FSM (`CRUISE -> FOLLOW -> STOP_AND_GO`, plus `BYPASSED_R` when `gear == "R"`), `>= 2`-tick entry confirmation, smooth proportional `speed_scale` with `max_scale_rate_per_s` rate limiting, `stop_depth_norm` / `resume_depth_norm` hysteresis + `stop_hold_s`, smooth `loss_ramp_s` recovery on curve loss, and clean `reset()`.
+  - `render_acc_overlay()` drawing teal/cyan `LEAD` bbox + gap readout, compact `ACC: FOLLOW` / `ACC: STOP` badge (non-overlapping with `YIELD: PEDESTRIAN`, `OVT`, or `LIVE AUTO` banners), and opaque bottom-center **`Speed: 0% (ACC)`** HUD override card when `state == "STOP_AND_GO"` and `override_hud_cmd` is provided while `aeb_state == "CLEAR"`.
+- [x] T006 [US1] [US2] [US3] Create Wave 1 unit, separation, zero-phantom, and overlay tests (`A1–A6`) in `tests/test_lead_vehicle_acc.py` (depends on T001–T005):
+  - `A1`: `LeadVehicleDetector` detects simulated `rc_lead_car` across `pink_realistic`, `white_realistic`, `dark_realistic`, and `OverheadSim`, averages `< 2.5 ms/frame` CPU on `640×360`, honors `LeadVehicleDetectorProtocol` swap boundary and `enable_rear_marker_fallback=False`, and prefers Layer 1 YOLO vehicle over Layer 2 on IoU overlap.
+  - `A2`: Strict separation — active YOLO `person` masks produce `0` `lead_vehicle` detections; `static_obstacles` (single cones/blocks) produces `0` false `lead_vehicle` detections; `HybridObstacleDetector` excludes confirmed `lead_vehicle` bboxes (`0` false obstacle detections on the lead car).
+  - `A3`: `AccPlanner` FSM — `2`-tick entry confirmation (rejects 1-frame flicker), smooth proportional `speed_scale` in `FOLLOW`, `STOP_AND_GO` (`speed_scale == 0.0`) with hysteresis (`stop_depth_norm` vs `resume_depth_norm`) and `stop_hold_s`, smooth `loss_ramp_s` ramp when lead disappears, `BYPASSED_R` (`speed_scale == 1.0`) in `gear="R"`, and clean `reset()`.
+  - `A4`: Zero phantom ACC activations on `scenario="clean"` across `pink_realistic`, `white_realistic`, `dark_realistic` (`FPV Drive`) AND `Overhead Drive`.
+  - `A5`: `YoloSegOnnxDetector(include_vehicles=True)` contract test verifying zero extra ONNX forward pass, COCO `{2, 3, 5, 7}` -> `DetectedObject(kind="lead_vehicle", source="yolo_vehicle")`, and backward-compatible default `include_vehicles=False`.
+  - `A6`: `render_acc_overlay()` smoke test verifying teal/cyan `LEAD` box, non-overlapping `ACC: FOLLOW` / `ACC: STOP` badge, and opaque bottom-center `Speed: 0% (ACC)` HUD card override on `STOP_AND_GO`.
+- [x] T007 Verify Wave 1 gate: run `python -m unittest tests.test_lead_vehicle_acc tests.test_obstacle_overtake tests.test_pedestrian_aeb tests.test_sim_scenarios tests.test_overhead_drive -v` (`100%` green) and confirm `git diff origin/main -- src/vision_core.py src/hardware src/realistic_sim.py src/static/styles.css` is strictly empty (`0` diff). **STOP for review before Wave 2.**
+
+---
+
+## Wave 2 — Dual-Pipeline Integration (`FPV Drive` & `Overhead Drive`), Compact `100vh` Pit-Wall UI & E2E Pass Gates (`A7–A10`)
+
+**Goal**: Integrate `LeadVehicleDetector` + `AccPlanner` externally into both driving pipelines under the strict safety hierarchy, add compact `100vh` Pit-Wall controls, and verify full closed-loop `0`-collision passing across all themes and full regression parity.
+
+- [x] T008 [US1] [US3] Wire `LeadVehicleDetector` + `AccPlanner` into `FPV Drive` (`SIM · FPV ONLY` and Live Auto) in `src/app.py` (minimal `# [V2 HOOK]` only, `0` diff in `src/vision_core.py` & `src/realistic_sim.py`, depends on T007):
+  - Keep `vision_core` as the sole steering/lane anchor; enable `include_vehicles=True` on the shared perception worker, run `LeadVehicleDetector` before `HybridObstacleDetector` (passing confirmed `lead_vehicle` detections via `exclude_detections`), and run `AccPlanner` after `vision_core.process_frame()` + `AdaptiveOvertakePlanner`, strictly **before** `PedestrianAebGate`.
+  - Enforce `cmd_speed = 0.0` AND `algo_spd = 0.0` on `STOP_AND_GO`, and pass `override_hud_cmd=(cmd_wheel, algo_spd)` to `render_acc_overlay()` when `aeb_dec.state == "CLEAR"` so the bottom-center HUD card displays `Speed: 0% (ACC)` in lockstep with the `0%` speedometer.
+  - Expose `acc_enabled` (default `True`), `acc_state`, and `acc_gap_depth` in `POST /api/options` and `GET /api/status` per `contracts/lead-vehicle-acc-contract.md`.
+- [x] T009 [US2] [US3] Wire `LeadVehicleDetector` + `AccPlanner` into `Overhead Drive` (`SIM · OH+FPV` and Live Overhead, `gear == "D"` only) in `src/overhead_drive/types.py` and `src/overhead_drive/service.py` (depends on T007):
+  - Run `LeadVehicleDetector` + `AccPlanner` on nose FPV frames in `gear == "D"`, passing confirmed `lead_vehicle` boxes to `HybridObstacleDetector(exclude_detections=...)` and applying `acc_dec.speed_scale` strictly **before** `PedestrianAebGate` (`STOP_AND_GO` sets throttle `0.0` cleanly without latching `E-STOP` or `SAFETY_PAUSE` and without disturbing solo FG-only overhead tracking).
+  - Auto-bypass (`BYPASSED_R`, `speed_scale = 1.0`) in `gear == "R"` and reset cleanly on `IDLE` / `E_STOP`.
+  - Render `render_acc_overlay()` on the FPV PiP and expose `acc_enabled` (default `True`), `acc_state`, and `acc_gap_depth` in `OverheadDriveConfig`, `POST /api/overhead_drive/config`, and `GET /api/overhead_drive/status`.
+- [x] T010 [P] [US4] Add compact Pit-Wall `Lead ACC` toggle (`chkFpvAcc` / `odChkAcc`, default ON) and live status pill (`fpvAccPill` / `odAccPill`: `ACC: CRUISE / FOLLOW / STOP / BYPASSED (R) / OFF`) in `src/static/index.html`, `src/static/v2_tabs.css`, and `src/static/v2_tabs.js` (minimal `# [V2 HOOK]` in `src/static/app.js` if needed, `0` diff in `src/static/styles.css`, strictly preserving `100vh` zero vertical scroll and zero top-header overlap at `1280×720`+ per `contracts/lead-vehicle-acc-contract.md`).
+- [x] T011 [US1] Add `A7` E2E pass gate in `tests/test_lead_vehicle_acc.py` (depends on T008): `FPV Drive` (`SIM · FPV ONLY`) passes `lead_vehicle` (`periodic_slowdown` and `stop_and_go` profiles) across `pink_realistic`, `white_realistic`, and `dark_realistic` with **`0` lead-vehicle collisions**, **`0` off-track exits**, **`0` false Pedestrian AEB stops**, and verified `CRUISE -> FOLLOW -> STOP_AND_GO -> FOLLOW/CRUISE` transitions.
+- [x] T012 [US2] Add `A8` E2E pass gate in `tests/test_lead_vehicle_acc.py` (depends on T009): `Overhead Drive` (`SIM · OH+FPV`, `gear="D"`) passes `lead_vehicle` with **`0` lead-vehicle collisions**, **`0` off-track exits**, **`0` false Pedestrian AEB stops**, and verified `BYPASSED_R` in `gear="R"`.
+- [x] T013 [US3] [US4] Add `A9` (pedestrian preemption during active `FOLLOW` immediately halts car with `YIELD_STOP`, `speed == 0.0`, `0` pedestrian collisions, and verified `lead_vehicle` exclusion from `AdaptiveOvertakePlanner`) and `A10` (REST API & Pit-Wall UI contract for `chkFpvAcc`, `fpvAccPill`, `odChkAcc`, `odAccPill`, toggle off/on, and `STOP_AND_GO` `speed == algo_speed == 0.0` parity) in `tests/test_lead_vehicle_acc.py` (depends on T008–T010).
+- [x] T014 Final Wave 2 verification gate: run `node --check src/static/v2_tabs.js`, `node --check src/static/app.js`, full `python -m unittest discover -s tests -v` (`100%` green across all `197` existing tests + `A1–A10`), and confirm `git diff origin/main -- src/vision_core.py src/hardware src/realistic_sim.py src/static/styles.css` is strictly empty (`0` diff). **STOP before committing/pushing for browser review.**
+
+---
+
+## Dependencies & Execution Order
+
+- **Wave 1 (`T001–T007`)**: `T001` → (`T002`, `T004` in parallel) → `T003` → `T005` → `T006` → `T007` (**STOP for review**).
+- **Wave 2 (`T008–T014`)**: `T008`, `T009`, and `T010` can run in parallel after Wave 1 approval → (`T011`, `T012`, `T013`) → `T014` (**STOP for browser review**).
+- **MVP Scope**: Wave 1 (`T001–T007`) delivers the complete swappable `LeadVehicleDetector` + `AccPlanner` core verified by `A1–A6`; Wave 2 (`T008–T014`) completes dual-pipeline integration, Pit-Wall UI, and E2E pass gates `A7–A10`.
+- **Issue Policy**: Keep GitHub Issue `#9` OPEN until live physical hardware validation (two RC cars on the mat), and keep GitHub Issue `#6` OPEN until all scenario specs pass end-to-end.

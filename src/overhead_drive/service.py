@@ -54,15 +54,21 @@ from src.perception import (
     AebConfig,
     AebDecision,
     HybridObstacleDetector,
+    LeadVehicleDetector,
+    LeadVehicleDetectorConfig,
     ObstacleDetectorConfig,
     PedestrianAebGate,
     PerceptionWorker,
     render_pedestrian_overlay,
 )
 from src.planning import (
+    AccConfig,
+    AccDecision,
+    AccPlanner,
     AdaptiveOvertakePlanner,
     OvertakeConfig,
     OvertakeDecision,
+    render_acc_overlay,
     render_obstacle_overtake_overlay,
 )
 from src.referee.calibration import list_profiles
@@ -277,12 +283,15 @@ class OverheadDriveService:
         self._fpv_source_url: str = DEFAULT_FPV_RTSP_URL
         self._fpv_bound_to_referee: bool = False
         self._run_recorder = RaceArtifactRecorder(base_dir=OVERHEAD_EXPORTS_ROOT)
-        self._perception_worker = PerceptionWorker(include_obstacles=True)
+        self._perception_worker = PerceptionWorker(include_obstacles=True, include_vehicles=True)
         self._aeb_gate = PedestrianAebGate(AebConfig.for_overhead_sim(enabled=True))
         self._last_aeb_decision = AebDecision(state="CLEAR")
+        self._lead_det = LeadVehicleDetector(LeadVehicleDetectorConfig.for_overhead_sim())
         self._obs_det = HybridObstacleDetector(ObstacleDetectorConfig.for_overhead_sim())
         self._ovt_planner = AdaptiveOvertakePlanner(OvertakeConfig.for_overhead_sim(enabled=True))
         self._last_ovt_decision = OvertakeDecision(state="LANE_KEEP")
+        self._acc_planner = AccPlanner(AccConfig.for_overhead_sim(enabled=True))
+        self._last_acc_decision = AccDecision(state="CRUISE")
 
         self._run_started_wall_s: Optional[float] = None
         self._elapsed_s: float = 0.0
@@ -713,9 +722,12 @@ class OverheadDriveService:
             self._ctrl.reset_to_idle()
             self._aeb_gate.reset()
             self._ovt_planner.reset()
+            self._acc_planner.reset()
+            self._lead_det.reset()
             self._perception_worker.clear()
             self._last_aeb_decision = AebDecision(state="BYPASSED_R" if self._cfg.gear == "R" else "CLEAR")
             self._last_ovt_decision = OvertakeDecision(state="BYPASSED_R" if self._cfg.gear == "R" else "LANE_KEEP")
+            self._last_acc_decision = AccDecision(state="BYPASSED_R" if self._cfg.gear == "R" else "CRUISE")
             if self._car_hw is not None and hasattr(self._car_hw, "clear_estop"):
                 try:
                     self._car_hw.clear_estop()
@@ -793,7 +805,19 @@ class OverheadDriveService:
                 if target_mode == "sim"
                 else AebConfig(enabled=bool(self._cfg.aeb_enabled), horizon_y=202.0)
             )
+            self._lead_det.cfg = (
+                LeadVehicleDetectorConfig.for_overhead_sim()
+                if target_mode == "sim"
+                else LeadVehicleDetectorConfig(horizon_y=202.0)
+            )
+            self._acc_planner.cfg = (
+                AccConfig.for_overhead_sim(enabled=bool(self._cfg.acc_enabled))
+                if target_mode == "sim"
+                else AccConfig(enabled=bool(self._cfg.acc_enabled))
+            )
             self._aeb_gate.reset()
+            self._acc_planner.reset()
+            self._lead_det.reset()
             self._sim_aeb_dets = []
             self._sim_aeb_ts = 0.0
             self._sim_aeb_step = 0
@@ -911,9 +935,12 @@ class OverheadDriveService:
             self._ctrl.reset_to_idle()
             self._aeb_gate.reset()
             self._ovt_planner.reset()
+            self._acc_planner.reset()
+            self._lead_det.reset()
             self._perception_worker.clear()
             self._last_aeb_decision = AebDecision(state="BYPASSED_R" if self._cfg.gear == "R" else "CLEAR")
             self._last_ovt_decision = OvertakeDecision(state="BYPASSED_R" if self._cfg.gear == "R" else "LANE_KEEP")
+            self._last_acc_decision = AccDecision(state="BYPASSED_R" if self._cfg.gear == "R" else "CRUISE")
             if self._car_hw is not None and hasattr(self._car_hw, "clear_estop"):
                 try:
                     self._car_hw.clear_estop()
@@ -1000,9 +1027,12 @@ class OverheadDriveService:
             self._ctrl.reset_to_idle()
             self._aeb_gate.reset()
             self._ovt_planner.reset()
+            self._acc_planner.reset()
+            self._lead_det.reset()
             self._perception_worker.clear()
             self._last_aeb_decision = AebDecision(state="BYPASSED_R" if self._cfg.gear == "R" else "CLEAR")
             self._last_ovt_decision = OvertakeDecision(state="BYPASSED_R" if self._cfg.gear == "R" else "LANE_KEEP")
+            self._last_acc_decision = AccDecision(state="BYPASSED_R" if self._cfg.gear == "R" else "CRUISE")
             if self._car_hw is not None and hasattr(self._car_hw, "clear_estop"):
                 try:
                     self._car_hw.clear_estop()
@@ -1167,9 +1197,12 @@ class OverheadDriveService:
             self._ctrl.reset_to_idle()
             self._aeb_gate.reset()
             self._ovt_planner.reset()
+            self._acc_planner.reset()
+            self._lead_det.reset()
             self._perception_worker.clear()
             self._last_aeb_decision = AebDecision(state="BYPASSED_R" if self._cfg.gear == "R" else "CLEAR")
             self._last_ovt_decision = OvertakeDecision(state="BYPASSED_R" if self._cfg.gear == "R" else "LANE_KEEP")
+            self._last_acc_decision = AccDecision(state="BYPASSED_R" if self._cfg.gear == "R" else "CRUISE")
             if self._car_hw is not None and hasattr(self._car_hw, "clear_estop"):
                 try:
                     self._car_hw.clear_estop()
@@ -1266,6 +1299,7 @@ class OverheadDriveService:
             self._ctrl.update_config(self._cfg)
             self._aeb_gate.cfg.enabled = bool(self._cfg.aeb_enabled)
             self._ovt_planner.cfg.enabled = bool(self._cfg.overtake_enabled)
+            self._acc_planner.cfg.enabled = bool(self._cfg.acc_enabled)
             if not self._cfg.aeb_enabled:
                 self._aeb_gate.reset()
                 self._last_aeb_decision = AebDecision(state="CLEAR")
@@ -1282,6 +1316,17 @@ class OverheadDriveService:
                 self._last_ovt_decision = OvertakeDecision(state="BYPASSED_R", reason="Bypassed in Reverse (R)")
             elif self._last_ovt_decision.state == "BYPASSED_R":
                 self._last_ovt_decision = OvertakeDecision(state="LANE_KEEP")
+
+            if not self._cfg.acc_enabled:
+                self._acc_planner.reset()
+                self._lead_det.reset()
+                self._last_acc_decision = AccDecision(state="CRUISE", reason="ACC disabled")
+            elif self._cfg.gear == "R":
+                self._acc_planner.reset()
+                self._lead_det.reset()
+                self._last_acc_decision = AccDecision(state="BYPASSED_R", reason="Bypassed in Reverse (R)")
+            elif self._last_acc_decision.state == "BYPASSED_R":
+                self._last_acc_decision = AccDecision(state="CRUISE")
 
             if self._mode == "sim" and self._sim is not None:
                 self._sim.latency_ms = self._cfg.sim_latency_ms
@@ -1383,8 +1428,36 @@ class OverheadDriveService:
                         )
                     self._last_aeb_decision = aeb_dec
 
-                    if is_driving_sim and self._cfg.gear == "D" and self._cfg.overtake_enabled:
-                        sim_obs = self._obs_det.detect(fpv_fr, yolo_detections=getattr(self, "_sim_aeb_dets", []))
+                    if is_driving_sim and self._cfg.gear == "D" and self._cfg.acc_enabled:
+                        sim_leads = self._lead_det.detect(
+                            fpv_fr,
+                            yolo_detections=getattr(self, "_sim_aeb_dets", []),
+                            now_s=self._sim.sim_time_s,
+                        )
+                        acc_dec = self._acc_planner.update(
+                            sim_leads,
+                            now_s=self._sim.sim_time_s,
+                            gear=self._cfg.gear,
+                            is_new_frame=True,
+                        )
+                        sim_lead_excl = self._lead_det.get_obstacle_exclusions(now_s=self._sim.sim_time_s)
+                    else:
+                        self._acc_planner.reset()
+                        self._lead_det.reset()
+                        sim_lead_excl = []
+                        acc_dec = AccDecision(
+                            state="BYPASSED_R" if self._cfg.gear == "R" else "CRUISE",
+                            reason="Bypassed in Reverse (R)" if self._cfg.gear == "R" else "Parked",
+                        )
+                    self._last_acc_decision = acc_dec
+
+                    lead_present = bool(sim_lead_excl) or acc_dec.state in ("FOLLOW", "STOP_AND_GO")
+                    if is_driving_sim and self._cfg.gear == "D" and self._cfg.overtake_enabled and not (self._cfg.acc_enabled and lead_present):
+                        sim_obs = self._obs_det.detect(
+                            fpv_fr,
+                            yolo_detections=getattr(self, "_sim_aeb_dets", []),
+                            exclude_detections=sim_lead_excl,
+                        )
                         ovt_dec = self._ovt_planner.update(
                             sim_obs,
                             now_s=self._sim.sim_time_s,
@@ -1395,28 +1468,39 @@ class OverheadDriveService:
                         self._ovt_planner.reset()
                         ovt_dec = OvertakeDecision(
                             state="BYPASSED_R" if self._cfg.gear == "R" else "LANE_KEEP",
-                            reason="Bypassed in Reverse (R)" if self._cfg.gear == "R" else "Parked",
+                            reason="Bypassed in Reverse (R)" if self._cfg.gear == "R" else ("Following lead" if lead_present else "Parked"),
                         )
                     self._last_ovt_decision = ovt_dec
 
                     for _ in range(n_sub):
-                        lat_off = ovt_dec.overhead_lateral_offset_px if (self._cfg.gear == "D" and aeb_dec.state != "YIELD_STOP") else 0.0
+                        lat_off = (
+                            ovt_dec.overhead_lateral_offset_px
+                            if (self._cfg.gear == "D" and aeb_dec.state != "YIELD_STOP" and acc_dec.state != "STOP_AND_GO")
+                            else 0.0
+                        )
                         out = self._ctrl.step(ws, now_s=self._sim.sim_time_s, lateral_offset_px=lat_off)
                         if out.fsm_state == "DRIVING":
                             act_w, act_s = out.wheel_pct, out.speed_pct
-                            # Priority: Pedestrian AEB > Obstacle Overtake > Pure Pursuit
+                            # Strict Priority: Pedestrian AEB > Lead-Vehicle ACC > Obstacle Overtake > Pure Pursuit
                             if aeb_dec.state == "YIELD_STOP":
                                 act_w, act_s = 50.0, 0.0
                                 out.wheel_pct, out.speed_pct = 50.0, 0.0
                             elif aeb_dec.state == "SLOWING":
                                 act_s = out.speed_pct * aeb_dec.speed_scale
                                 out.speed_pct = act_s
-                            elif ovt_dec.state == "BLOCKED":
-                                act_w, act_s = 50.0, 0.0
-                                out.wheel_pct, out.speed_pct = 50.0, 0.0
-                            elif ovt_dec.speed_cap_scale < 1.0:
-                                act_s = out.speed_pct * ovt_dec.speed_cap_scale
-                                out.speed_pct = act_s
+                            elif acc_dec.state == "STOP_AND_GO":
+                                act_s = 0.0
+                                out.speed_pct = 0.0
+                            else:
+                                if ovt_dec.state == "BLOCKED":
+                                    act_w, act_s = 50.0, 0.0
+                                    out.wheel_pct, out.speed_pct = 50.0, 0.0
+                                elif ovt_dec.speed_cap_scale < 1.0:
+                                    act_s = out.speed_pct * ovt_dec.speed_cap_scale
+                                    out.speed_pct = act_s
+                                if acc_dec.state == "FOLLOW":
+                                    act_s = act_s * acc_dec.speed_scale
+                                    out.speed_pct = act_s
                             self._last_output = out
                             self._log_telemetry_row_locked(ws, out, now_s=self._sim.sim_time_s)
                             ws = self._sim.step(act_w, act_s, dt=sim_dt)
@@ -1427,6 +1511,8 @@ class OverheadDriveService:
                             self._send_actuator(50.0, 0.0)
                             if out.fsm_state == "E_STOP":
                                 self._ovt_planner.reset()
+                                self._acc_planner.reset()
+                                self._lead_det.reset()
                                 self._authority.release(ControlOwner.OVERHEAD_AUTO)
                             break
                     self._last_world_state = ws
@@ -1450,6 +1536,13 @@ class OverheadDriveService:
                     if self._fpv_recorder.is_active:
                         self._fpv_recorder.push_frame(fpv_fr)
                     fpv_vis = render_obstacle_overtake_overlay(fpv_fr, ovt_dec, aeb_state=aeb_dec.state)
+                    fpv_vis = render_acc_overlay(
+                        fpv_vis,
+                        acc_dec,
+                        aeb_state=aeb_dec.state,
+                        overtake_state=ovt_dec.state,
+                        override_hud_cmd=(out.wheel_pct, out.speed_pct) if aeb_dec.state == "CLEAR" else None,
+                    )
                     fpv_vis = render_pedestrian_overlay(fpv_vis, aeb_dec, self._aeb_gate.cfg)
                     self._publish_sim_fpv_pip(fpv_vis)
                     target_dt = sim_dt
@@ -1602,6 +1695,9 @@ class OverheadDriveService:
                 overtake_enabled=bool(self._cfg.overtake_enabled),
                 overtake_state=self._last_ovt_decision.state,
                 overtake_side=self._last_ovt_decision.pass_side,
+                acc_enabled=bool(self._cfg.acc_enabled),
+                acc_state=self._last_acc_decision.state,
+                acc_gap_depth=round(float(self._last_acc_decision.gap_depth_norm), 3),
                 last_message=self._last_message,
                 config=self._cfg.to_dict(),
             )

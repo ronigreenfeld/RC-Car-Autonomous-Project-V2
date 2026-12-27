@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, Optional
 
 DetectedKind = Literal["pedestrian", "obstacle", "lead_vehicle"]
-DetectionSource = Literal["yolo_person", "yolo_obj", "road_anomaly"]
+DetectionSource = Literal["yolo_person", "yolo_obj", "road_anomaly", "yolo_vehicle", "rear_marker"]
 LateralZone = Literal["left", "center", "right", "unknown"]
 AebState = Literal["CLEAR", "SLOWING", "YIELD_STOP", "BYPASSED_R"]
 

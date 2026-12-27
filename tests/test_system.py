@@ -2795,6 +2795,118 @@ class TestWebAPI(unittest.TestCase):
             client.post("/api/stop")
             client.post("/api/options", json={"sim_speed_mult": 1.0, "record_live": True})
 
+    def test_hybrid_lap_counter_anchor_arming_peak_cooldown_and_reset(self) -> None:
+        """HybridLapCounter: skips stationary launch, gates on turns+time, peaks once w/ cooldown, and resets."""
+        from src.lap_counter import HybridLapCounter, LapCounterConfig
+
+        rng = np.random.default_rng(7)
+        start_img = rng.integers(30, 220, size=(360, 640, 3), dtype=np.uint8)
+        other_img = rng.integers(30, 220, size=(360, 640, 3), dtype=np.uint8)
+
+        cfg = LapCounterConfig(min_lap_s=10.5, cooldown_s=10.5, match_subsample=2)
+        lc = HybridLapCounter(cfg)
+
+        # 1. Stationary frames before launch must NOT lock anchor
+        for k in range(10):
+            st = lc.update(other_img, t_s=k * 0.1, wheel_pct=50.0, out_speed_pct=0.0, track_lost=False)
+            self.assertFalse(st.anchor_ready)
+            self.assertEqual(st.lap_count, 0)
+
+        # Moving frames capture 3-frame anchor gallery spaced >=0.20s apart
+        t = 1.0
+        for _ in range(15):
+            st = lc.update(start_img, t_s=t, wheel_pct=50.0, out_speed_pct=15.0, track_lost=False)
+            t += 0.05
+        self.assertTrue(st.anchor_ready)
+        self.assertFalse(st.armed)
+
+        # 2. Visual match while disarmed (before min_lap_s or without turns) is ignored
+        for _ in range(10):
+            st = lc.update(start_img, t_s=t, wheel_pct=50.0, out_speed_pct=15.0, track_lost=False)
+            t += 0.05
+        self.assertFalse(st.armed)
+        self.assertEqual(st.lap_count, 0)
+
+        # Complete 2 right turns + 1 left turn and exceed min_lap_s (10.5s)
+        for wheel_val, dur_steps in ((85.0, 20), (50.0, 10), (85.0, 20), (50.0, 10), (15.0, 20), (50.0, 150)):
+            for _ in range(dur_steps):
+                st = lc.update(other_img, t_s=t, wheel_pct=wheel_val, out_speed_pct=15.0, track_lost=False)
+                t += 0.05
+        self.assertTrue(st.armed)
+        self.assertEqual(st.lap_count, 0)
+
+        # 3. Armed visual peak triggers exactly 1 lap and cooldown blocks double-counting
+        for _ in range(6):
+            st = lc.update(start_img, t_s=t, wheel_pct=50.0, out_speed_pct=15.0, track_lost=False)
+            t += 0.05
+        # Drop below threshold to confirm peak
+        st = lc.update(other_img, t_s=t, wheel_pct=50.0, out_speed_pct=15.0, track_lost=False)
+        t += 0.05
+        st = lc.update(other_img, t_s=t, wheel_pct=50.0, out_speed_pct=15.0, track_lost=False)
+        self.assertEqual(st.lap_count, 1)
+        self.assertIsNotNone(st.last_lap_s)
+        self.assertIsNotNone(st.best_lap_s)
+        self.assertFalse(st.armed)
+
+        # Immediate re-presentation of start_img during cooldown must NOT double-count
+        for _ in range(10):
+            t += 0.05
+            st = lc.update(start_img, t_s=t, wheel_pct=50.0, out_speed_pct=15.0, track_lost=False)
+        self.assertEqual(st.lap_count, 1)
+
+        # 4. reset() clears all state cleanly
+        lc.reset()
+        st0 = lc.get_state()
+        self.assertEqual(st0.lap_count, 0)
+        self.assertEqual(st0.lap_times, [])
+        self.assertIsNone(st0.last_lap_s)
+        self.assertIsNone(st0.best_lap_s)
+        self.assertFalse(st0.anchor_ready)
+        self.assertFalse(st0.armed)
+
+    def test_lap_counter_exception_never_breaks_control_loop(self) -> None:
+        """An exception raised inside _lap_counter.update() is isolated and never stalls frame processing."""
+        client = TestClient(app)
+        uploaded_name = None
+        orig_update = app_module._lap_counter.update
+
+        def _boom(*args, **kwargs):
+            raise RuntimeError("synthetic lap counter failure")
+
+        with tempfile.TemporaryDirectory(prefix="rc_lap_iso_") as tmp:
+            sample_mp4 = Path(tmp) / "lap_iso.mp4"
+            writer = cv2.VideoWriter(str(sample_mp4), cv2.VideoWriter_fourcc(*"mp4v"), 25.0, (320, 180))
+            frame = np.full((180, 320, 3), (140, 100, 195), dtype=np.uint8)
+            for _ in range(12):
+                writer.write(frame)
+            writer.release()
+            with open(sample_mp4, "rb") as fh:
+                r_up = client.post("/api/upload_video", files={"file": ("lap_iso.mp4", fh.read(), "video/mp4")})
+            self.assertEqual(r_up.status_code, 200)
+            uploaded_name = r_up.json()["filename"]
+
+        try:
+            app_module._lap_counter.update = _boom
+            client.post("/api/options", json={"record_live": False, "sim_speed_mult": 2.0})
+            self.assertEqual(client.post("/api/mode", json={"mode": f"video:{uploaded_name}"}).status_code, 200)
+            self.assertEqual(client.post("/api/start").status_code, 200)
+            deadline = time.monotonic() + 2.5
+            st = client.get("/api/status").json()
+            while st["frame"] <= 4 and time.monotonic() < deadline:
+                time.sleep(0.05)
+                st = client.get("/api/status").json()
+            self.assertGreater(st["frame"], 4)
+        finally:
+            app_module._lap_counter.update = orig_update
+            client.post("/api/stop")
+            client.post("/api/options", json={"record_live": True, "sim_speed_mult": 1.0})
+            if uploaded_name:
+                try:
+                    (app_module.DATA_DIR / uploaded_name).unlink(missing_ok=True)
+                except OSError:
+                    pass
+                app_module._cached_videos = app_module._list_videos()
+
 
 if __name__ == "__main__":
     unittest.main()

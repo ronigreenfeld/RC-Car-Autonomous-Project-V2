@@ -977,7 +977,22 @@ async function refreshStatus() {
 
     // LAPS / OFF-TRACK / TIME
     const offVal = data.off_track ?? 0;
-    document.getElementById('vLaps').textContent = data.laps ?? 0;
+    const lapCount = data.lap_count ?? data.laps ?? 0;
+    document.getElementById('vLaps').textContent = lapCount;
+    const lapMetaEl = document.getElementById('vLapMeta');
+    if (lapMetaEl) {
+      if (!data.mode.startsWith('simulator')) {
+        if (typeof data.last_lap_s === 'number' && typeof data.best_lap_s === 'number') {
+          lapMetaEl.textContent = `${data.last_lap_s.toFixed(1)}s · ★${data.best_lap_s.toFixed(1)}s`;
+        } else if (isRunning && typeof data.current_lap_s === 'number' && data.current_lap_s > 0) {
+          lapMetaEl.textContent = `${data.current_lap_s.toFixed(1)}s`;
+        } else {
+          lapMetaEl.textContent = '';
+        }
+      } else {
+        lapMetaEl.textContent = '';
+      }
+    }
     const offEl = document.getElementById('vOffTrack');
     offEl.textContent = offVal;
     offEl.style.color = offVal > 0 ? 'var(--red)' : 'var(--green)';

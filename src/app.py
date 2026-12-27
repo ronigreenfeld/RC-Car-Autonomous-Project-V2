@@ -188,13 +188,16 @@ _state: dict = {
     "manual_speed": MANUAL_SPEED_DEFAULT,
     "sim_direction": "cw",
     "sim_speed_mult": 1.0,
-    # [V2 HOOK] Unified Scenario Simulator (SIM · FPV ONLY) & Pedestrian AEB
+    # [V2 HOOK] Unified Scenario Simulator (SIM · FPV ONLY), Pedestrian AEB & Obstacle Overtake
     "sim_pipeline": "fpv_only",
     "scenario_id": "clean",
     "scenario_metrics": None,
     "aeb_enabled": True,
     "aeb_state": "CLEAR",
     "aeb_info": None,
+    "overtake_enabled": True,
+    "overtake_state": "LANE_KEEP",
+    "overtake_side": None,
     "rtsp_status": "",
     "rtsp_transport": "",
     "rtsp_last_error": "",
@@ -244,9 +247,10 @@ class OptionsRequest(BaseModel):
     manual_speed: Optional[float] = None
     sim_direction: Optional[str] = None
     sim_speed_mult: Optional[float] = None
-    # [V2 HOOK] Unified Scenario Simulator & Pedestrian AEB
+    # [V2 HOOK] Unified Scenario Simulator, Pedestrian AEB & Obstacle Overtake
     scenario: Optional[str] = None
     aeb_enabled: Optional[bool] = None
+    overtake_enabled: Optional[bool] = None
 
 
 class PreCornerCoastBrake:
@@ -513,13 +517,25 @@ def _run_live_car_loop(
             coast_brake = PreCornerCoastBrake()
             measured_fps = 0.0
             track_lost_since: Optional[float] = None
-            # [V2 HOOK] Non-blocking Pedestrian AEB worker for Live Auto
-            from src.perception import AebConfig, PedestrianAebGate, PerceptionWorker, render_pedestrian_overlay
+            # [V2 HOOK] Non-blocking Pedestrian AEB & Adaptive Obstacle Overtake for Live Auto
+            from src.perception import (
+                AebConfig,
+                HybridObstacleDetector,
+                ObstacleDetectorConfig,
+                PedestrianAebGate,
+                PerceptionWorker,
+                render_pedestrian_overlay,
+            )
+            from src.planning import AdaptiveOvertakePlanner, OvertakeConfig, render_obstacle_overtake_overlay
             _live_aeb_gate = PedestrianAebGate(AebConfig(enabled=True, horizon_y=202.0))
-            _live_perc_worker = PerceptionWorker()
+            _live_perc_worker = PerceptionWorker(include_obstacles=True)
+            _live_obs_det = HybridObstacleDetector(ObstacleDetectorConfig())
+            _live_ovt_planner = AdaptiveOvertakePlanner(OvertakeConfig())
             with _state_lock:
                 _live_aeb_on = bool(_state.get("aeb_enabled", True))
-            if mode == "live:auto" and _live_aeb_on and _live_perc_worker.available:
+                _live_ovt_on = bool(_state.get("overtake_enabled", True))
+            _live_ovt_planner.cfg.enabled = _live_ovt_on
+            if mode == "live:auto" and (_live_aeb_on or _live_ovt_on) and _live_perc_worker.available:
                 _live_perc_worker.start()
 
             while not _stop_event.is_set():
@@ -632,8 +648,18 @@ def _run_live_car_loop(
                         )
                         cmd_wheel = res.wheel
                     algo_speed = 0.0 if (res.track_lost and cmd_speed == 0.0) else res.speed
-                    # [V2 HOOK] External Pedestrian AEB safety gate (after vision_core, before car.drive)
+                    # [V2 HOOK] External Adaptive Obstacle Overtake (after vision_core, strictly before Pedestrian AEB)
+                    with _state_lock:
+                        _live_ovt_planner.cfg.enabled = bool(_state.get("overtake_enabled", True))
                     _l_dets, _l_ts, _ = _live_perc_worker.get_latest()
+                    _l_obs = _live_obs_det.detect(raw_frame, yolo_detections=_l_dets) if _live_ovt_planner.cfg.enabled else []
+                    _l_ovt_dec = _live_ovt_planner.update(_l_obs, now_s=now, gear="D", is_new_frame=True)
+                    if _l_ovt_dec.state == "BLOCKED":
+                        cmd_speed, cmd_wheel, algo_speed = 0.0, 50.0, 0.0
+                    elif _l_ovt_dec.state in ("SHIFT_OUT", "PASS_HOLD", "RETURN_CENTER"):
+                        cmd_wheel = float(np.clip(cmd_wheel + _l_ovt_dec.fpv_steer_bias, 10.0, 90.0))
+                        cmd_speed = min(cmd_speed, speed_cap * _l_ovt_dec.speed_cap_scale)
+                    # [V2 HOOK] External Pedestrian AEB safety gate (strictly preempts overtaking & lane following)
                     _l_aeb_dec = _live_aeb_gate.update(
                         _l_dets, raw_frame.shape[1], raw_frame.shape[0], now_s=now, gear="D", result_ts_s=_l_ts
                     )
@@ -650,6 +676,12 @@ def _run_live_car_loop(
                         else raw_frame.copy()
                     )
                     if show_overlay:
+                        vis_frame = render_obstacle_overtake_overlay(
+                            vis_frame,
+                            _l_ovt_dec,
+                            aeb_state=_l_aeb_dec.state,
+                            override_hud_cmd=(cmd_wheel, algo_speed),
+                        )
                         vis_frame = render_pedestrian_overlay(
                             vis_frame,
                             _l_aeb_dec,
@@ -659,6 +691,8 @@ def _run_live_car_loop(
                     with _state_lock:
                         _state["aeb_state"] = _l_aeb_dec.state
                         _state["aeb_info"] = _l_aeb_dec.to_status_dict()
+                        _state["overtake_state"] = _l_ovt_dec.state
+                        _state["overtake_side"] = _l_ovt_dec.pass_side
                     coast_tag = " (COAST)" if is_coasting else ""
                     label_auto = (
                         f"LIVE AUTO | TRACK LOST - STOPPED"
@@ -793,13 +827,24 @@ def run_simulation_loop() -> None:
             )
             # [V2 HOOK] External Unified Scenario Simulator wrapper (0 diff in realistic_sim.py)
             from src.sim_scenarios import RealisticSimAdapter, ScenarioEngine
-            from src.perception import AebConfig, PedestrianAebGate, PerceptionWorker, render_pedestrian_overlay
+            from src.perception import (
+                AebConfig,
+                HybridObstacleDetector,
+                ObstacleDetectorConfig,
+                PedestrianAebGate,
+                PerceptionWorker,
+                render_pedestrian_overlay,
+            )
+            from src.planning import AdaptiveOvertakePlanner, OvertakeConfig, render_obstacle_overtake_overlay
             with _state_lock:
                 _sim_scenario_id = str(_state.get("scenario_id", "clean"))
                 _aeb_on = bool(_state.get("aeb_enabled", True))
+                _ovt_on = bool(_state.get("overtake_enabled", True))
             _scenario_engine = ScenarioEngine(RealisticSimAdapter(env), scenario_id=_sim_scenario_id)
             _aeb_gate = PedestrianAebGate(AebConfig(enabled=_aeb_on, horizon_y=float(env.horizon_y)))
-            _perc_worker = PerceptionWorker()
+            _perc_worker = PerceptionWorker(include_obstacles=True)
+            _obs_det = HybridObstacleDetector(ObstacleDetectorConfig(horizon_y=float(env.horizon_y)))
+            _ovt_planner = AdaptiveOvertakePlanner(OvertakeConfig(enabled=_ovt_on))
             _sim_dets: list = []
             _sim_dets_ts: float = 0.0
             sx, sy, stheta = env.spawn_pose()
@@ -847,7 +892,9 @@ def run_simulation_loop() -> None:
                         speed_cap_sim = float(_state.get("speed_cap", LIVE_SPEED_CAP))
                         show_overlay = bool(_state.get("show_overlay", True))
                         aeb_enabled_sim = bool(_state.get("aeb_enabled", True))
+                        ovt_enabled_sim = bool(_state.get("overtake_enabled", True))
                     _aeb_gate.cfg.enabled = aeb_enabled_sim
+                    _ovt_planner.cfg.enabled = ovt_enabled_sim
                     did_step_once = False
                     if paused:
                         if _step_once_event.wait(timeout=0.03):
@@ -887,11 +934,19 @@ def run_simulation_loop() -> None:
                         sn = float(np.clip((res.speed - lo_s) / (hi_s - lo_s), 0.0, 1.0))
                         cmd_speed = min_ts + sn * (speed_cap_sim - min_ts)
                         cmd_wheel = res.wheel
-                    # [V2 HOOK] External Pedestrian AEB safety gate (after vision_core, before actuation)
+                    # [V2 HOOK] External Adaptive Obstacle Overtake (after vision_core, strictly before Pedestrian AEB)
+                    algo_spd = 0.0 if (res.track_lost and cmd_speed == 0.0) else res.speed
+                    _sim_obs = _obs_det.detect(fpv, yolo_detections=_sim_dets) if ovt_enabled_sim else []
+                    _ovt_dec = _ovt_planner.update(_sim_obs, now_s=sim_time_s, gear="D", is_new_frame=True)
+                    if _ovt_dec.state == "BLOCKED":
+                        cmd_speed, cmd_wheel, algo_spd = 0.0, 50.0, 0.0
+                    elif _ovt_dec.state in ("SHIFT_OUT", "PASS_HOLD", "RETURN_CENTER"):
+                        cmd_wheel = float(np.clip(cmd_wheel + _ovt_dec.fpv_steer_bias, 10.0, 90.0))
+                        cmd_speed = min(cmd_speed, speed_cap_sim * _ovt_dec.speed_cap_scale)
+                    # [V2 HOOK] External Pedestrian AEB safety gate (strictly preempts overtaking & lane following)
                     _aeb_dec = _aeb_gate.update(
                         _sim_dets, fpv.shape[1], fpv.shape[0], now_s=sim_time_s, gear="D", result_ts_s=_sim_dets_ts
                     )
-                    algo_spd = 0.0 if (res.track_lost and cmd_speed == 0.0) else res.speed
                     if _aeb_dec.state == "YIELD_STOP":
                         cmd_speed, cmd_wheel, algo_spd = 0.0, 50.0, 0.0
                     elif _aeb_dec.state == "SLOWING":
@@ -906,10 +961,16 @@ def run_simulation_loop() -> None:
 
                     if show_overlay:
                         mini = env.render_global_map(car.x, car.y, car.theta, size=128)
-                        # [V2 HOOK] Draw synchronized scenario markers on minimap & AEB overlay on FPV
+                        # [V2 HOOK] Draw synchronized scenario markers on minimap & Overtake + AEB overlays on FPV
                         mini = _scenario_engine.render_minimap_overlay(mini, env.map_w_px)
-                        ov_with_aeb = render_pedestrian_overlay(
+                        ov_with_obs = render_obstacle_overtake_overlay(
                             res.overlay_frame,
+                            _ovt_dec,
+                            aeb_state=_aeb_dec.state,
+                            override_hud_cmd=(cmd_wheel, algo_spd),
+                        )
+                        ov_with_aeb = render_pedestrian_overlay(
+                            ov_with_obs,
                             _aeb_dec,
                             _aeb_gate.cfg,
                             override_hud_cmd=(cmd_wheel, algo_spd),
@@ -953,6 +1014,8 @@ def run_simulation_loop() -> None:
                         "scenario_metrics": _sc_metrics.to_summary_dict(),
                         "aeb_state": _aeb_dec.state,
                         "aeb_info": _aeb_dec.to_status_dict(),
+                        "overtake_state": _ovt_dec.state,
+                        "overtake_side": _ovt_dec.pass_side,
                     }
                     with _state_lock:
                         _state.update(telem)
@@ -1274,6 +1337,11 @@ async def api_set_options(req: OptionsRequest) -> dict:
             _state["aeb_enabled"] = bool(req.aeb_enabled)
             if not _state["aeb_enabled"]:
                 _state["aeb_state"] = "CLEAR"
+        if req.overtake_enabled is not None:
+            _state["overtake_enabled"] = bool(req.overtake_enabled)
+            if not _state["overtake_enabled"]:
+                _state["overtake_state"] = "LANE_KEEP"
+                _state["overtake_side"] = None
         if req.sim_speed_mult is not None:
             v_mult = float(req.sim_speed_mult)
             if v_mult < 0.75:

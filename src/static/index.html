@@ -302,6 +302,13 @@
         </button>
         <span id="fpvAebPill" class="v2-gt-pill tabular ok" title="Pedestrian AEB Status">AEB: CLEAR</span>
       </div>
+      <!-- [V2 HOOK] Adaptive Obstacle Overtake Toggle & Live Status Pill (Default ON) -->
+      <div id="fpvOvtRow" class="v2-scenario-row">
+        <button id="chkFpvOvt" class="toggle-pill active" style="flex:1;" onclick="v2ToggleFpvOvt()" title="Adaptive Left/Right Obstacle Overtaking">
+          <span>Obstacle Overtake</span><span class="switch-track"></span>
+        </button>
+        <span id="fpvOvtPill" class="v2-gt-pill tabular ok" title="Obstacle Overtake Status">OVT: CLEAR</span>
+      </div>
 
       <!-- 3. Clear Action Hierarchy -->
       <div class="actions-stack">
@@ -594,6 +601,14 @@
               <span>Pedestrian AEB</span><span class="switch-track"></span>
             </label>
             <span id="odAebPill" class="v2-gt-pill tabular ok" title="Pedestrian AEB Status">AEB: CLEAR</span>
+          </div>
+          <!-- [V2 HOOK] Adaptive Obstacle Overtake Toggle & Live Status Pill (Active in D, Bypassed in R) -->
+          <div id="odOvtRow" class="v2-scenario-row">
+            <label class="v2-toggle-pill" style="flex:1;" title="Adaptive Left/Right Obstacle Overtaking (auto-bypassed in Reverse R)">
+              <input id="odChkOvt" type="checkbox" checked onchange="odApplyConfig()" />
+              <span>Obstacle Overtake</span><span class="switch-track"></span>
+            </label>
+            <span id="odOvtPill" class="v2-gt-pill tabular ok" title="Obstacle Overtake Status">OVT: CLEAR</span>
           </div>
         </div>
 

@@ -72,12 +72,12 @@ def build_preset_entities(scenario_id: str) -> list[ScenarioEntity]:
         ]
 
     if sid == "static_obstacles":
-        # Right-lane cones & obstacle blocks with clean approach runway & left-side passing clearance
+        # Alternating 2 right-side + 2 left-side cones/blocks with clean approach runway & opposite-side clearance
         return [
             _make_entity("cone_1", "obstacle", "cone", s=0.10, d=0.26),
-            _make_entity("block_1", "obstacle", "block", s=0.26, d=0.22),
+            _make_entity("block_1", "obstacle", "block", s=0.28, d=-0.24),
             _make_entity("cone_2", "obstacle", "cone", s=0.56, d=0.24),
-            _make_entity("block_2", "obstacle", "block", s=0.78, d=0.20),
+            _make_entity("block_2", "obstacle", "block", s=0.78, d=-0.22),
         ]
 
     if sid == "lead_vehicle":

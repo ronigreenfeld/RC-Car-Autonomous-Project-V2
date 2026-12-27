@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, Optional
 
 DetectedKind = Literal["pedestrian", "obstacle", "lead_vehicle"]
+DetectionSource = Literal["yolo_person", "yolo_obj", "road_anomaly"]
+LateralZone = Literal["left", "center", "right", "unknown"]
 AebState = Literal["CLEAR", "SLOWING", "YIELD_STOP", "BYPASSED_R"]
 
 
@@ -21,6 +23,10 @@ class DetectedObject:
     mask_contour: list[tuple[int, int]] = field(default_factory=list)
     in_corridor: bool = False
     corridor_depth_norm: float = 0.0  # (feet_y - horizon_y) / (H - horizon_y)
+    source: DetectionSource = "yolo_person"
+    lateral_zone: LateralZone = "unknown"
+    left_clearance_frac: float = 0.0
+    right_clearance_frac: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -31,6 +37,10 @@ class DetectedObject:
             "mask_bottom_xy": [round(self.mask_bottom_xy[0], 1), round(self.mask_bottom_xy[1], 1)],
             "in_corridor": bool(self.in_corridor),
             "corridor_depth_norm": round(float(self.corridor_depth_norm), 3),
+            "source": self.source,
+            "lateral_zone": self.lateral_zone,
+            "left_clearance_frac": round(float(self.left_clearance_frac), 3),
+            "right_clearance_frac": round(float(self.right_clearance_frac), 3),
         }
 
 

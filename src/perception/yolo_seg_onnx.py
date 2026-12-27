@@ -17,6 +17,24 @@ from src.perception.types import DetectedObject
 
 DEFAULT_ONNX_MODEL_PATH = Path("models/yolo11n-seg-480.onnx")
 COCO_PERSON_CLASS_ID = 0
+# Vehicle classes reserved cleanly for Issue #9 (Lead-Vehicle ACC) — NEVER emitted as passable obstacles
+COCO_VEHICLE_CLASS_IDS: frozenset[int] = frozenset({2, 3, 5, 7})
+# Common non-person, non-vehicle COCO obstacle classes extracted at 0 ms extra ONNX cost
+COCO_OBSTACLE_CLASS_NAMES: dict[int, str] = {
+    10: "fire_hydrant",
+    11: "stop_sign",
+    24: "backpack",
+    26: "handbag",
+    28: "suitcase",
+    32: "sports_ball",
+    39: "bottle",
+    41: "cup",
+    56: "chair",
+    58: "potted_plant",
+    73: "book",
+    75: "vase",
+    77: "teddy_bear",
+}
 
 
 class YoloSegOnnxDetector:
@@ -94,8 +112,10 @@ class YoloSegOnnxDetector:
         self,
         frame_bgr: np.ndarray,
         conf_thresh: Optional[float] = None,
+        include_obstacles: bool = False,
+        obstacle_conf_thresh: float = 0.30,
     ) -> list[DetectedObject]:
-        """Run synchronous CPU ONNX inference and return pedestrian DetectedObjects."""
+        """Run synchronous CPU ONNX inference and return pedestrian (and optional non-person obstacle) detections."""
         if not self._available or self._session is None or frame_bgr is None or frame_bgr.size == 0:
             return []
 
@@ -108,88 +128,131 @@ class YoloSegOnnxDetector:
         preds = outputs[0][0].T  # (N_anchors, 4 + 80 + 32)
         protos = outputs[1][0]  # (32, ph, pw)
 
-        # COCO class 0 = person is at column index 4
-        person_scores = preds[:, 4 + COCO_PERSON_CLASS_ID]
-        keep_mask = person_scores >= thr
-        if not np.any(keep_mask):
-            self.last_infer_ms = (time.perf_counter() - t0) * 1000.0
-            return []
-
-        cand = preds[keep_mask]
-        scores = person_scores[keep_mask]
-
-        # Convert [cx, cy, w, h] in letterbox coords -> [x1, y1, w, h] for NMSBoxes
-        cx, cy, bw, bh = cand[:, 0], cand[:, 1], cand[:, 2], cand[:, 3]
-        x1_lb = cx - 0.5 * bw
-        y1_lb = cy - 0.5 * bh
-        x2_lb = cx + 0.5 * bw
-        y2_lb = cy + 0.5 * bh
-
-        nms_boxes = np.stack([x1_lb, y1_lb, bw, bh], axis=1).tolist()
-        nms_indices = cv2.dnn.NMSBoxes(nms_boxes, scores.tolist(), thr, self.iou_thresh)
-        if len(nms_indices) == 0:
-            self.last_infer_ms = (time.perf_counter() - t0) * 1000.0
-            return []
-
-        flat_idx = np.asarray(nms_indices).reshape(-1)
         proto_h, proto_w = protos.shape[1], protos.shape[2]
         proto_scale_x = float(proto_w) / float(self.imgsz)
         proto_scale_y = float(proto_h) / float(self.imgsz)
 
+        def _decode_class_candidates(
+            cand_arr: np.ndarray,
+            score_arr: np.ndarray,
+            cls_ids: np.ndarray,
+            min_thr: float,
+            kind_str: str,
+            source_str: str,
+        ) -> list[DetectedObject]:
+            if len(cand_arr) == 0:
+                return []
+            cx, cy, bw, bh = cand_arr[:, 0], cand_arr[:, 1], cand_arr[:, 2], cand_arr[:, 3]
+            x1_lb = cx - 0.5 * bw
+            y1_lb = cy - 0.5 * bh
+            x2_lb = cx + 0.5 * bw
+            y2_lb = cy + 0.5 * bh
+            nms_boxes = np.stack([x1_lb, y1_lb, bw, bh], axis=1).tolist()
+            nms_indices = cv2.dnn.NMSBoxes(nms_boxes, score_arr.tolist(), min_thr, self.iou_thresh)
+            if len(nms_indices) == 0:
+                return []
+            flat_idx = np.asarray(nms_indices).reshape(-1)
+            out_list: list[DetectedObject] = []
+            for idx in flat_idx:
+                conf = float(score_arr[idx])
+                bx1 = int(np.clip(round((float(x1_lb[idx]) - pad_x) / scale), 0, orig_w - 1))
+                by1 = int(np.clip(round((float(y1_lb[idx]) - pad_y) / scale), 0, orig_h - 1))
+                bx2 = int(np.clip(round((float(x2_lb[idx]) - pad_x) / scale), 0, orig_w - 1))
+                by2 = int(np.clip(round((float(y2_lb[idx]) - pad_y) / scale), 0, orig_h - 1))
+                if bx2 <= bx1 + 2 or by2 <= by1 + 2:
+                    continue
+
+                mc = cand_arr[idx, 84:116]
+                px1 = int(np.clip(np.floor(float(x1_lb[idx]) * proto_scale_x), 0, proto_w - 1))
+                py1 = int(np.clip(np.floor(float(y1_lb[idx]) * proto_scale_y), 0, proto_h - 1))
+                px2 = int(np.clip(np.ceil(float(x2_lb[idx]) * proto_scale_x), px1 + 1, proto_w))
+                py2 = int(np.clip(np.ceil(float(y2_lb[idx]) * proto_scale_y), py1 + 1, proto_h))
+
+                sub_protos = protos[:, py1:py2, px1:px2]
+                mask_logit = np.tensordot(mc, sub_protos, axes=([0], [0]))
+                mask_prob = 1.0 / (1.0 + np.exp(-np.clip(mask_logit, -20.0, 20.0)))
+
+                box_w = max(1, bx2 - bx1)
+                box_h = max(1, by2 - by1)
+                mask_box = cv2.resize(mask_prob.astype(np.float32), (box_w, box_h), interpolation=cv2.INTER_LINEAR)
+                mask_bin = (mask_box > 0.50).astype(np.uint8) * 255
+
+                ys, xs = np.where(mask_bin > 0)
+                if len(ys) >= 8:
+                    max_y = int(ys.max())
+                    bot_xs = xs[ys >= max(0, max_y - 2)]
+                    feet_x = float(bx1) + float(np.mean(bot_xs))
+                    feet_y = float(by1) + float(max_y)
+                    contours, _ = cv2.findContours(mask_bin, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                    contour_pts: list[tuple[int, int]] = []
+                    if contours:
+                        best_c = max(contours, key=cv2.contourArea)
+                        approx = cv2.approxPolyDP(best_c, 2.0, True)
+                        contour_pts = [(int(bx1 + p[0][0]), int(by1 + p[0][1])) for p in approx]
+                else:
+                    feet_x = 0.5 * (bx1 + bx2)
+                    feet_y = float(by2)
+                    contour_pts = []
+
+                cid = int(cls_ids[idx])
+                lbl = "person" if cid == COCO_PERSON_CLASS_ID else COCO_OBSTACLE_CLASS_NAMES.get(cid, f"obj_{cid}")
+                out_list.append(
+                    DetectedObject(
+                        kind=kind_str,  # type: ignore[arg-type]
+                        label=lbl,
+                        confidence=conf,
+                        bbox=(bx1, by1, bx2, by2),
+                        mask_bottom_xy=(feet_x, feet_y),
+                        mask_contour=contour_pts,
+                        source=source_str,  # type: ignore[arg-type]
+                    )
+                )
+            return out_list
+
         results: list[DetectedObject] = []
-        for idx in flat_idx:
-            conf = float(scores[idx])
-            bx1 = int(np.clip(round((float(x1_lb[idx]) - pad_x) / scale), 0, orig_w - 1))
-            by1 = int(np.clip(round((float(y1_lb[idx]) - pad_y) / scale), 0, orig_h - 1))
-            bx2 = int(np.clip(round((float(x2_lb[idx]) - pad_x) / scale), 0, orig_w - 1))
-            by2 = int(np.clip(round((float(y2_lb[idx]) - pad_y) / scale), 0, orig_h - 1))
-            if bx2 <= bx1 + 2 or by2 <= by1 + 2:
-                continue
 
-            # Decode instance segmentation mask cropped strictly to the detection box
-            mc = cand[idx, 84:116]
-            px1 = int(np.clip(np.floor(float(x1_lb[idx]) * proto_scale_x), 0, proto_w - 1))
-            py1 = int(np.clip(np.floor(float(y1_lb[idx]) * proto_scale_y), 0, proto_h - 1))
-            px2 = int(np.clip(np.ceil(float(x2_lb[idx]) * proto_scale_x), px1 + 1, proto_w))
-            py2 = int(np.clip(np.ceil(float(y2_lb[idx]) * proto_scale_y), py1 + 1, proto_h))
-
-            sub_protos = protos[:, py1:py2, px1:px2]  # (32, sh, sw)
-            mask_logit = np.tensordot(mc, sub_protos, axes=([0], [0]))
-            mask_prob = 1.0 / (1.0 + np.exp(-np.clip(mask_logit, -20.0, 20.0)))
-
-            box_w = max(1, bx2 - bx1)
-            box_h = max(1, by2 - by1)
-            mask_box = cv2.resize(mask_prob.astype(np.float32), (box_w, box_h), interpolation=cv2.INTER_LINEAR)
-            mask_bin = (mask_box > 0.50).astype(np.uint8) * 255
-
-            ys, xs = np.where(mask_bin > 0)
-            if len(ys) >= 8:
-                max_y = int(ys.max())
-                # Bottom-most 3 pixel rows of segmentation mask -> accurate ground contact (feet)
-                bot_xs = xs[ys >= max(0, max_y - 2)]
-                feet_x = float(bx1) + float(np.mean(bot_xs))
-                feet_y = float(by1) + float(max_y)
-                contours, _ = cv2.findContours(mask_bin, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-                contour_pts: list[tuple[int, int]] = []
-                if contours:
-                    best_c = max(contours, key=cv2.contourArea)
-                    approx = cv2.approxPolyDP(best_c, 2.0, True)
-                    contour_pts = [(int(bx1 + p[0][0]), int(by1 + p[0][1])) for p in approx]
-            else:
-                feet_x = 0.5 * (bx1 + bx2)
-                feet_y = float(by2)
-                contour_pts = []
-
-            results.append(
-                DetectedObject(
-                    kind="pedestrian",
-                    label="person",
-                    confidence=conf,
-                    bbox=(bx1, by1, bx2, by2),
-                    mask_bottom_xy=(feet_x, feet_y),
-                    mask_contour=contour_pts,
+        # 1. COCO class 0 = person (always decoded)
+        person_scores = preds[:, 4 + COCO_PERSON_CLASS_ID]
+        p_mask = person_scores >= thr
+        if np.any(p_mask):
+            results.extend(
+                _decode_class_candidates(
+                    preds[p_mask],
+                    person_scores[p_mask],
+                    np.zeros(int(np.sum(p_mask)), dtype=np.int32),
+                    thr,
+                    "pedestrian",
+                    "yolo_person",
                 )
             )
+
+        # 2. Optional zero-cost non-person, non-vehicle COCO obstacle extraction (Layer 1)
+        if include_obstacles:
+            obs_ids = sorted(COCO_OBSTACLE_CLASS_NAMES.keys())
+            obs_cols = [4 + cid for cid in obs_ids]
+            obs_mat = preds[:, obs_cols]
+            best_local = np.argmax(obs_mat, axis=1)
+            best_scores = obs_mat[np.arange(len(preds)), best_local]
+            # Exclude anchors where person or vehicle classes score higher
+            veh_cols = [4 + cid for cid in COCO_VEHICLE_CLASS_IDS]
+            veh_max = np.max(preds[:, veh_cols], axis=1)
+            o_mask = (
+                (best_scores >= float(obstacle_conf_thresh))
+                & (best_scores > person_scores)
+                & (best_scores > veh_max)
+            )
+            if np.any(o_mask):
+                chosen_ids = np.array([obs_ids[i] for i in best_local[o_mask]], dtype=np.int32)
+                results.extend(
+                    _decode_class_candidates(
+                        preds[o_mask],
+                        best_scores[o_mask],
+                        chosen_ids,
+                        float(obstacle_conf_thresh),
+                        "obstacle",
+                        "yolo_obj",
+                    )
+                )
 
         results.sort(key=lambda d: d.confidence, reverse=True)
         self.last_infer_ms = (time.perf_counter() - t0) * 1000.0

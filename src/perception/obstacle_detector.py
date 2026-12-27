@@ -1,0 +1,349 @@
+"""2-Layer Hybrid Non-Pedestrian Obstacle Detector (YOLO obj + Color-Agnostic CIE Lab).
+
+Strictly pixel-derived (zero simulator ground truth) and CPU-real-time (< 3.0 ms/frame):
+  - Layer 1: Free non-person, non-vehicle COCO detections from existing yolo11n-seg-480.onnx pass.
+  - Layer 2: Color-agnostic CIE Lab road-surface anomaly detector with robust median sampling
+    (ignoring large foreground blobs & padded YOLO person masks) and achromatic dash suppression.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+import time
+from typing import Optional, Sequence
+
+import cv2
+import numpy as np
+
+from src.perception.types import DetectedObject, LateralZone
+
+
+@dataclass
+class ObstacleDetectorConfig:
+    """Camera-aware corridor & CIE Lab road-anomaly thresholds."""
+
+    horizon_y: float = 202.0  # 202.0 for FPV Drive / live camera; 115.0 for Overhead FPV PiP
+    corridor_top_y_offset_px: float = 12.0  # Stay below horizon wall pillars
+    corridor_top_half_w_frac: float = 0.075
+    corridor_bot_half_w_frac: float = 0.400
+    corridor_edge_margin_px: int = 8  # Inward margin to suppress outer road curbs on curves
+    person_pad_px: int = 10  # Safety padding around YOLO person masks/bboxes
+    lab_chroma_thresh: float = 26.0  # Minimum Lab chroma delta vs sampled road (color-agnostic)
+    min_chroma_from_neutral: float = 18.0  # Reject achromatic black/white lane dashes & curbs
+    lab_luma_thresh: float = 56.0  # Secondary lightness delta for upright achromatic 3D blocks
+    enable_achromatic_blocks: bool = False  # Opt-in for solid neutral blocks; False avoids dash FPs on curves
+    min_area_px: int = 160
+    min_width_px: int = 12
+    min_height_px: int = 15
+    min_aspect_ratio: float = 0.42  # Reject flat horizontal floor-edge / mat-border strips on curves
+    min_extent: float = 0.34  # Reject thin diagonal curved road-edge ribbons
+    max_area_frac: float = 0.30
+    yolo_obj_min_conf: float = 0.30
+    dedup_iou_thresh: float = 0.35
+
+    @classmethod
+    def for_overhead_sim(cls) -> "ObstacleDetectorConfig":
+        """Matched to ClosedLoopOverheadSim nose FPV PiP (horizon_y=115)."""
+        return cls(
+            horizon_y=115.0,
+            corridor_top_y_offset_px=12.0,
+            corridor_top_half_w_frac=0.012,
+            corridor_bot_half_w_frac=0.142,
+            corridor_edge_margin_px=5,
+            min_area_px=110,
+            min_width_px=10,
+            min_height_px=12,
+        )
+
+
+def _corridor_x_bounds(y: float, frame_w: int, frame_h: int, cfg: ObstacleDetectorConfig) -> tuple[float, float]:
+    y_top = float(cfg.horizon_y) + float(cfg.corridor_top_y_offset_px)
+    denom = max(1.0, float(frame_h - 1) - y_top)
+    t = float(np.clip((y - y_top) / denom, 0.0, 1.0))
+    cx = 0.5 * float(frame_w)
+    hw = (cfg.corridor_top_half_w_frac * (1.0 - t) + cfg.corridor_bot_half_w_frac * t) * float(frame_w)
+    return cx - hw, cx + hw
+
+
+def _bbox_iou(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
+    ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+    ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+    if inter <= 0:
+        return 0.0
+    area_a = max(1, (a[2] - a[0]) * (a[3] - a[1]))
+    area_b = max(1, (b[2] - b[0]) * (b[3] - b[1]))
+    return float(inter) / float(area_a + area_b - inter)
+
+
+class HybridObstacleDetector:
+    """CPU-only 2-layer hybrid obstacle detector returning dual-side clearance metrics."""
+
+    def __init__(self, config: Optional[ObstacleDetectorConfig] = None) -> None:
+        self.cfg = config or ObstacleDetectorConfig()
+        self.last_detect_ms: float = 0.0
+        self._cached_shape: tuple[int, int] = (0, 0)
+        self._roi_bounds: tuple[int, int, int, int] = (0, 0, 0, 0)
+        self._corridor_mask_roi: Optional[np.ndarray] = None
+        self._sample_mask_roi: Optional[np.ndarray] = None
+        self._corridor_area: int = 1
+        self._k_open = np.ones((3, 3), np.uint8)
+        self._k_close = np.ones((5, 5), np.uint8)
+
+    def _ensure_masks(self, frame_h: int, frame_w: int) -> None:
+        if self._cached_shape == (frame_h, frame_w) and self._corridor_mask_roi is not None:
+            return
+        cfg = self.cfg
+        y_top = int(np.clip(round(cfg.horizon_y + cfg.corridor_top_y_offset_px), 0, frame_h - 10))
+        y_bot = frame_h - 1
+        xl_t, xr_t = _corridor_x_bounds(float(y_top), frame_w, frame_h, cfg)
+        xl_b, xr_b = _corridor_x_bounds(float(y_bot), frame_w, frame_h, cfg)
+
+        x0 = int(np.clip(math.floor(min(xl_t, xl_b)) - 4, 0, frame_w - 1))
+        x1 = int(np.clip(math.ceil(max(xr_t, xr_b)) + 4, x0 + 4, frame_w))
+        roi_w = x1 - x0
+        roi_h = frame_h - y_top
+
+        m_edge = float(cfg.corridor_edge_margin_px)
+        poly = np.array(
+            [
+                [xl_t + m_edge * 0.5 - x0, 0.0],
+                [xr_t - m_edge * 0.5 - x0, 0.0],
+                [xr_b - m_edge - x0, float(roi_h - 1)],
+                [xl_b + m_edge - x0, float(roi_h - 1)],
+            ],
+            dtype=np.int32,
+        )
+        corr = np.zeros((roi_h, roi_w), dtype=np.uint8)
+        cv2.fillConvexPoly(corr, poly, 255)
+
+        # Inner 70% corridor mask for clean road-surface Lab sampling
+        cx_roi = 0.5 * float(frame_w) - x0
+        hw_t_in = 0.35 * (xr_t - xl_t)
+        hw_b_in = 0.35 * (xr_b - xl_b)
+        poly_in = np.array(
+            [
+                [cx_roi - hw_t_in, float(int(roi_h * 0.12))],
+                [cx_roi + hw_t_in, float(int(roi_h * 0.12))],
+                [cx_roi + hw_b_in, float(roi_h - 1)],
+                [cx_roi - hw_b_in, float(roi_h - 1)],
+            ],
+            dtype=np.int32,
+        )
+        samp = np.zeros((roi_h, roi_w), dtype=np.uint8)
+        cv2.fillConvexPoly(samp, poly_in, 255)
+
+        self._cached_shape = (frame_h, frame_w)
+        self._roi_bounds = (x0, y_top, x1, frame_h)
+        self._corridor_mask_roi = corr
+        self._sample_mask_roi = samp
+        self._corridor_area = max(1, int(np.count_nonzero(corr)))
+
+    def _annotate_clearance(
+        self,
+        bbox: tuple[int, int, int, int],
+        feet_xy: tuple[float, float],
+        frame_w: int,
+        frame_h: int,
+    ) -> tuple[bool, float, LateralZone, float, float]:
+        cfg = self.cfg
+        fx, fy = float(feet_xy[0]), float(feet_xy[1])
+        y_top = float(cfg.horizon_y) + float(cfg.corridor_top_y_offset_px)
+        depth_norm = (fy - float(cfg.horizon_y)) / max(1.0, float(frame_h) - float(cfg.horizon_y))
+        if fy < y_top or depth_norm < 0.0:
+            return False, depth_norm, "unknown", 0.0, 0.0
+
+        x_l, x_r = _corridor_x_bounds(fy, frame_w, frame_h, cfg)
+        corr_w = max(8.0, x_r - x_l)
+        in_corr = (x_l <= fx <= x_r)
+        left_cl = float(np.clip((float(bbox[0]) - x_l) / corr_w, 0.0, 1.0))
+        right_cl = float(np.clip((x_r - float(bbox[2])) / corr_w, 0.0, 1.0))
+
+        if right_cl + 0.08 < left_cl:
+            zone: LateralZone = "right"
+        elif left_cl + 0.08 < right_cl:
+            zone = "left"
+        else:
+            zone = "center"
+        return in_corr, depth_norm, zone, left_cl, right_cl
+
+    def detect(
+        self,
+        frame_bgr: np.ndarray,
+        yolo_detections: Sequence[DetectedObject] = (),
+    ) -> list[DetectedObject]:
+        """Run 2-layer hybrid obstacle detection strictly from pixels + optional YOLO output."""
+        if frame_bgr is None or frame_bgr.size == 0:
+            return []
+
+        t0 = time.perf_counter()
+        frame_h, frame_w = frame_bgr.shape[:2]
+        self._ensure_masks(frame_h, frame_w)
+        assert self._corridor_mask_roi is not None and self._sample_mask_roi is not None
+
+        cfg = self.cfg
+        x0, y0, x1, y1 = self._roi_bounds
+        roi_w, roi_h = x1 - x0, y1 - y0
+
+        # Build padded pedestrian exclusion mask inside ROI (Playmobil strictly owned by PedestrianAebGate)
+        ped_boxes: list[tuple[int, int, int, int]] = []
+        person_excl = np.zeros((roi_h, roi_w), dtype=np.uint8)
+        pad = int(cfg.person_pad_px)
+        for yd in yolo_detections:
+            if yd.kind != "pedestrian":
+                continue
+            px1 = max(0, yd.bbox[0] - pad)
+            py1 = max(0, yd.bbox[1] - pad)
+            px2 = min(frame_w, yd.bbox[2] + pad)
+            py2 = min(frame_h, yd.bbox[3] + pad)
+            ped_boxes.append((px1, py1, px2, py2))
+            rx1 = max(0, px1 - x0)
+            ry1 = max(0, py1 - y0)
+            rx2 = min(roi_w, px2 - x0)
+            ry2 = min(roi_h, py2 - y0)
+            if rx2 > rx1 and ry2 > ry1:
+                person_excl[ry1:ry2, rx1:rx2] = 255
+            if len(yd.mask_contour) >= 3:
+                pts = np.array([[p[0] - x0, p[1] - y0] for p in yd.mask_contour], dtype=np.int32)
+                cv2.fillPoly(person_excl, [pts], 255)
+
+        # Layer 1: Retain in-corridor non-person YOLO obstacle detections (0 ms extra ONNX cost)
+        merged: list[DetectedObject] = []
+        for yd in yolo_detections:
+            if yd.kind != "obstacle" or yd.confidence < cfg.yolo_obj_min_conf:
+                continue
+            # Double-check zero overlap with any padded pedestrian box
+            if any(_bbox_iou(yd.bbox, pb) > 0.15 for pb in ped_boxes):
+                continue
+            in_c, depth, zone, l_cl, r_cl = self._annotate_clearance(yd.bbox, yd.mask_bottom_xy, frame_w, frame_h)
+            if not in_c:
+                continue
+            merged.append(
+                DetectedObject(
+                    kind="obstacle",
+                    label=yd.label,
+                    confidence=yd.confidence,
+                    bbox=yd.bbox,
+                    mask_bottom_xy=yd.mask_bottom_xy,
+                    mask_contour=yd.mask_contour,
+                    in_corridor=True,
+                    corridor_depth_norm=depth,
+                    source="yolo_obj",
+                    lateral_zone=zone,
+                    left_clearance_frac=l_cl,
+                    right_clearance_frac=r_cl,
+                )
+            )
+
+        # Layer 2: Color-Agnostic CIE Lab Road-Anomaly Detection
+        roi_bgr = frame_bgr[y0:y1, x0:x1]
+        roi_lab = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2LAB)
+        L_ch = roi_lab[:, :, 0].astype(np.float32)
+        a_ch = roi_lab[:, :, 1].astype(np.float32)
+        b_ch = roi_lab[:, :, 2].astype(np.float32)
+
+        # Robust road-surface median sampling: exclude person masks, extreme dark/bright dashes, and large chroma blobs
+        valid_sample = (self._sample_mask_roi > 0) & (person_excl == 0)
+        # Subsample every 2nd pixel for < 1.5 ms speed
+        s_mask = valid_sample[::2, ::2]
+        if int(np.count_nonzero(s_mask)) >= 40:
+            s_L = L_ch[::2, ::2][s_mask]
+            s_a = a_ch[::2, ::2][s_mask]
+            s_b = b_ch[::2, ::2][s_mask]
+
+            # Step 1: Reject dark/bright outlier stripes (black dashes / white curbs) via trimmed L band
+            l_med0 = float(np.median(s_L))
+            c_raw = np.hypot(s_a - 128.0, s_b - 128.0)
+            c_p60 = float(np.percentile(c_raw, 60.0))
+            inlier = (np.abs(s_L - l_med0) <= 28.0) & (c_raw <= c_p60 + 18.0)
+            if int(np.count_nonzero(inlier)) >= 25:
+                road_L = float(np.median(s_L[inlier]))
+                road_a = float(np.median(s_a[inlier]))
+                road_b = float(np.median(s_b[inlier]))
+            else:
+                road_L = l_med0
+                road_a = float(np.median(s_a))
+                road_b = float(np.median(s_b))
+
+            dC = np.hypot(a_ch - road_a, b_ch - road_b)
+            C_abs = np.hypot(a_ch - 128.0, b_ch - 128.0)
+
+            # Chromatic foreign objects of ANY hue (cones, blocks, cups, boxes) — suppresses black/white dashes cleanly
+            anom = (
+                (self._corridor_mask_roi > 0)
+                & (person_excl == 0)
+                & (dC >= float(cfg.lab_chroma_thresh))
+                & (C_abs >= float(cfg.min_chroma_from_neutral))
+            )
+            anom_u8 = anom.astype(np.uint8) * 255
+            anom_u8 = cv2.morphologyEx(anom_u8, cv2.MORPH_OPEN, self._k_open)
+            anom_u8 = cv2.morphologyEx(anom_u8, cv2.MORPH_CLOSE, self._k_close)
+
+            contours, _ = cv2.findContours(anom_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            max_area = int(round(self._corridor_area * float(cfg.max_area_frac)))
+
+            for cnt in contours:
+                area = cv2.contourArea(cnt)
+                if area < cfg.min_area_px or area > max_area:
+                    continue
+                rx, ry, rw, rh = cv2.boundingRect(cnt)
+                if rw < cfg.min_width_px or rh < cfg.min_height_px:
+                    continue
+                if (float(rh) / max(1.0, float(rw))) < float(cfg.min_aspect_ratio):
+                    continue
+                if (float(area) / max(1.0, float(rw * rh))) < float(cfg.min_extent):
+                    continue
+                bx1, by1 = x0 + rx, y0 + ry
+                bx2, by2 = bx1 + rw, by1 + rh
+                bbox = (bx1, by1, bx2, by2)
+                if any(_bbox_iou(bbox, pb) > 0.15 for pb in ped_boxes):
+                    continue
+                # Deduplicate against Layer 1 YOLO detections
+                if any(_bbox_iou(bbox, m.bbox) >= cfg.dedup_iou_thresh for m in merged):
+                    continue
+
+                # Accurate ground-contact feet from bottom-most contour points
+                pts_flat = cnt.reshape(-1, 2)
+                max_ry = int(pts_flat[:, 1].max())
+                bot_xs = pts_flat[pts_flat[:, 1] >= max_ry - 2, 0]
+                feet_xy = (float(x0) + float(np.mean(bot_xs)), float(y0 + max_ry))
+
+                in_c, depth, zone, l_cl, r_cl = self._annotate_clearance(bbox, feet_xy, frame_w, frame_h)
+                if not in_c:
+                    continue
+                # Reject off-road floor wedges sliced by the bottom/outer trapezoid corner on sharp curves
+                touches_outer_edge = (l_cl < 0.05) or (r_cl < 0.05)
+                touches_roi_bot = by2 >= frame_h - 2
+                if touches_outer_edge and (touches_roi_bot or rw >= 60):
+                    continue
+
+                # Confidence scaled from mean chroma separation inside blob
+                sub_dc = dC[ry : ry + rh, rx : rx + rw]
+                mean_dc = float(np.mean(sub_dc)) if sub_dc.size > 0 else cfg.lab_chroma_thresh
+                conf = float(np.clip(0.45 + (mean_dc - cfg.lab_chroma_thresh) / 90.0, 0.45, 0.96))
+
+                approx = cv2.approxPolyDP(cnt, 2.0, True)
+                contour_pts = [(int(x0 + p[0][0]), int(y0 + p[0][1])) for p in approx]
+
+                merged.append(
+                    DetectedObject(
+                        kind="obstacle",
+                        label="obstacle",
+                        confidence=conf,
+                        bbox=bbox,
+                        mask_bottom_xy=feet_xy,
+                        mask_contour=contour_pts,
+                        in_corridor=True,
+                        corridor_depth_norm=depth,
+                        source="road_anomaly",
+                        lateral_zone=zone,
+                        left_clearance_frac=l_cl,
+                        right_clearance_frac=r_cl,
+                    )
+                )
+
+        # Closest obstacles (highest corridor depth) first
+        merged.sort(key=lambda d: d.corridor_depth_norm, reverse=True)
+        self.last_detect_ms = (time.perf_counter() - t0) * 1000.0
+        return merged

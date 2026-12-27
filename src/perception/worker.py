@@ -15,8 +15,13 @@ from src.perception.yolo_seg_onnx import YoloSegOnnxDetector
 class PerceptionWorker:
     """Thread-isolated CPU perception worker (queue_size=1, latest-frame-wins)."""
 
-    def __init__(self, detector: Optional[YoloSegOnnxDetector] = None) -> None:
+    def __init__(
+        self,
+        detector: Optional[YoloSegOnnxDetector] = None,
+        include_obstacles: bool = False,
+    ) -> None:
         self._detector = detector or YoloSegOnnxDetector()
+        self._include_obstacles = bool(include_obstacles)
         self._lock = threading.Lock()
         self._event = threading.Event()
         self._stop = threading.Event()
@@ -88,7 +93,7 @@ class PerceptionWorker:
     ) -> list[DetectedObject]:
         """Deterministic synchronous inference path for headless tests and offline analysis."""
         ts = time.perf_counter() if timestamp_s is None else float(timestamp_s)
-        dets = self._detector.detect(frame_bgr)
+        dets = self._detector.detect(frame_bgr, include_obstacles=self._include_obstacles)
         with self._lock:
             self._latest_dets = dets
             self._latest_ts = ts
@@ -107,7 +112,7 @@ class PerceptionWorker:
                 self._pending_frame = None
             if frame is None:
                 continue
-            dets = self._detector.detect(frame)
+            dets = self._detector.detect(frame, include_obstacles=self._include_obstacles)
             with self._lock:
                 self._latest_dets = dets
                 self._latest_ts = ts

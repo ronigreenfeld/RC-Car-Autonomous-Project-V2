@@ -364,6 +364,7 @@ class OverheadPurePursuitController:
         self,
         world_state: Optional[OverheadWorldState],
         now_s: float,
+        lateral_offset_px: float = 0.0,
     ) -> DriveControlOutput:
         """Compute one control tick from the latest OverheadWorldState."""
         # Latched E_STOP never auto-resumes
@@ -589,7 +590,18 @@ class OverheadPurePursuitController:
                     self.cfg.lookahead_px,
                 )
             )
-        _, lookahead_pt = self._point_ahead_by_arc(idx_near, l_eff)
+        if not is_reverse and abs(float(lateral_offset_px)) > 1e-6:
+            # Shorten lookahead during active lateral overtake to minimize corner chord-cutting (L^2 / 2R)
+            l_eff = min(l_eff, 16.0)
+        la_idx, lookahead_pt = self._point_ahead_by_arc(idx_near, l_eff)
+        if not is_reverse and abs(float(lateral_offset_px)) > 1e-6 and len(self._path_tangents) > 0:
+            # Right-hand unit normal in Y-down image coords: (-ty, tx) -> >0 shifts RIGHT, <0 shifts LEFT
+            tx, ty = float(self._path_tangents[la_idx, 0]), float(self._path_tangents[la_idx, 1])
+            nx, ny = -ty, tx
+            lookahead_pt = (
+                float(lookahead_pt[0]) + float(lateral_offset_px) * nx,
+                float(lookahead_pt[1]) + float(lateral_offset_px) * ny,
+            )
 
         alpha = wrap_pi(math.atan2(lookahead_pt[1] - pred_y, lookahead_pt[0] - pred_x) - pred_heading)
         d_alpha = wrap_pi(alpha - self._last_alpha)

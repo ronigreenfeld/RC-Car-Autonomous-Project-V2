@@ -32,6 +32,7 @@ class OverheadDriveConfig:
     sim_lighting_perturb: bool = True    # Enable room-lighting/shadow perturbations in sim
     scenario_id: str = "clean"           # Unified scenario preset ("clean" default)
     aeb_enabled: bool = True             # Yield-to-Pedestrian AEB enabled in Drive (D); auto-bypassed in R
+    overtake_enabled: bool = True        # Adaptive obstacle overtaking in Drive (D); auto-bypassed in R
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -61,6 +62,7 @@ class OverheadDriveConfig:
         from src.sim_scenarios.types import normalize_scenario_id
         cfg.scenario_id = normalize_scenario_id(cfg.scenario_id) or "clean"
         cfg.aeb_enabled = bool(cfg.aeb_enabled)
+        cfg.overtake_enabled = bool(cfg.overtake_enabled)
         return cfg
 
 
@@ -141,6 +143,9 @@ class OverheadDriveState:
     aeb_enabled: bool = True
     aeb_state: str = "CLEAR"
     aeb_info: Optional[dict[str, Any]] = None
+    overtake_enabled: bool = True
+    overtake_state: str = "LANE_KEEP"
+    overtake_side: Optional[str] = None
     last_message: str = "Ready"
     config: dict[str, Any] = field(default_factory=dict)
 

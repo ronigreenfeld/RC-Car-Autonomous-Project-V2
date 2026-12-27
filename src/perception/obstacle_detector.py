@@ -30,16 +30,17 @@ class ObstacleDetectorConfig:
     corridor_edge_margin_px: int = 8  # Inward margin to suppress outer road curbs on curves
     person_pad_px: int = 10  # Safety padding around YOLO person masks/bboxes
     lab_chroma_thresh: float = 26.0  # Minimum Lab chroma delta vs sampled road (color-agnostic)
-    min_chroma_from_neutral: float = 18.0  # Reject achromatic black/white lane dashes & curbs
+    min_chroma_from_neutral: float = 22.0  # Reject achromatic dashes & neutral glare reflections (cones/blocks >= 45)
     lab_luma_thresh: float = 56.0  # Secondary lightness delta for upright achromatic 3D blocks
     enable_achromatic_blocks: bool = False  # Opt-in for solid neutral blocks; False avoids dash FPs on curves
-    min_area_px: int = 160
-    min_width_px: int = 12
-    min_height_px: int = 15
+    min_area_px: int = 125
+    min_width_px: int = 11
+    min_height_px: int = 14
     min_aspect_ratio: float = 0.42  # Reject flat horizontal floor-edge / mat-border strips on curves
     min_extent: float = 0.34  # Reject thin diagonal curved road-edge ribbons
     max_area_frac: float = 0.30
     yolo_obj_min_conf: float = 0.30
+    max_yolo_obj_width_frac: float = 0.50  # Reject wide room walls/baseboards (e.g., 412px wood wall)
     dedup_iou_thresh: float = 0.35
 
     @classmethod
@@ -216,8 +217,14 @@ class HybridObstacleDetector:
             # Double-check zero overlap with any padded pedestrian box
             if any(_bbox_iou(yd.bbox, pb) > 0.15 for pb in ped_boxes):
                 continue
+            yw = yd.bbox[2] - yd.bbox[0]
+            # Reject wide background walls/baseboards or room furniture touching outer frame edges near horizon
+            if float(yw) > float(cfg.max_yolo_obj_width_frac) * float(frame_w):
+                continue
+            if (yd.bbox[0] <= 2 or yd.bbox[2] >= frame_w - 2) and yd.mask_bottom_xy[1] <= cfg.horizon_y + 40.0:
+                continue
             in_c, depth, zone, l_cl, r_cl = self._annotate_clearance(yd.bbox, yd.mask_bottom_xy, frame_w, frame_h)
-            if not in_c:
+            if not in_c or depth < 0.14:
                 continue
             merged.append(
                 DetectedObject(
@@ -269,10 +276,15 @@ class HybridObstacleDetector:
             dC = np.hypot(a_ch - road_a, b_ch - road_b)
             C_abs = np.hypot(a_ch - 128.0, b_ch - 128.0)
 
+            # Suppress dark/low-luminance ink dashes & lane borders under warm room lighting on bright mats
+            # (black ink on warm-lit pink/white mat has L << road_L and mild brownish tint C_abs < 42)
+            dark_ink_line = (road_L >= 115.0) & (L_ch < (road_L - 42.0)) & (C_abs < 42.0)
+
             # Chromatic foreign objects of ANY hue (cones, blocks, cups, boxes) — suppresses black/white dashes cleanly
             anom = (
                 (self._corridor_mask_roi > 0)
                 & (person_excl == 0)
+                & (~dark_ink_line)
                 & (dC >= float(cfg.lab_chroma_thresh))
                 & (C_abs >= float(cfg.min_chroma_from_neutral))
             )

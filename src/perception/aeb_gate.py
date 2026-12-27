@@ -146,6 +146,9 @@ class PedestrianAebGate:
             bh = max(1, int(det.bbox[3] - det.bbox[1]))
             aspect_ok = (float(bh) / float(bw)) >= self.cfg.min_aspect_ratio
             in_corr, depth = evaluate_feet_in_corridor(det.mask_bottom_xy, frame_w, frame_h, self.cfg)
+            # Exclude tall background humans standing off-mat behind far edge (top clipped y1<=4, feet near horizon)
+            is_bg_room_human = (int(det.bbox[1]) <= 4) and (depth < 0.16)
+            eff_in_corr = in_corr and aspect_ok and (not is_bg_room_human)
             d_copy = DetectedObject(
                 kind=det.kind,
                 label=det.label,
@@ -153,14 +156,21 @@ class PedestrianAebGate:
                 bbox=det.bbox,
                 mask_bottom_xy=det.mask_bottom_xy,
                 mask_contour=det.mask_contour,
-                in_corridor=(in_corr and aspect_ok),
+                in_corridor=eff_in_corr,
                 corridor_depth_norm=depth,
             )
             evaluated.append(d_copy)
-            # Keep strict conf_thresh (0.35) + upright aspect ratio + in_corridor for actual AEB braking
-            if det.confidence >= self.cfg.conf_thresh and aspect_ok:
+            # Keep strict conf_thresh (0.35) for entry; allow exit hysteresis down to 0.22 when already YIELD_STOP
+            # on an ultra-close pedestrian (depth >= 0.45) so it never hands off to Obstacle Overtake.
+            ultra_close_hold = (
+                self._state == "YIELD_STOP"
+                and eff_in_corr
+                and depth >= 0.45
+                and det.confidence >= 0.22
+            )
+            if (det.confidence >= self.cfg.conf_thresh and aspect_ok and not is_bg_room_human) or ultra_close_hold:
                 ped_count += 1
-                if in_corr:
+                if eff_in_corr:
                     in_corr_count += 1
                     max_conf = max(max_conf, det.confidence)
                     max_depth = max(max_depth, depth)

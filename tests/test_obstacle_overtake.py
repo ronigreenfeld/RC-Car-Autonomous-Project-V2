@@ -642,6 +642,75 @@ class TestObstacleDetectionAndOvertaking(unittest.TestCase):
                 client.post("/api/overhead_drive/config", json={"config": {"gear": "D"}})
                 client.post("/api/overhead_drive/disconnect")
 
+    # ------------------------------------------------------------------
+    # O11: Live-Hardware Hardening Guards (Wood-Wall YOLO Rejection, Warm Dark-Ink Dash Suppression,
+    #      Clipped Background Human Exclusion, Ultra-Close YIELD_STOP Hysteresis & Optional Offline Replay)
+    # ------------------------------------------------------------------
+    def test_o11_live_hardware_guards_and_optional_replay(self) -> None:
+        from pathlib import Path
+        from src.perception import AebConfig, PedestrianAebGate
+
+        obs_det = HybridObstacleDetector(ObstacleDetectorConfig(horizon_y=202.0))
+
+        # 1. Wide wooden baseboard Layer-1 YOLO box (412px wide) & far off-mat chair (dp=0.08) MUST be rejected
+        pink_frame = np.full((360, 640, 3), (175, 130, 215), dtype=np.uint8)
+        wood_wall_yolo = DetectedObject(
+            kind="obstacle",
+            label="chair",
+            confidence=0.42,
+            bbox=(227, 96, 639, 232),
+            mask_bottom_xy=(430.0, 232.0),
+            source="yolo_obj",
+        )
+        far_chair_yolo = DetectedObject(
+            kind="obstacle",
+            label="chair",
+            confidence=0.48,
+            bbox=(198, 110, 283, 216),
+            mask_bottom_xy=(240.0, 216.0),
+            source="yolo_obj",
+        )
+        self.assertEqual(obs_det.detect(pink_frame, yolo_detections=[wood_wall_yolo, far_chair_yolo]), [])
+
+        # 2. Warm-tinted dark-ink centerline dash on bright pink mat (L << road_L, mild brownish tint) MUST be rejected
+        dash_frame = pink_frame.copy()
+        cv2.rectangle(dash_frame, (305, 290), (335, 350), (32, 46, 68), -1)  # Dark warm-brownish black ink
+        self.assertEqual(obs_det.detect(dash_frame), [], "Warm-lit dark ink road dash must not trigger obstacle")
+
+        # 3. Background human standing off-mat (top clipped y1<=4, feet near horizon depth=0.11) MUST NOT trigger AEB
+        gate = PedestrianAebGate(AebConfig(enabled=True, horizon_y=202.0, entry_confirm_ticks=1))
+        bg_human = DetectedObject(
+            kind="pedestrian",
+            label="person",
+            confidence=0.82,
+            bbox=(252, 0, 327, 220),
+            mask_bottom_xy=(290.0, 219.0),
+        )
+        d_bg = gate.update([bg_human], 640, 360, now_s=1.0, gear="D", result_ts_s=1.0)
+        self.assertEqual(d_bg.state, "CLEAR", "Off-mat background human clipped at y1=0 must not slow/stop car")
+
+        # 4. Ultra-close Playmobil exit hysteresis: once in YIELD_STOP, conf dipping to 0.26 at depth=0.95 holds YIELD_STOP
+        close_strong = DetectedObject("pedestrian", "person", 0.88, (297, 1, 470, 356), (380.0, 355.0))
+        d_enter = gate.update([close_strong], 640, 360, now_s=2.0, gear="D", result_ts_s=2.0)
+        self.assertEqual(d_enter.state, "YIELD_STOP")
+        close_dip = DetectedObject("pedestrian", "person", 0.26, (253, 2, 612, 354), (420.0, 353.0))
+        d_hold = gate.update([close_dip], 640, 360, now_s=3.5, gear="D", result_ts_s=3.5)
+        self.assertEqual(d_hold.state, "YIELD_STOP", "Ultra-close Playmobil conf dip (0.26) must hold YIELD_STOP")
+
+        # 5. Optional reproducible offline replay check if recorded live raw.mp4 is cached locally
+        replay_raw = Path.home() / "AppData" / "Local" / "Temp" / "live_run_21" / "raw.mp4"
+        if replay_raw.is_file():
+            cap = cv2.VideoCapture(str(replay_raw))
+            try:
+                # Spot-check key problem frames: f=27 (dash), f=257 (wood wall), f=350 (left border), f=574 (bg human)
+                for fi in (27, 257, 350):
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, fi)
+                    ok, fr = cap.read()
+                    if ok:
+                        self.assertEqual(obs_det.detect(fr), [], f"Recorded live frame f={fi} must have 0 false obstacles")
+            finally:
+                cap.release()
+
 
 if __name__ == "__main__":
     unittest.main()

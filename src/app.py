@@ -198,6 +198,7 @@ _state: dict = {
     "overtake_enabled": True,
     "overtake_state": "LANE_KEEP",
     "overtake_side": None,
+    "overtake_reason": "none",
     "rtsp_status": "",
     "rtsp_transport": "",
     "rtsp_last_error": "",
@@ -693,6 +694,7 @@ def _run_live_car_loop(
                         _state["aeb_info"] = _l_aeb_dec.to_status_dict()
                         _state["overtake_state"] = _l_ovt_dec.state
                         _state["overtake_side"] = _l_ovt_dec.pass_side
+                        _state["overtake_reason"] = _l_ovt_dec.side_reason
                     coast_tag = " (COAST)" if is_coasting else ""
                     label_auto = (
                         f"LIVE AUTO | TRACK LOST - STOPPED"
@@ -702,9 +704,9 @@ def _run_live_car_loop(
                     cv2.putText(
                         vis_frame,
                         label_auto,
-                        (12, 52),
+                        (12, 76),
                         cv2.FONT_HERSHEY_SIMPLEX,
-                        0.55,
+                        0.52,
                         (0, 80, 255) if (res.track_lost and cmd_speed == 0.0) else (0, 220, 255),
                         2,
                         cv2.LINE_AA,
@@ -1016,6 +1018,7 @@ def run_simulation_loop() -> None:
                         "aeb_info": _aeb_dec.to_status_dict(),
                         "overtake_state": _ovt_dec.state,
                         "overtake_side": _ovt_dec.pass_side,
+                        "overtake_reason": _ovt_dec.side_reason,
                     }
                     with _state_lock:
                         _state.update(telem)

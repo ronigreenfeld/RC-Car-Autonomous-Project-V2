@@ -24,16 +24,18 @@ class OvertakeConfig:
 
     enabled: bool = True
     entry_confirm_ticks: int = 2  # Require >=2 distinct ticks to prevent phantom swerves on clean tracks
-    trigger_depth_norm: float = 0.10  # 0.10 for FPV Drive; 0.72 for OverheadSim FPV PiP
+    trigger_depth_norm: float = 0.08  # Start shifting slightly earlier before cone reaches bumper (0.60 in OverheadSim)
     min_pass_clearance_frac: float = 0.34  # Minimum free corridor fraction on chosen passing side
     side_tie_margin: float = 0.06  # Prefer LEFT when left/right clearance are nearly equal
-    fpv_steer_bias_pct: float = 20.0  # Bounded wheel_pct delta during SHIFT_OUT / PASS_HOLD
-    fpv_return_bias_pct: float = 10.0  # Gentle counter-bias during RETURN_CENTER
+    fpv_steer_bias_pct: float = 22.0  # Bounded wheel_pct delta during SHIFT_OUT
+    fpv_hold_bias_frac: float = 0.65  # Hold fraction during PASS_HOLD so vision_core doesn't pull back into cone
+    fpv_return_bias_pct: float = 4.0  # Gentle return nudge (vision_core already re-centers smoothly without overshoot)
     pass_speed_scale: float = 0.72  # Conservative passing speed multiplier
     overhead_offset_px: float = 7.5  # Pure Pursuit lateral offset (~34% of 22px topdown lane width -> inside +-0.50 border)
     overhead_offset_rate_px_s: float = 40.0  # Snappy smooth ramp rate (px/s) under 150ms latency
-    shift_min_s: float = 0.40
-    pass_hold_s: float = 0.70
+    shift_min_s: float = 0.45
+    shift_max_s: float = 1.60  # Keep full SHIFT_OUT bias while cone is still visible ahead (capped safely)
+    pass_hold_s: float = 0.95  # Extended blind-spot hold so rear axle clears cone before RETURN_CENTER
     return_s: float = 0.65
     blocked_clear_s: float = 0.80
 
@@ -43,7 +45,7 @@ class OvertakeConfig:
         return cls(
             enabled=enabled,
             trigger_depth_norm=0.60,  # Start shifting early enough for 150ms FIFO latency
-            pass_hold_s=0.70,
+            pass_hold_s=0.75,
             overhead_offset_px=9.5,
             overhead_offset_rate_px_s=55.0,
         )
@@ -61,12 +63,14 @@ class OvertakeDecision:
     obstacle_count: int = 0
     active_obstacle: Optional[DetectedObject] = None
     detections: list[DetectedObject] = field(default_factory=list)
+    side_reason: str = "none"  # "left_clearance" | "right_clearance" | "tie_default_left" | "locked_hysteresis" | "blocked" | "none"
     reason: str = "Lane clear"
 
     def to_status_dict(self) -> dict[str, Any]:
         return {
             "state": self.state,
             "pass_side": self.pass_side,
+            "side_reason": self.side_reason,
             "fpv_steer_bias": round(float(self.fpv_steer_bias), 2),
             "speed_cap_scale": round(float(self.speed_cap_scale), 2),
             "overhead_lateral_offset_px": round(float(self.overhead_lateral_offset_px), 2),
@@ -82,6 +86,7 @@ class AdaptiveOvertakePlanner:
         self.cfg = config or OvertakeConfig()
         self._state: OvertakeState = "LANE_KEEP"
         self._pass_side: PassSide = None
+        self._side_reason: str = "none"
         self._confirm_ticks: int = 0
         self._state_enter_s: float = 0.0
         self._last_seen_s: float = -1e9
@@ -102,6 +107,7 @@ class AdaptiveOvertakePlanner:
         """Clear all state, timers, and residual lateral/steering offsets immediately."""
         self._state = "LANE_KEEP"
         self._pass_side = None
+        self._side_reason = "none"
         self._confirm_ticks = 0
         self._state_enter_s = 0.0
         self._last_seen_s = -1e9
@@ -110,23 +116,25 @@ class AdaptiveOvertakePlanner:
         self._cur_offset_px = 0.0
         self._last_decision = OvertakeDecision()
 
-    def _choose_pass_side(self, obs: DetectedObject) -> tuple[PassSide, bool]:
-        """Select wider safe passing side; return (side, is_blocked)."""
+    def _choose_pass_side(self, obs: DetectedObject) -> tuple[PassSide, bool, str]:
+        """Select wider safe passing side; return (side, is_blocked, side_reason)."""
         min_cl = float(self.cfg.min_pass_clearance_frac)
         l_cl = float(obs.left_clearance_frac)
         r_cl = float(obs.right_clearance_frac)
         left_ok = l_cl >= min_cl
         right_ok = r_cl >= min_cl
         if not left_ok and not right_ok:
-            return None, True
+            return None, True, "blocked"
         if left_ok and not right_ok:
-            return "left", False
+            return "left", False, "left_clearance"
         if right_ok and not left_ok:
-            return "right", False
+            return "right", False, "right_clearance"
         # Both sides meet minimum clearance -> pick wider side, preferring LEFT on near-equal ties
         if r_cl > l_cl + float(self.cfg.side_tie_margin):
-            return "right", False
-        return "left", False
+            return "right", False, "right_clearance"
+        if l_cl > r_cl + float(self.cfg.side_tie_margin):
+            return "left", False, "left_clearance"
+        return "left", False, "tie_default_left"
 
     def _ramp_offset(self, target_px: float, dt: float) -> float:
         max_step = max(0.5, float(self.cfg.overhead_offset_rate_px_s) * max(0.01, dt))
@@ -196,8 +204,10 @@ class AdaptiveOvertakePlanner:
         # State transitions
         if self._state == "LANE_KEEP":
             self._pass_side = None
+            self._side_reason = "none"
             if primary is not None and self._confirm_ticks >= req_ticks:
-                side, blocked = self._choose_pass_side(primary)
+                side, blocked, s_reason = self._choose_pass_side(primary)
+                self._side_reason = s_reason
                 if blocked:
                     self._state = "BLOCKED"
                     self._pass_side = None
@@ -210,7 +220,8 @@ class AdaptiveOvertakePlanner:
 
         elif self._state == "BLOCKED":
             if primary is not None:
-                side, still_blocked = self._choose_pass_side(primary)
+                side, still_blocked, s_reason = self._choose_pass_side(primary)
+                self._side_reason = s_reason
                 if not still_blocked and side is not None:
                     self._state = "SHIFT_OUT"
                     self._pass_side = side
@@ -224,24 +235,34 @@ class AdaptiveOvertakePlanner:
                 if (float(now_s) - self._blocked_clear_since_s) >= float(self.cfg.blocked_clear_s):
                     self._state = "LANE_KEEP"
                     self._pass_side = None
+                    self._side_reason = "none"
                     self._blocked_clear_since_s = None
 
         elif self._state == "SHIFT_OUT":
-            # Check if path became completely blocked mid-shift
+            # Check if path became completely blocked mid-shift; otherwise lock side with hysteresis
             if primary is not None:
-                _, blocked = self._choose_pass_side(primary)
+                _, blocked, _ = self._choose_pass_side(primary)
                 if blocked:
                     self._state = "BLOCKED"
                     self._pass_side = None
+                    self._side_reason = "blocked"
                     self._state_enter_s = float(now_s)
                     self._blocked_clear_since_s = None
             if self._state == "SHIFT_OUT":
                 elapsed = float(now_s) - self._state_enter_s
-                if elapsed >= float(self.cfg.shift_min_s) or primary is None:
+                # Keep full SHIFT_OUT bias while the cone is still ahead of the bumper (up to shift_max_s),
+                # transitioning to PASS_HOLD once cone clears into the blind spot or shift_max_s elapses.
+                if (primary is None and elapsed >= float(self.cfg.shift_min_s)) or elapsed >= float(self.cfg.shift_max_s):
                     self._state = "PASS_HOLD"
+                    self._side_reason = "locked_hysteresis"
+                    self._state_enter_s = float(now_s)
+                elif primary is None and elapsed >= 0.08:
+                    self._state = "PASS_HOLD"
+                    self._side_reason = "locked_hysteresis"
                     self._state_enter_s = float(now_s)
 
         elif self._state == "PASS_HOLD":
+            self._side_reason = "locked_hysteresis"
             since_seen = float(now_s) - self._last_seen_s
             if primary is None and since_seen >= float(self.cfg.pass_hold_s):
                 self._state = "RETURN_CENTER"
@@ -250,7 +271,8 @@ class AdaptiveOvertakePlanner:
         elif self._state == "RETURN_CENTER":
             # If a new obstacle appears while returning, immediately handle it
             if primary is not None and self._confirm_ticks >= req_ticks:
-                side, blocked = self._choose_pass_side(primary)
+                side, blocked, s_reason = self._choose_pass_side(primary)
+                self._side_reason = s_reason
                 if blocked:
                     self._state = "BLOCKED"
                     self._pass_side = None
@@ -263,6 +285,7 @@ class AdaptiveOvertakePlanner:
             elif (float(now_s) - self._state_enter_s) >= float(self.cfg.return_s):
                 self._state = "LANE_KEEP"
                 self._pass_side = None
+                self._side_reason = "none"
 
         # Compute actuation outputs
         side_sign = -1.0 if self._pass_side == "left" else (1.0 if self._pass_side == "right" else 0.0)
@@ -276,15 +299,15 @@ class AdaptiveOvertakePlanner:
             fpv_bias = side_sign * float(self.cfg.fpv_steer_bias_pct)
             spd_scale = float(self.cfg.pass_speed_scale)
             oh_off = self._ramp_offset(side_sign * float(self.cfg.overhead_offset_px), dt)
-            reason = f"PASS {'LEFT' if self._pass_side == 'left' else 'RIGHT'}"
+            reason = f"PASS {'LEFT' if self._pass_side == 'left' else 'RIGHT'} ({self._side_reason})"
         elif self._state == "PASS_HOLD":
-            # Lighter hold bias once shifted so FPV car tracks parallel without crossing outer curb
-            fpv_bias = side_sign * (0.45 * float(self.cfg.fpv_steer_bias_pct))
+            # Hold lateral margin across blind spot so vision_core doesn't pull back into cone
+            fpv_bias = side_sign * (float(self.cfg.fpv_hold_bias_frac) * float(self.cfg.fpv_steer_bias_pct))
             spd_scale = float(self.cfg.pass_speed_scale)
             oh_off = self._ramp_offset(side_sign * float(self.cfg.overhead_offset_px), dt)
-            reason = f"PASS {'LEFT' if self._pass_side == 'left' else 'RIGHT'} (HOLD)"
+            reason = f"PASS {'LEFT' if self._pass_side == 'left' else 'RIGHT'} ({self._side_reason})"
         elif self._state == "RETURN_CENTER":
-            # Gentle counter-bias back toward lane center
+            # Gentle return nudge (vision_core already re-centers smoothly without overshoot)
             fpv_bias = -side_sign * float(self.cfg.fpv_return_bias_pct)
             spd_scale = 0.85
             oh_off = self._ramp_offset(0.0, dt)
@@ -304,6 +327,7 @@ class AdaptiveOvertakePlanner:
             obstacle_count=len(obs_list),
             active_obstacle=primary,
             detections=obs_list,
+            side_reason=self._side_reason,
             reason=reason,
         )
         self._last_decision = dec
@@ -359,7 +383,8 @@ def render_obstacle_overtake_overlay(
             bg_col = (145, 95, 20)
         else:
             side_lbl = "LEFT" if decision.pass_side == "left" else "RIGHT"
-            btxt = f"OVT: PASS {side_lbl}"
+            rsn_tag = decision.side_reason if decision.side_reason not in ("none", "") else ""
+            btxt = f"OVT: PASS {side_lbl} [{rsn_tag}]" if rsn_tag else f"OVT: PASS {side_lbl}"
             bg_col = (20, 125, 195)
         (bw, _), _ = cv2.getTextSize(btxt, font, 0.46, 2)
         bx1 = max(6, w // 2 - bw // 2 - 10)

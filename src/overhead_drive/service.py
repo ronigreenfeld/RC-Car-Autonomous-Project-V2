@@ -1607,6 +1607,7 @@ class OverheadDriveService:
             )
             d = st.to_dict()
             d["cte_px"] = round(out.cross_track_err_px, 1)
+            d["overtake_reason"] = self._last_ovt_decision.side_reason
             return d
 
 

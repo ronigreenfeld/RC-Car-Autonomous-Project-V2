@@ -229,6 +229,103 @@ class TestObstacleDetectionAndOvertaking(unittest.TestCase):
         self.assertEqual(db.speed_cap_scale, 0.0)
         self.assertEqual(db.fpv_steer_bias, 0.0)
 
+        # 8. Slalom 2-cone opposite-side unlock inside PASS_HOLD (>=2 ticks required; 1-tick jitter ignored)
+        p_sl = AdaptiveOvertakePlanner(OvertakeConfig(entry_confirm_ticks=1, shift_min_s=0.10, pass_hold_s=0.90))
+        p_sl.update([obs_right], now_s=0.00, gear="D")  # SHIFT_OUT(left)
+        d_ph = p_sl.update([], now_s=0.15, gear="D")  # PASS_HOLD(left)
+        self.assertEqual(d_ph.state, "PASS_HOLD")
+        self.assertEqual(d_ph.pass_side, "left")
+        d_j1 = p_sl.update([obs_left], now_s=0.20, gear="D", is_new_frame=True)
+        self.assertEqual(d_j1.state, "PASS_HOLD")
+        self.assertEqual(d_j1.pass_side, "left")
+        d_flip = p_sl.update([obs_left], now_s=0.25, gear="D", is_new_frame=True)
+        self.assertEqual(d_flip.state, "SHIFT_OUT")
+        self.assertEqual(d_flip.pass_side, "right")
+        self.assertEqual(d_flip.side_reason, "right_clearance")
+
+        # 9. Person-mask grace window (~1.0s) in HybridObstacleDetector prevents close Playmobil leg -> OBS handoff
+        obs_det = HybridObstacleDetector(ObstacleDetectorConfig(horizon_y=202.0, person_grace_s=1.0))
+        pink_bg = np.full((360, 640, 3), (185, 130, 200), dtype=np.uint8)
+        cv2.rectangle(pink_bg, (305, 225), (345, 275), (35, 210, 240), -1)
+        ped_box = DetectedObject(
+            kind="pedestrian",
+            label="person",
+            confidence=0.80,
+            bbox=(295, 140, 355, 280),
+            mask_bottom_xy=(325.0, 280.0),
+            source="yolo_person",
+        )
+        self.assertEqual(len(obs_det.detect(pink_bg, yolo_detections=[ped_box], now_s=10.0)), 0)
+        self.assertEqual(len(obs_det.detect(pink_bg, yolo_detections=[], now_s=10.4)), 0)
+        self.assertGreaterEqual(len(obs_det.detect(pink_bg, yolo_detections=[], now_s=11.3)), 1)
+
+        # 10. Multi-obstacle 1D lateral free-space gap finding:
+        # (a) Side-by-side center [0.42..0.60] + right [0.66..0.88] -> combined blockage -> MUST choose LEFT
+        p_gap = AdaptiveOvertakePlanner(OvertakeConfig(entry_confirm_ticks=1, active_slice_depth_band=0.18))
+        o_ctr = DetectedObject(
+            kind="obstacle", label="obstacle", confidence=0.80,
+            bbox=(295, 225, 345, 268), mask_bottom_xy=(320.0, 268.0),
+            in_corridor=True, corridor_depth_norm=0.44, source="road_anomaly",
+            lateral_zone="center", left_clearance_frac=0.42, right_clearance_frac=0.40,
+        )
+        o_rgt = DetectedObject(
+            kind="obstacle", label="obstacle", confidence=0.80,
+            bbox=(365, 225, 420, 266), mask_bottom_xy=(392.0, 266.0),
+            in_corridor=True, corridor_depth_norm=0.41, source="road_anomaly",
+            lateral_zone="right", left_clearance_frac=0.66, right_clearance_frac=0.12,
+        )
+        d_cr = p_gap.update([o_ctr, o_rgt], now_s=0.0, gear="D")
+        self.assertEqual(d_cr.state, "SHIFT_OUT")
+        self.assertEqual(d_cr.pass_side, "left")
+        self.assertEqual(d_cr.side_reason, "left_clearance")
+
+        # (b) Side-by-side left [0.12..0.34] + center [0.38..0.56] -> combined blockage -> MUST choose RIGHT
+        p_gap.reset()
+        o_lft = DetectedObject(
+            kind="obstacle", label="obstacle", confidence=0.80,
+            bbox=(210, 225, 265, 268), mask_bottom_xy=(237.0, 268.0),
+            in_corridor=True, corridor_depth_norm=0.44, source="road_anomaly",
+            lateral_zone="left", left_clearance_frac=0.12, right_clearance_frac=0.66,
+        )
+        o_ctr2 = DetectedObject(
+            kind="obstacle", label="obstacle", confidence=0.80,
+            bbox=(280, 225, 330, 266), mask_bottom_xy=(305.0, 266.0),
+            in_corridor=True, corridor_depth_norm=0.41, source="road_anomaly",
+            lateral_zone="center", left_clearance_frac=0.38, right_clearance_frac=0.44,
+        )
+        d_lc = p_gap.update([o_lft, o_ctr2], now_s=0.0, gear="D")
+        self.assertEqual(d_lc.state, "SHIFT_OUT")
+        self.assertEqual(d_lc.pass_side, "right")
+        self.assertEqual(d_lc.side_reason, "right_clearance")
+
+        # (c) Two separated slalom cones at different depths (near right @ 0.48, far left @ 0.20):
+        # Far cone is outside active_slice (0.48 - 0.18 = 0.30) -> immediate choice is LEFT (not polluted),
+        # then once in PASS_HOLD and near cone clears, 2 ticks of 2nd cone cleanly flip to RIGHT!
+        p_gap.reset()
+        cone_near_r = DetectedObject(
+            kind="obstacle", label="obstacle", confidence=0.82,
+            bbox=(365, 235, 415, 278), mask_bottom_xy=(390.0, 278.0),
+            in_corridor=True, corridor_depth_norm=0.48, source="road_anomaly",
+            lateral_zone="right", left_clearance_frac=0.68, right_clearance_frac=0.14,
+        )
+        cone_far_l = DetectedObject(
+            kind="obstacle", label="obstacle", confidence=0.80,
+            bbox=(220, 214, 255, 234), mask_bottom_xy=(237.0, 234.0),
+            in_corridor=True, corridor_depth_norm=0.20, source="road_anomaly",
+            lateral_zone="left", left_clearance_frac=0.15, right_clearance_frac=0.68,
+        )
+        d_s1 = p_gap.update([cone_near_r, cone_far_l], now_s=0.00, gear="D")
+        self.assertEqual(d_s1.state, "SHIFT_OUT")
+        self.assertEqual(d_s1.pass_side, "left")
+        # Near cone clears -> PASS_HOLD(left)
+        d_s2 = p_gap.update([], now_s=0.50, gear="D")
+        self.assertEqual(d_s2.state, "PASS_HOLD")
+        # Now 2nd (left) cone approaches -> 2 ticks flip cleanly to SHIFT_OUT(right)
+        p_gap.update([cone_far_l], now_s=0.55, gear="D", is_new_frame=True)
+        d_s3 = p_gap.update([cone_far_l], now_s=0.60, gear="D", is_new_frame=True)
+        self.assertEqual(d_s3.state, "SHIFT_OUT")
+        self.assertEqual(d_s3.pass_side, "right")
+
     # ------------------------------------------------------------------
     # O4: Zero Phantom Overtake Swerves on scenario="clean" (All 3 FPV Themes + Overhead)
     # ------------------------------------------------------------------

@@ -146,8 +146,14 @@ class PedestrianAebGate:
             bh = max(1, int(det.bbox[3] - det.bbox[1]))
             aspect_ok = (float(bh) / float(bw)) >= self.cfg.min_aspect_ratio
             in_corr, depth = evaluate_feet_in_corridor(det.mask_bottom_xy, frame_w, frame_h, self.cfg)
-            # Exclude tall background humans standing off-mat behind far edge (top clipped y1<=4, feet near horizon)
-            is_bg_room_human = (int(det.bbox[1]) <= 4) and (depth < 0.16)
+            # Exclude tall background humans standing off-mat behind far edge:
+            # (a) top clipped near frame top (y1<=4) with feet near horizon (depth<0.16), OR
+            # (b) full-height human standing behind mat (depth<0.14 yet bbox height > 125px;
+            #     on-track Playmobil figures at depth<0.14 are <= 75px tall).
+            is_bg_room_human = (
+                (int(det.bbox[1]) <= 4 and depth < 0.16)
+                or (depth < 0.14 and bh > 125)
+            )
             eff_in_corr = in_corr and aspect_ok and (not is_bg_room_human)
             d_copy = DetectedObject(
                 kind=det.kind,

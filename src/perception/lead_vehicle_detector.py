@@ -43,6 +43,7 @@ class LeadVehicleDetectorConfig:
     corridor_top_half_w_frac: float = 0.44  # Wide enough to track a lead car around 90-deg left/right hairpins
     corridor_bot_half_w_frac: float = 0.50  # Full lower-frame width for close-range bumper & curve continuity
     yolo_vehicle_min_conf: float = 0.30
+    max_yolo_vehicle_width_frac: float = 0.65  # Reject full-frame wall/mat false positives (e.g., 636px wide)
     enable_rear_marker_fallback: bool = True  # Temporary sim/miniature fallback; toggle off for pure Layer 1
     person_pad_px: int = 10  # Safety padding excluding YOLO person masks/bboxes
     min_pair_sep_px: int = 8  # Far-range paired taillight separation
@@ -163,15 +164,16 @@ class LeadVehicleDetector:
             return []
 
         # Fast vectorized crimson-red taillight mask in BGR:
-        # Rejects pink mat (high G & B), orange cones (high G), yellow blocks (high G), dark/white dashes.
+        # Strict crimson thresholds reject warm-lit pink mat reflections (B~90-104, R-B~70), orange cones & yellow blocks
+        # while cleanly matching simulated crimson taillights (R>=180, G<=65, B<=65, R-max>=115).
         b_ch = roi_bgr[:, :, 0].astype(np.int16)
         g_ch = roi_bgr[:, :, 1].astype(np.int16)
         r_ch = roi_bgr[:, :, 2].astype(np.int16)
         red_mask = (
             (r_ch >= 145)
             & (g_ch <= 95)
-            & (b_ch <= 105)
-            & ((r_ch - np.maximum(g_ch, b_ch)) >= 70)
+            & (b_ch <= 85)
+            & ((r_ch - np.maximum(g_ch, b_ch)) >= 75)
             & (r_ch * 10 >= g_ch * 19)
         )
 
@@ -202,9 +204,9 @@ class LeadVehicleDetector:
             is_ground_underglow=False,
         )
 
-        # Secondary physical-RC signature: paired royal-blue underglow LEDs at wheel/ground level
+        # Secondary physical-RC signature: paired royal-blue underglow LEDs strictly on the track mat (below horizon)
         # (B >= 175, B - R >= 75, B - G >= 65, G <= 165 -> cleanly rejects cyan lines & pink/white/dark mats)
-        y_ug0 = int(np.clip(round(cfg.horizon_y - 4.0), y0, frame_h - 8))
+        y_ug0 = int(np.clip(round(cfg.horizon_y + 4.0), y0, frame_h - 8))
         ug_off = y_ug0 - y0
         b_ug = b_ch[ug_off:, :]
         g_ug = g_ch[ug_off:, :]
@@ -441,6 +443,8 @@ class LeadVehicleDetector:
         # Layer 1: Zero-extra-cost YOLO COCO vehicle detections (always takes precedence over Layer 2)
         for yd in yolo_detections:
             if yd.kind != "lead_vehicle" or yd.confidence < float(cfg.yolo_vehicle_min_conf):
+                continue
+            if float(yd.bbox[2] - yd.bbox[0]) > float(cfg.max_yolo_vehicle_width_frac) * float(frame_w):
                 continue
             if any(_bbox_iou(yd.bbox, pb) > 0.20 for pb in ped_boxes):
                 continue

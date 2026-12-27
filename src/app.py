@@ -546,7 +546,7 @@ def _run_live_car_loop(
             _live_lead_det = LeadVehicleDetector(LeadVehicleDetectorConfig(horizon_y=202.0))
             _live_obs_det = HybridObstacleDetector(ObstacleDetectorConfig())
             _live_ovt_planner = AdaptiveOvertakePlanner(OvertakeConfig())
-            _live_acc_planner = AccPlanner(AccConfig())
+            _live_acc_planner = AccPlanner(AccConfig.for_live_fpv())
             with _state_lock:
                 _live_aeb_on = bool(_state.get("aeb_enabled", True))
                 _live_ovt_on = bool(_state.get("overtake_enabled", True))
@@ -674,17 +674,21 @@ def _run_live_car_loop(
                         _live_acc_planner.reset()
                         _live_lead_det.reset()
                     _live_acc_planner.cfg.enabled = _live_acc_on_now
+                    # [V2 HOOK] External Pedestrian AEB check first so YIELD_STOP mutes/resets overtaking cleanly
                     _l_dets, _l_ts, _ = _live_perc_worker.get_latest()
+                    _l_aeb_dec = _live_aeb_gate.update(
+                        _l_dets, raw_frame.shape[1], raw_frame.shape[0], now_s=now, gear="D", result_ts_s=_l_ts
+                    )
                     _l_leads = _live_lead_det.detect(raw_frame, yolo_detections=_l_dets, now_s=now) if _live_acc_on_now else []
                     _l_acc_dec = _live_acc_planner.update(_l_leads, now_s=now, gear="D", is_new_frame=True)
                     _l_lead_excl = _live_lead_det.get_obstacle_exclusions(now_s=now) if _live_acc_on_now else []
-                    # Pure lead following: suppress overtaking whenever any lead vehicle is detected (far, grace, or active)
-                    if _live_acc_on_now and (bool(_l_leads) or bool(_l_lead_excl) or _l_acc_dec.state in ("FOLLOW", "STOP_AND_GO")):
+                    # Mute/reset overtaking during Pedestrian YIELD_STOP OR whenever any lead vehicle is detected
+                    if _l_aeb_dec.state == "YIELD_STOP" or (_live_acc_on_now and (bool(_l_leads) or bool(_l_lead_excl) or _l_acc_dec.state in ("FOLLOW", "STOP_AND_GO"))):
                         _live_ovt_planner.reset()
                         _l_obs = []
                     else:
                         _l_obs = (
-                            _live_obs_det.detect(raw_frame, yolo_detections=_l_dets, exclude_detections=_l_lead_excl)
+                            _live_obs_det.detect(raw_frame, yolo_detections=_l_dets, exclude_detections=_l_lead_excl, now_s=now)
                             if _live_ovt_planner.cfg.enabled
                             else []
                         )
@@ -695,15 +699,14 @@ def _run_live_car_loop(
                         cmd_wheel = float(np.clip(cmd_wheel + _l_ovt_dec.fpv_steer_bias, 10.0, 90.0))
                         cmd_speed = min(cmd_speed, speed_cap * _l_ovt_dec.speed_cap_scale)
                     # [V2 HOOK] External Lead-Vehicle ACC (modulates speed only; strictly before AEB)
+                    # Enforce a live moving floor during FOLLOW so physical motors never stall; only STOP_AND_GO outputs 0%.
                     if _l_acc_dec.state == "STOP_AND_GO":
                         cmd_speed, algo_speed = 0.0, 0.0
                     elif _l_acc_dec.state == "FOLLOW":
-                        cmd_speed = cmd_speed * _l_acc_dec.speed_scale
+                        live_follow_floor = min(cmd_speed, max(11.5, corner_floor * 0.85))
+                        cmd_speed = max(live_follow_floor, cmd_speed * _l_acc_dec.speed_scale)
                         algo_speed = algo_speed * _l_acc_dec.speed_scale
                     # [V2 HOOK] External Pedestrian AEB safety gate (strictly preempts ACC, overtaking & lane following)
-                    _l_aeb_dec = _live_aeb_gate.update(
-                        _l_dets, raw_frame.shape[1], raw_frame.shape[0], now_s=now, gear="D", result_ts_s=_l_ts
-                    )
                     if _l_aeb_dec.state == "YIELD_STOP":
                         cmd_speed, cmd_wheel, algo_speed = 0.0, 50.0, 0.0
                     elif _l_aeb_dec.state == "SLOWING":
@@ -1002,18 +1005,21 @@ def run_simulation_loop() -> None:
                         sn = float(np.clip((res.speed - lo_s) / (hi_s - lo_s), 0.0, 1.0))
                         cmd_speed = min_ts + sn * (speed_cap_sim - min_ts)
                         cmd_wheel = res.wheel
-                    # [V2 HOOK] External Lead-Vehicle Detection -> Obstacle Overtake -> ACC -> Pedestrian AEB
+                    # [V2 HOOK] External Pedestrian AEB -> Lead-Vehicle Detection -> Obstacle Overtake -> ACC
                     algo_spd = 0.0 if (res.track_lost and cmd_speed == 0.0) else res.speed
+                    _aeb_dec = _aeb_gate.update(
+                        _sim_dets, fpv.shape[1], fpv.shape[0], now_s=sim_time_s, gear="D", result_ts_s=_sim_dets_ts
+                    )
                     _sim_leads = _lead_det.detect(fpv, yolo_detections=_sim_dets, now_s=sim_time_s) if acc_enabled_sim else []
                     _acc_dec = _acc_planner.update(_sim_leads, now_s=sim_time_s, gear="D", is_new_frame=True)
                     _sim_lead_excl = _lead_det.get_obstacle_exclusions(now_s=sim_time_s) if acc_enabled_sim else []
-                    # Pure lead following: suppress overtaking whenever any lead vehicle is detected (far, grace, or active)
-                    if acc_enabled_sim and (bool(_sim_leads) or bool(_sim_lead_excl) or _acc_dec.state in ("FOLLOW", "STOP_AND_GO")):
+                    # Mute/reset overtaking during Pedestrian YIELD_STOP OR whenever any lead vehicle is detected
+                    if _aeb_dec.state == "YIELD_STOP" or (acc_enabled_sim and (bool(_sim_leads) or bool(_sim_lead_excl) or _acc_dec.state in ("FOLLOW", "STOP_AND_GO"))):
                         _ovt_planner.reset()
                         _sim_obs = []
                     else:
                         _sim_obs = (
-                            _obs_det.detect(fpv, yolo_detections=_sim_dets, exclude_detections=_sim_lead_excl)
+                            _obs_det.detect(fpv, yolo_detections=_sim_dets, exclude_detections=_sim_lead_excl, now_s=sim_time_s)
                             if ovt_enabled_sim
                             else []
                         )
@@ -1030,9 +1036,6 @@ def run_simulation_loop() -> None:
                         cmd_speed = cmd_speed * _acc_dec.speed_scale
                         algo_spd = algo_spd * _acc_dec.speed_scale
                     # [V2 HOOK] External Pedestrian AEB safety gate (strictly preempts ACC, overtaking & lane following)
-                    _aeb_dec = _aeb_gate.update(
-                        _sim_dets, fpv.shape[1], fpv.shape[0], now_s=sim_time_s, gear="D", result_ts_s=_sim_dets_ts
-                    )
                     if _aeb_dec.state == "YIELD_STOP":
                         cmd_speed, cmd_wheel, algo_spd = 0.0, 50.0, 0.0
                     elif _aeb_dec.state == "SLOWING":

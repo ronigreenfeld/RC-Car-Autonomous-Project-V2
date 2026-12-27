@@ -42,6 +42,27 @@ class AccConfig:
     max_scale_rate_per_s: float = 1.40  # Smooth acceleration rate limit ONLY (braking is always instant)
 
     @classmethod
+    def for_live_fpv(cls, enabled: bool = True) -> "AccConfig":
+        """Calibrated to physical RC car FPV depths (CAR_TEST: ~50cm=0.25-0.42, ~22cm=0.57, bumper=0.95+)."""
+        return cls(
+            enabled=enabled,
+            entry_confirm_ticks=2,
+            follow_depth_norm=0.46,  # Far detections (0.24-0.44) stay visible as LEAD (FAR) in CRUISE at 100%
+            target_depth_norm=0.58,  # Comfortable physical following gap (~22-25cm)
+            stop_depth_norm=0.74,  # Stop cleanly ~14-16cm behind bumper (never braking 50cm away)
+            resume_depth_norm=0.64,
+            min_follow_speed_scale=0.65,  # Keep FOLLOW smoothly above motor deadband; only STOP_AND_GO outputs 0%
+            kp_gap=2.2,
+            ki_gap=1.0,
+            kd_rate=0.35,
+            stop_hold_s=0.20,  # Snappy release when physical lead car pulls away
+            close_loss_hold_s=0.30,
+            curve_loss_hold_s=0.25,
+            loss_ramp_s=0.35,
+            max_scale_rate_per_s=2.60,
+        )
+
+    @classmethod
     def for_overhead_sim(cls, enabled: bool = True) -> "AccConfig":
         """Calibrated to ClosedLoopOverheadSim nose FPV PiP (horizon_y=115)."""
         return cls(

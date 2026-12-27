@@ -166,6 +166,20 @@ class TestLeadVehicleAccWave1(unittest.TestCase):
         obs_out = obs_det.detect(ug_frame, yolo_detections=[fake_suitcase], exclude_detections=ug_dets)
         self.assertEqual(len(obs_out), 0, "Upward underglow lead bbox must exclude yellow body & roof suitcase")
 
+        # 8. Live false-positive filters: reject overly wide yolo_vehicle (>0.65*W) & warm-lit pink mat reflections
+        wide_wall_car = DetectedObject(
+            kind="lead_vehicle",
+            label="car",
+            confidence=0.65,
+            bbox=(2, 182, 638, 355),
+            mask_bottom_xy=(320.0, 355.0),
+            source="yolo_vehicle",
+        )
+        pink_mat = np.full((360, 640, 3), (100, 80, 172), dtype=np.uint8)
+        cv2.rectangle(pink_mat, (295, 220), (310, 232), (98, 79, 170), -1)
+        cv2.rectangle(pink_mat, (335, 220), (350, 232), (101, 82, 172), -1)
+        self.assertEqual(len(det_fpv.detect(pink_mat, yolo_detections=[wide_wall_car], now_s=6.0)), 0)
+
     # ------------------------------------------------------------------
     # A2: Strict separation from pedestrians & static_obstacles + grace-window obstacle exclusion
     # ------------------------------------------------------------------
@@ -416,6 +430,27 @@ class TestLeadVehicleAccWave1(unittest.TestCase):
             d_pull = p_rec.update(_lead(0.05), now_s=t_cur, gear="D", is_new_frame=True)
         self.assertEqual(d_pull.state, "CRUISE", "Visible far lead must release to CRUISE without dropout hold")
         self.assertAlmostEqual(d_pull.speed_scale, 1.0, places=2)
+
+        # 13. Dedicated Live FPV AccConfig.for_live_fpv() calibration (CAR_TEST depths & snappy recovery)
+        p_live = AccPlanner(AccConfig.for_live_fpv(enabled=True))
+        # ~50cm away (depth=0.34) -> stays CRUISE (1.0) while LEAD (FAR) is shown on overlay
+        p_live.update(_lead(0.34), now_s=0.00, gear="D", is_new_frame=True)
+        d_far_live = p_live.update(_lead(0.34), now_s=0.05, gear="D", is_new_frame=True)
+        self.assertEqual(d_far_live.state, "CRUISE")
+        self.assertEqual(d_far_live.speed_scale, 1.0)
+        # ~22cm away (depth=0.57) -> enters FOLLOW with non-stalling speed_scale >= 0.65
+        p_live.update(_lead(0.57), now_s=0.10, gear="D", is_new_frame=True)
+        d_med_live = p_live.update(_lead(0.57), now_s=0.15, gear="D", is_new_frame=True)
+        self.assertEqual(d_med_live.state, "FOLLOW")
+        self.assertGreaterEqual(d_med_live.speed_scale, 0.65)
+        # Bumper-close (depth=0.80 >= 0.74) -> STOP_AND_GO (0.0)
+        d_bumper = p_live.update(_lead(0.80), now_s=0.20, gear="D", is_new_frame=True)
+        self.assertEqual(d_bumper.state, "STOP_AND_GO")
+        self.assertEqual(d_bumper.speed_scale, 0.0)
+        # Lead pulls away -> releases within 0.25s (> stop_hold_s=0.20s)
+        d_go = p_live.update(_lead(0.55), now_s=0.45, gear="D", is_new_frame=True)
+        self.assertEqual(d_go.state, "FOLLOW")
+        self.assertGreater(d_go.speed_scale, 0.0)
 
     # ------------------------------------------------------------------
     # A4: Zero phantom ACC activations on scenario="clean" across all 3 FPV themes + Overhead Drive

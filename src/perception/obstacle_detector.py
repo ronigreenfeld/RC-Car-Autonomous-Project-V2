@@ -42,6 +42,7 @@ class ObstacleDetectorConfig:
     yolo_obj_min_conf: float = 0.30
     max_yolo_obj_width_frac: float = 0.50  # Reject wide room walls/baseboards (e.g., 412px wood wall)
     dedup_iou_thresh: float = 0.35
+    person_grace_s: float = 1.0  # Hold last YOLO person mask briefly so close-range dropout never reclassifies legs as OBS
 
     @classmethod
     def for_overhead_sim(cls) -> "ObstacleDetectorConfig":
@@ -105,6 +106,13 @@ class HybridObstacleDetector:
         self._corridor_area: int = 1
         self._k_open = np.ones((3, 3), np.uint8)
         self._k_close = np.ones((5, 5), np.uint8)
+        self._last_ped_dets: list[DetectedObject] = []
+        self._last_ped_s: float = -1e9
+
+    def reset(self) -> None:
+        """Clear cached person-exclusion grace history."""
+        self._last_ped_dets = []
+        self._last_ped_s = -1e9
 
     def _ensure_masks(self, frame_h: int, frame_w: int) -> None:
         if self._cached_shape == (frame_h, frame_w) and self._corridor_mask_roi is not None:
@@ -188,12 +196,14 @@ class HybridObstacleDetector:
         frame_bgr: np.ndarray,
         yolo_detections: Sequence[DetectedObject] = (),
         exclude_detections: Sequence[DetectedObject] = (),
+        now_s: Optional[float] = None,
     ) -> list[DetectedObject]:
         """Run 2-layer hybrid obstacle detection strictly from pixels + optional YOLO/exclusion output."""
         if frame_bgr is None or frame_bgr.size == 0:
             return []
 
         t0 = time.perf_counter()
+        cur_s = t0 if now_s is None else float(now_s)
         frame_h, frame_w = frame_bgr.shape[:2]
         self._ensure_masks(frame_h, frame_w)
         assert self._corridor_mask_roi is not None and self._sample_mask_roi is not None
@@ -202,11 +212,23 @@ class HybridObstacleDetector:
         x0, y0, x1, y1 = self._roi_bounds
         roi_w, roi_h = x1 - x0, y1 - y0
 
+        # Refresh or retain recent YOLO person detections across brief close-range dropouts (~1.0s)
+        live_peds = [yd for yd in yolo_detections if yd.kind == "pedestrian"]
+        if live_peds:
+            self._last_ped_dets = list(live_peds)
+            self._last_ped_s = cur_s
+            grace_peds: list[DetectedObject] = []
+        elif self._last_ped_dets and (cur_s - self._last_ped_s) <= float(cfg.person_grace_s):
+            grace_peds = list(self._last_ped_dets)
+        else:
+            self._last_ped_dets = []
+            grace_peds = []
+
         # Build padded exclusion mask inside ROI for pedestrians (PedestrianAebGate) and lead vehicles (AccPlanner)
         excl_boxes: list[tuple[int, int, int, int]] = []
         person_excl = np.zeros((roi_h, roi_w), dtype=np.uint8)
         pad = int(cfg.person_pad_px)
-        for yd in list(yolo_detections) + list(exclude_detections):
+        for yd in list(yolo_detections) + grace_peds + list(exclude_detections):
             if yd.kind not in ("pedestrian", "lead_vehicle"):
                 continue
             if yd.kind == "pedestrian":

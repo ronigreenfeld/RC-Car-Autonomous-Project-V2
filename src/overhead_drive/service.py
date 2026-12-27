@@ -813,7 +813,7 @@ class OverheadDriveService:
             self._acc_planner.cfg = (
                 AccConfig.for_overhead_sim(enabled=bool(self._cfg.acc_enabled))
                 if target_mode == "sim"
-                else AccConfig(enabled=bool(self._cfg.acc_enabled))
+                else AccConfig.for_live_fpv(enabled=bool(self._cfg.acc_enabled))
             )
             self._aeb_gate.reset()
             self._acc_planner.reset()
@@ -1452,11 +1452,12 @@ class OverheadDriveService:
                     self._last_acc_decision = acc_dec
 
                     lead_present = bool(sim_lead_excl) or acc_dec.state in ("FOLLOW", "STOP_AND_GO")
-                    if is_driving_sim and self._cfg.gear == "D" and self._cfg.overtake_enabled and not (self._cfg.acc_enabled and lead_present):
+                    if is_driving_sim and self._cfg.gear == "D" and self._cfg.overtake_enabled and aeb_dec.state != "YIELD_STOP" and not (self._cfg.acc_enabled and lead_present):
                         sim_obs = self._obs_det.detect(
                             fpv_fr,
                             yolo_detections=getattr(self, "_sim_aeb_dets", []),
                             exclude_detections=sim_lead_excl,
+                            now_s=self._sim.sim_time_s,
                         )
                         ovt_dec = self._ovt_planner.update(
                             sim_obs,
@@ -1468,7 +1469,7 @@ class OverheadDriveService:
                         self._ovt_planner.reset()
                         ovt_dec = OvertakeDecision(
                             state="BYPASSED_R" if self._cfg.gear == "R" else "LANE_KEEP",
-                            reason="Bypassed in Reverse (R)" if self._cfg.gear == "R" else ("Following lead" if lead_present else "Parked"),
+                            reason="Bypassed in Reverse (R)" if self._cfg.gear == "R" else ("Muted during AEB" if aeb_dec.state == "YIELD_STOP" else ("Following lead" if lead_present else "Parked")),
                         )
                     self._last_ovt_decision = ovt_dec
 

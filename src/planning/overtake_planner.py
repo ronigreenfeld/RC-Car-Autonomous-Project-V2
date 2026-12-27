@@ -35,9 +35,12 @@ class OvertakeConfig:
     overhead_offset_rate_px_s: float = 40.0  # Snappy smooth ramp rate (px/s) under 150ms latency
     shift_min_s: float = 0.45
     shift_max_s: float = 1.60  # Keep full SHIFT_OUT bias while cone is still visible ahead (capped safely)
-    pass_hold_s: float = 0.95  # Extended blind-spot hold so rear axle clears cone before RETURN_CENTER
+    pass_hold_s: float = 0.58  # Tightened hold for clean 2-cone slalom re-centering while clearing rear axle
     return_s: float = 0.65
     blocked_clear_s: float = 0.80
+    slalom_switch_margin: float = 0.20  # Opposite-side clearance advantage to unlock PASS_HOLD for 2nd cone
+    slalom_switch_confirm_ticks: int = 2  # Distinct ticks required before flipping side mid-PASS_HOLD
+    active_slice_depth_band: float = 0.18  # Longitudinal depth band near primary obstacle for side-by-side gap analysis
 
     @classmethod
     def for_overhead_sim(cls, enabled: bool = True) -> "OvertakeConfig":
@@ -88,6 +91,7 @@ class AdaptiveOvertakePlanner:
         self._pass_side: PassSide = None
         self._side_reason: str = "none"
         self._confirm_ticks: int = 0
+        self._opp_confirm_ticks: int = 0
         self._state_enter_s: float = 0.0
         self._last_seen_s: float = -1e9
         self._blocked_clear_since_s: Optional[float] = None
@@ -109,6 +113,7 @@ class AdaptiveOvertakePlanner:
         self._pass_side = None
         self._side_reason = "none"
         self._confirm_ticks = 0
+        self._opp_confirm_ticks = 0
         self._state_enter_s = 0.0
         self._last_seen_s = -1e9
         self._blocked_clear_since_s = None
@@ -116,11 +121,66 @@ class AdaptiveOvertakePlanner:
         self._cur_offset_px = 0.0
         self._last_decision = OvertakeDecision()
 
-    def _choose_pass_side(self, obs: DetectedObject) -> tuple[PassSide, bool, str]:
-        """Select wider safe passing side; return (side, is_blocked, side_reason)."""
+    def _active_threat_slice(self, threats: Sequence[DetectedObject]) -> list[DetectedObject]:
+        """Return all in-corridor threats within the active longitudinal slice near the closest obstacle."""
+        if not threats:
+            return []
+        primary_depth = float(threats[0].corridor_depth_norm)
+        min_depth = max(float(self.cfg.trigger_depth_norm), primary_depth - float(self.cfg.active_slice_depth_band))
+        return [d for d in threats if float(d.corridor_depth_norm) >= min_depth]
+
+    @staticmethod
+    def _analyze_corridor_gaps(
+        active_threats: Sequence[DetectedObject],
+    ) -> tuple[float, float, list[tuple[float, float]]]:
+        """Project all obstacles in the active slice into normalized corridor [0..1], merge blocked intervals,
+        and return (best_left_gap_w, best_right_gap_w, free_gaps)."""
+        intervals: list[tuple[float, float]] = []
+        for obs in active_threats:
+            x1 = float(np.clip(obs.left_clearance_frac, 0.0, 1.0))
+            x2 = float(np.clip(1.0 - float(obs.right_clearance_frac), 0.0, 1.0))
+            if x2 < x1:
+                x1, x2 = x2, x1
+            intervals.append((x1, x2))
+
+        if not intervals:
+            return 1.0, 1.0, [(0.0, 1.0)]
+
+        intervals.sort(key=lambda iv: iv[0])
+        merged: list[list[float]] = [[intervals[0][0], intervals[0][1]]]
+        for s, e in intervals[1:]:
+            if s <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], e)
+            else:
+                merged.append([s, e])
+
+        free_gaps: list[tuple[float, float]] = []
+        cursor = 0.0
+        for s, e in merged:
+            if s > cursor:
+                free_gaps.append((cursor, s))
+            cursor = max(cursor, e)
+        if cursor < 1.0:
+            free_gaps.append((cursor, 1.0))
+
+        best_left = 0.0
+        best_right = 0.0
+        for g0, g1 in free_gaps:
+            gw = g1 - g0
+            gc = 0.5 * (g0 + g1)
+            if gc < 0.5:
+                best_left = max(best_left, gw)
+            elif gc > 0.5:
+                best_right = max(best_right, gw)
+            else:
+                best_left = max(best_left, gw)
+                best_right = max(best_right, gw)
+        return best_left, best_right, free_gaps
+
+    def _choose_pass_side(self, active_threats: Sequence[DetectedObject]) -> tuple[PassSide, bool, str]:
+        """Select widest safe passing side across all obstacles in the active longitudinal slice."""
         min_cl = float(self.cfg.min_pass_clearance_frac)
-        l_cl = float(obs.left_clearance_frac)
-        r_cl = float(obs.right_clearance_frac)
+        l_cl, r_cl, _ = self._analyze_corridor_gaps(active_threats)
         left_ok = l_cl >= min_cl
         right_ok = r_cl >= min_cl
         if not left_ok and not right_ok:
@@ -190,7 +250,8 @@ class AdaptiveOvertakePlanner:
             if d.in_corridor and float(d.corridor_depth_norm) >= float(self.cfg.trigger_depth_norm)
         ]
         threats.sort(key=lambda d: d.corridor_depth_norm, reverse=True)
-        primary = threats[0] if threats else None
+        active_threats = self._active_threat_slice(threats)
+        primary = active_threats[0] if active_threats else None
 
         if primary is not None:
             self._last_seen_s = float(now_s)
@@ -206,7 +267,7 @@ class AdaptiveOvertakePlanner:
             self._pass_side = None
             self._side_reason = "none"
             if primary is not None and self._confirm_ticks >= req_ticks:
-                side, blocked, s_reason = self._choose_pass_side(primary)
+                side, blocked, s_reason = self._choose_pass_side(active_threats)
                 self._side_reason = s_reason
                 if blocked:
                     self._state = "BLOCKED"
@@ -220,7 +281,7 @@ class AdaptiveOvertakePlanner:
 
         elif self._state == "BLOCKED":
             if primary is not None:
-                side, still_blocked, s_reason = self._choose_pass_side(primary)
+                side, still_blocked, s_reason = self._choose_pass_side(active_threats)
                 self._side_reason = s_reason
                 if not still_blocked and side is not None:
                     self._state = "SHIFT_OUT"
@@ -241,7 +302,7 @@ class AdaptiveOvertakePlanner:
         elif self._state == "SHIFT_OUT":
             # Check if path became completely blocked mid-shift; otherwise lock side with hysteresis
             if primary is not None:
-                _, blocked, _ = self._choose_pass_side(primary)
+                _, blocked, _ = self._choose_pass_side(active_threats)
                 if blocked:
                     self._state = "BLOCKED"
                     self._pass_side = None
@@ -263,15 +324,46 @@ class AdaptiveOvertakePlanner:
 
         elif self._state == "PASS_HOLD":
             self._side_reason = "locked_hysteresis"
-            since_seen = float(now_s) - self._last_seen_s
-            if primary is None and since_seen >= float(self.cfg.pass_hold_s):
-                self._state = "RETURN_CENTER"
-                self._state_enter_s = float(now_s)
+            # Slalom 2-cone unlock: evaluate combined 1D free-space gaps in active slice; flip on >=2 opposite ticks
+            switched = False
+            if primary is not None and self._pass_side in ("left", "right"):
+                l_gap, r_gap, _ = self._analyze_corridor_gaps(active_threats)
+                if self._pass_side == "left":
+                    opp_cl = r_gap
+                    lock_cl = l_gap
+                    opp_side: PassSide = "right"
+                    opp_reason = "right_clearance"
+                else:
+                    opp_cl = l_gap
+                    lock_cl = r_gap
+                    opp_side = "left"
+                    opp_reason = "left_clearance"
+                if (opp_cl - lock_cl) >= float(self.cfg.slalom_switch_margin) and opp_cl >= float(self.cfg.min_pass_clearance_frac):
+                    if is_new_frame:
+                        self._opp_confirm_ticks += 1
+                    if self._opp_confirm_ticks >= max(1, int(self.cfg.slalom_switch_confirm_ticks)):
+                        self._state = "SHIFT_OUT"
+                        self._pass_side = opp_side
+                        self._side_reason = opp_reason
+                        self._state_enter_s = float(now_s)
+                        self._opp_confirm_ticks = 0
+                        switched = True
+                elif is_new_frame:
+                    self._opp_confirm_ticks = 0
+            elif is_new_frame:
+                self._opp_confirm_ticks = 0
+
+            if not switched:
+                since_seen = float(now_s) - self._last_seen_s
+                if primary is None and since_seen >= float(self.cfg.pass_hold_s):
+                    self._state = "RETURN_CENTER"
+                    self._state_enter_s = float(now_s)
+                    self._opp_confirm_ticks = 0
 
         elif self._state == "RETURN_CENTER":
             # If a new obstacle appears while returning, immediately handle it
             if primary is not None and self._confirm_ticks >= req_ticks:
-                side, blocked, s_reason = self._choose_pass_side(primary)
+                side, blocked, s_reason = self._choose_pass_side(active_threats)
                 self._side_reason = s_reason
                 if blocked:
                     self._state = "BLOCKED"

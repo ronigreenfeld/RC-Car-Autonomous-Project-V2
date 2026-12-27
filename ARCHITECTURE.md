@@ -17,7 +17,7 @@ flowchart LR
         VS["VideoStream<br/>FFmpeg yuv420p (nobuffer)"]
         VC["LaneController<br/>6-Stage Vision & Control (~4–7 ms)"]
         CAL["Calibration Loader<br/>car_calibration.json (clamped)"]
-        APP["FastAPI Server (src/app.py + src/static/)<br/>MJPEG Stream + Pit-Wall Dashboard"]
+        APP["FastAPI Server (src/app.py + src/static/)<br/>MJPEG Stream + Pit-Wall Dashboard + HybridLapCounter"]
         CC["CarController<br/>Thread-Safe UDP + Watchdog"]
     end
 

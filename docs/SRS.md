@@ -1,8 +1,8 @@
 # Software Requirements Specification (SRS) — v3.1
 
 **Project:** Real-Time Autonomous Control of RC Cars (Ex4: The Amazing Race)  
-**Automated Suite:** `97/97` unit & integration tests (`0 skipped`, `tests/test_system.py`)  
-**Scope:** Real-time FPV vision & Pure Pursuit controller (`src/vision_core.py`), Wall-Hold & fail-safe stopping, WiFi UDP/RTSP hardware interface (`src/hardware/`), unified realistic Sim-to-Real simulator (`src/realistic_sim.py`, `run_sim.py`), and FastAPI Pit-Wall Web Dashboard (`src/app.py` + `src/static/{index.html,styles.css,app.js}`).
+**Automated Suite:** `99/99` unit & integration tests (`0 skipped`, `tests/test_system.py`)  
+**Scope:** Real-time FPV vision & Pure Pursuit controller (`src/vision_core.py`), Wall-Hold & fail-safe stopping, read-only `HybridLapCounter` (`src/lap_counter.py`), WiFi UDP/RTSP hardware interface (`src/hardware/`), unified realistic Sim-to-Real simulator (`src/realistic_sim.py`, `run_sim.py`), and FastAPI Pit-Wall Web Dashboard (`src/app.py` + `src/static/{index.html,styles.css,app.js}`).
 
 ---
 
@@ -11,6 +11,7 @@
 | Module | Responsibility |
 |---|---|
 | `src/vision_core.py` | 6-stage metric BEV vision pipeline, adaptive CIELAB polarity/segmentation with pink/white locks, `V3` dash anchor, border/dash fusion, LapVar Blur Gate, 3-layer steering controller (center-softening, Bend Guard, Return-Aware Bumper), Wall-Hold state machine, and horizon-guarded speed planner. |
+| `src/lap_counter.py` | Standalone read-only `HybridLapCounter` (`~0.10 ms/frame`): moving 3-frame start-line visual anchor gallery + turn-telemetry arming gate + `TM_CCOEFF_NORMED` peak lock with `10.5 s` cooldown, invoked strictly after `car.drive()` inside `try/except`. |
 | `src/app.py` + `src/static/` | FastAPI + MJPEG Pit-Wall Web Dashboard (`index.html`, `styles.css`, `app.js` with `Live Car`, `Simulator`, `Video` modes, unified `Overlay`/`Record` toggles, collapsible `Hardware & Tuning` drawer in Live mode, unified `Download Run (.zip)` split button with stale-artifact cleanup), ephemeral session-only MP4 uploads, `0.5x/1x/2x` playback speed, paused `←`/`→` frame stepping (`POST /api/step`), non-blocking atomic E-STOP, live `Ctrl Hz \| Cam Hz` diagnostics, live `Speed Cap` & `Corner Floor % (PWM hex)` sliders, and tracked async artifact exporter. |
 | `src/hardware/` | Thread-safe 16-byte UDP `CarController` (`40 Hz` heartbeat, atomic `_estop_latched`, `0.5 s` command-age watchdog + `touch_watchdog()`, NaN/Inf & consecutive `OSError` fail-safe), FFmpeg `yuv420p` RTSP `VideoStream`, and clamped JSON `CalibrationProfile` loader. |
 | `src/realistic_sim.py` / `run_sim.py` | 25 FPS Sim-to-Real environment (`pink_realistic`, `white_realistic`, `dark_realistic`, `200 ms` 5-frame FIFO latency, asymmetric kinematics, calibrated `dim`/`uneven` lighting + AE lag, deterministic vision fault injection). |
@@ -121,7 +122,7 @@ stateDiagram-v2
 
 | Layer | Suite / Benchmark | Verified Status |
 |---|---|---|
-| **Automated Unit & API Tests** | `python -m unittest tests/test_system.py -v` | **`97/97` PASS (`0 skipped`)** (~16 s, isolated from `car_calibration.json`) |
+| **Automated Unit & API Tests** | `python -m unittest tests/test_system.py -v` | **`99/99` PASS (`0 skipped`)** (~11 s, isolated from `car_calibration.json`) |
 | **Hardware & Thread Safety** | Atomic `_estop_latched`, `0.5 s` command-age watchdog + `touch_watchdog()`, NaN/Inf clamping (`H1`), UDP heartbeat reset (`H2`), `503` stop/manual guards (`H4`), `VideoStream` validation & stats | Verified in `tests/test_system.py` |
 | **Realistic Sim-to-Real Matrix** | `pink_realistic` (`CW` clean & `combined_stress`), `white_realistic` (`CW`), `dark_realistic` (`CW` & `CCW`) (`seed=42`, `60 s`, `200 ms` FIFO) | `2–3` laps each, **`0` off-track (`0f`)**, **`0.00% TRACK LOST`** |
-| **Live Track Milestones** | Golden Regression Suite (`data/runs/`, 18 archived files) | `~8` consecutive laps (`run_45`), `60.7 s` 3 laps `0.00% LOST` (`run61`), `~3.8` laps/min `0.00% LOST` (`run_flr148_3p8laps_0lost`), `0.00% LOST` (`ref29`), gray-floor stop verified (`run68`/`run69`) |
+| **Live Track Milestones** | Golden Regression Suite (`data/runs/` + `docs/media/`) | **`5` laps/min `0.00% LOST` on white track**, `~3.8` laps/min `0.00% LOST` on pink track (`run_flr148`), `~8` consecutive laps (`run_45`), `60.7 s` 3 laps `0.00% LOST` (`run61`), gray-floor stop verified (`run68`/`run69`) |

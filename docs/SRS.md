@@ -1,8 +1,8 @@
 # Software Requirements Specification (SRS) — v3.1
 
 **Project:** Real-Time Autonomous Control of RC Cars (Ex4: The Amazing Race)  
-**Automated Suite:** `97/97` unit & integration tests (`0 skipped`, `tests/test_system.py`)  
-**Scope:** Real-time FPV vision & Pure Pursuit controller (`src/vision_core.py`), Wall-Hold & fail-safe stopping, WiFi UDP/RTSP hardware interface (`src/hardware/`), unified realistic Sim-to-Real simulator (`src/realistic_sim.py`, `run_sim.py`), and FastAPI Pit-Wall Web Dashboard (`src/app.py` + `src/static/{index.html,styles.css,app.js}`).
+**Automated Suite:** `99/99` unit & integration tests (`0 skipped`, `tests/test_system.py`)  
+**Scope:** Real-time FPV vision & Pure Pursuit controller (`src/vision_core.py`), Wall-Hold & fail-safe stopping, read-only `HybridLapCounter` (`src/lap_counter.py`), WiFi UDP/RTSP hardware interface (`src/hardware/`), unified realistic Sim-to-Real simulator (`src/realistic_sim.py`, `run_sim.py`), and FastAPI Pit-Wall Web Dashboard (`src/app.py` + `src/static/{index.html,styles.css,app.js}`).
 
 ---
 
@@ -11,6 +11,7 @@
 | Module | Responsibility |
 |---|---|
 | `src/vision_core.py` | 6-stage metric BEV vision pipeline, adaptive CIELAB polarity/segmentation with pink/white locks, `V3` dash anchor, border/dash fusion, LapVar Blur Gate, 3-layer steering controller (center-softening, Bend Guard, Return-Aware Bumper), Wall-Hold state machine, and horizon-guarded speed planner. |
+| `src/lap_counter.py` | Standalone read-only `HybridLapCounter` (`~0.10 ms/frame`): moving 3-frame start-line visual anchor gallery + turn-telemetry arming gate + `TM_CCOEFF_NORMED` peak lock with `10.5 s` cooldown, invoked strictly after `car.drive()` inside `try/except`. |
 | `src/app.py` + `src/static/` | FastAPI + MJPEG Pit-Wall Web Dashboard (`index.html`, `styles.css`, `app.js` with `Live Car`, `Simulator`, `Video` modes, unified `Overlay`/`Record` toggles, collapsible `Hardware & Tuning` drawer in Live mode, unified `Download Run (.zip)` split button with stale-artifact cleanup), ephemeral session-only MP4 uploads, `0.5x/1x/2x` playback speed, paused `←`/`→` frame stepping (`POST /api/step`), non-blocking atomic E-STOP, live `Ctrl Hz \| Cam Hz` diagnostics, live `Speed Cap` & `Corner Floor % (PWM hex)` sliders, and tracked async artifact exporter. |
 | `src/hardware/` | Thread-safe 16-byte UDP `CarController` (`40 Hz` heartbeat, atomic `_estop_latched`, `0.5 s` command-age watchdog + `touch_watchdog()`, NaN/Inf & consecutive `OSError` fail-safe), FFmpeg `yuv420p` RTSP `VideoStream`, and clamped JSON `CalibrationProfile` loader. |
 | `src/realistic_sim.py` / `run_sim.py` | 25 FPS Sim-to-Real environment (`pink_realistic`, `white_realistic`, `dark_realistic`, `200 ms` 5-frame FIFO latency, asymmetric kinematics, calibrated `dim`/`uneven` lighting + AE lag, deterministic vision fault injection). |
@@ -33,7 +34,7 @@ flowchart LR
 
 ### 2.1 Calibrated Metric BEV & Illumination-Adaptive Polarity
 * **Live BEV Geometry (`VisionConfig.for_live_camera()`):**
-  * Input `640×360` -> BEV `400×251` (`bev_fov_scale = 1.25`, `ipm_top_y_ratio = 0.60`, `ipm_bot_y_ratio = 0.96`, `bev_side_margin_px = 25`, `bev_px_to_meters = 1/880 m/px`, `3.91×` A4 perspective ratio).
+  * Input `640×360` -> BEV `400×251` (`bev_fov_scale = 1.25`, `ipm_top_y_ratio = 0.60`, `ipm_bot_y_ratio = 0.96`, `bev_side_margin_px = 25`, `bev_px_to_meters = 1/880 m/px`, `3.91×` A4 reference ratio at `y = 0.90` extended projectively to `4.49×` at `y = 0.96`).
   * Rear-axle offset: `wheelbase_m = 0.040 m`, `camera_blind_spot_m = 0.0755 m` (`0.1155 m` total to BEV bottom).
   * `valid_bev_mask`: eroded warped FOV mask excluding out-of-FOV black triangles from all segmentation, raycasts, and dash checks.
 * **Adaptive CIELAB & Blackhat Formulas (`_resolve_polarity()` & `_lab_masks()`):**
@@ -95,11 +96,11 @@ stateDiagram-v2
 | Method & Path | Purpose |
 |---|---|
 | `GET /`, `/static/*`, `GET /video_feed` | Pit-Wall Web Dashboard (`src/static/{index.html,styles.css,app.js}`, `Cache-Control: no-cache`) & zero-poll MJPEG stream. |
-| `GET /api/status` | Live telemetry (`mode`, `running`, `paused`, `wheel`, `speed`, `laps`, `off_track`, `fps`, `ctrl_fps`, `stream_fps`, `dt_ms`, `rtsp_status`, `speed_cap`, `corner_floor`, `corner_floor_raw_hex`, `available_videos`, `artifacts`). |
-| `POST /api/mode`, `/api/options`, `/api/upload_video` | Switch mode (`live:manual`, `live:auto`, `simulator`, `simulator:*`, `video:<filename>`), update finite-checked options (`show_overlay`, `record_live`, `speed_cap`, `corner_floor`, `manual_speed`, `sim_direction`, `sim_speed_mult` in `{0.5, 1.0, 2.0}`), upload `.mp4` (`<= 500 MB`) into an ephemeral session-only temp directory (auto-cleaned on shutdown). |
-| `POST /api/start`, `/api/stop`, `/api/pause`, `/api/step`, `/api/snapshot` | Session lifecycle (`503` guard if worker thread fails to join in `6.0 s`; joins `_raw_copy_thread` and clears stale run artifacts before starting), plus paused `←`/`→` frame stepping (`delta: -1 | 1`) via a 75-frame display ring buffer in Simulator & Video modes. |
+| `GET /api/status` | Live telemetry (`mode` [default `live:auto`], `running`, `paused`, `wheel`, `speed`, `laps`, `lap_count`, `current_lap_s`, `last_lap_s`, `best_lap_s`, `lap_times`, `off_track`, `fps`, `ctrl_fps`, `stream_fps`, `dt_ms`, `rtsp_status`, `speed_cap`, `corner_floor`, `corner_floor_raw_hex`, `calibration`, `available_videos`, `artifacts`). |
+| `POST /api/mode`, `/api/options`, `/api/upload_video` | Switch mode (`live:auto` [default], `live:manual`, `simulator`, `simulator:*`, `video:<filename>`), update finite-checked options (`show_overlay`, `record_live`, `speed_cap`, `corner_floor`, `manual_speed`, `sim_direction`, `sim_speed_mult` in `{0.5, 1.0, 2.0}`), upload `.mp4` (`<= 500 MB`) into an ephemeral session-only temp directory (auto-cleaned on shutdown). |
+| `POST /api/start`, `/api/stop`, `/api/pause`, `/api/step`, `/api/snapshot` | Session lifecycle (`503` guard if worker thread fails to join in `6.0 s`; joins `_raw_copy_thread`, resets `HybridLapCounter`, and clears stale run artifacts before starting), plus paused `←`/`→` frame stepping (`delta: -1 | 1`) via a 75-frame display ring buffer in Simulator & Video modes. |
 | `POST /api/emergency_stop`, `POST /api/manual`, `WS /ws/manual` | Immediate atomic E-STOP (`0.0%` throttle, `50.0%` steer), NaN-guarded manual control (`503` on UDP `OSError`), and `touch_watchdog()` keepalive. |
-| `GET /download/all.zip`, `GET /download/{filename}` | Joins `_raw_copy_thread`, then downloads `raw.mp4`, `overlay.mp4`, `telemetry.csv`, `snapshot.jpg` (`409` guard on active run except `snapshot.jpg`), or bundled `rc_run_artifacts.zip` (`404` when no run artifacts exist; stale artifacts cleared on startup and run start). |
+| `GET /download/all.zip`, `GET /download/{filename}` | Joins `_raw_copy_thread`, then downloads `raw.mp4`, `overlay.mp4`, `telemetry.csv` (8 columns: `time, frame, wheel, speed, lap_count, current_lap_s, last_lap_s, best_lap_s`; trailing 4 populated in Live/Video), `snapshot.jpg` (`409` guard on active run except `snapshot.jpg`), or bundled `rc_run_artifacts.zip` (`404` when no run artifacts exist; stale artifacts cleared on startup and run start). |
 
 ### 3.2 Calibration Profile Schema (`src/hardware/calibration.py` -> `car_calibration.json`)
 | Field | Default | Clamped Bounds | Module |
@@ -121,7 +122,7 @@ stateDiagram-v2
 
 | Layer | Suite / Benchmark | Verified Status |
 |---|---|---|
-| **Automated Unit & API Tests** | `python -m unittest tests/test_system.py -v` | **`97/97` PASS (`0 skipped`)** (~16 s, isolated from `car_calibration.json`) |
+| **Automated Unit & API Tests** | `python -m unittest tests/test_system.py -v` | **`99/99` PASS (`0 skipped`)** (~11 s, isolated from `car_calibration.json`) |
 | **Hardware & Thread Safety** | Atomic `_estop_latched`, `0.5 s` command-age watchdog + `touch_watchdog()`, NaN/Inf clamping (`H1`), UDP heartbeat reset (`H2`), `503` stop/manual guards (`H4`), `VideoStream` validation & stats | Verified in `tests/test_system.py` |
 | **Realistic Sim-to-Real Matrix** | `pink_realistic` (`CW` clean & `combined_stress`), `white_realistic` (`CW`), `dark_realistic` (`CW` & `CCW`) (`seed=42`, `60 s`, `200 ms` FIFO) | `2–3` laps each, **`0` off-track (`0f`)**, **`0.00% TRACK LOST`** |
-| **Live Track Milestones** | Golden Regression Suite (`data/runs/`, 18 archived files) | `~8` consecutive laps (`run_45`), `60.7 s` 3 laps `0.00% LOST` (`run61`), `~3.8` laps/min `0.00% LOST` (`run_flr148_3p8laps_0lost`), `0.00% LOST` (`ref29`), gray-floor stop verified (`run68`/`run69`) |
+| **Live Track Milestones** | Golden Regression Suite (`data/runs/` + `docs/media/`) | **`5` laps/min `0.00% LOST` on white track**, `~3.8` laps/min `0.00% LOST` on pink track (`run_flr148`), `~8` consecutive laps (`run_45`), `60.7 s` 3 laps `0.00% LOST` (`run61`), gray-floor stop verified (`run68`/`run69`) |

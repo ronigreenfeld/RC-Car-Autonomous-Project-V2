@@ -105,7 +105,7 @@ class RealisticVehicle:
 
     def update(self, wheel_pct: float, throttle_pct: float, dt: float) -> None:
         """Advance vehicle kinematics by dt seconds given live [0..100] wheel & throttle."""
-        if not math.isfinite(dt) or dt <= 0.0:
+        if not (math.isfinite(dt) and dt > 0.0 and math.isfinite(wheel_pct) and math.isfinite(throttle_pct)):
             return
         noise = (
             float(self._rng.normal(0.0, self.cfg.steer_noise_std_pct))

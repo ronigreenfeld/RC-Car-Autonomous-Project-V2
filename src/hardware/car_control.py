@@ -42,8 +42,8 @@ def steering_pct_to_deg(steering_pct: float, max_steer_deg: float) -> float:
 
 def steering_deg_to_pct(deg: float, max_steer_deg: float) -> float:
     """Convert wheel angle in degrees (-max..+max) to normalized steering (0..100)."""
-    if max_steer_deg <= 0:
-        raise ValueError("max_steer_deg must be positive")
+    if not math.isfinite(max_steer_deg) or max_steer_deg <= 0:
+        raise ValueError("max_steer_deg must be positive and finite")
     clamped_deg = clamp(float(deg), -max_steer_deg, max_steer_deg, default=0.0)
     return 50.0 + (clamped_deg / max_steer_deg) * 50.0
 

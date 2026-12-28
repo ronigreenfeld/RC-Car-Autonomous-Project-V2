@@ -302,7 +302,6 @@ def run_realistic_simulation(
     straight_dws: list[float] = []
     prev_cmd_wheel: Optional[float] = None
 
-    wall_start = time.perf_counter()
     bw = float(vcfg.bev_width)
     track_label = f"{track} ({direction.upper()} | {int(round(latency_ms))}ms)"
     win_name = "Autonomous RC Realistic Simulator (PiP)"
@@ -546,7 +545,7 @@ def run_realistic_simulation(
     avg_lap_s = (sim_time_s / env.laps) if env.laps > 0 else 0.0
     run_tag = f"{target_laps}laps ({sim_time_s:.1f}s, {avg_lap_s:.1f}s/lap)" if target_laps is not None else f"{duration_s:g}s"
     print(
-        f"[REALISTIC {track} {direction.upper()} {run_tag} | lat={latency_ms:g}ms] "
+        f"[REALISTIC {current_track} {current_dir.upper()} {run_tag} | lat={latency_ms:g}ms] "
         f"Laps: {env.laps} | Off: {env.off_track_events} ({off_track_frames}f) | "
         f"Lost: {track_lost_frames}f | Avg: {avg_ms:.2f}ms | "
         f"Pos(S={s_mean:.2f}/{s_max:.2f}, R={r_mean:.2f}/{r_max:.2f}, L={l_mean:.2f}/{l_max:.2f}) | "

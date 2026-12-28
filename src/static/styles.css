@@ -505,6 +505,16 @@ main {
   text-overflow: ellipsis;
   max-width: 100%;
 }
+.lap-meta {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 9.5px;
+  font-weight: 600;
+  color: var(--cyan);
+  margin-top: 2px;
+  min-height: 12px;
+  white-space: nowrap;
+  opacity: 0.9;
+}
 
 /* Steering Card */
 .wheel-card {

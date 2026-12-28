@@ -4,11 +4,23 @@ A real-time autonomous driving system for a mini WiFi FPV RC car that runs smoot
 
 ---
 
-## 60-Second, 3-Lap Autonomous Driving Demo
+## 60-Second Autonomous Driving Demos (2 Physical Tracks, Zero Code Changes)
 
-![60s 3-Lap Autonomous Demo Preview](docs/media/demo_preview.jpg)
+Real closed-loop autonomous runs on two different physical race tracks (`~200 ms` RTSP latency, `0.00% TRACK LOST`), demonstrating automatic surface adaptation with the exact same codebase:
 
-Real closed-loop autonomous runs on the physical pink race track (`~200 ms` RTSP latency, `0.00% TRACK LOST`):
+### 1. White Track — 5 Laps in 60s (`black_on_white`, `0.00%` Lost)
+
+![60s 5-Lap White Track Demo Preview](docs/media/demo_preview_white.jpg)
+
+| View | Video Clip (60 s / 5 Laps) | Description |
+| :--- | :--- | :--- |
+| **Combined Overhead + FPV** | [demo_60s_5laps_white_side_by_side.mp4](docs/media/demo_60s_5laps_white_side_by_side.mp4) | Synchronized overhead camera + onboard FPV from a verified 5-lap/min run (`~12.0 s/lap`) |
+| **Overhead Camera** | [demo_60s_5laps_white_overhead.mp4](docs/media/demo_60s_5laps_white_overhead.mp4) | External top-down view of the same 60-second white-track autonomous run |
+| **Onboard FPV + Overlay** | [demo_60s_5laps_white_fpv.mp4](docs/media/demo_60s_5laps_white_fpv.mp4) | Onboard camera view with live lane-detection & steering HUD (`0.00%` lost; bystanders softly blurred) |
+
+### 2. Pink Track — 3 Laps in 60s (`black_on_pink`, Tight 180° U-Turns, `0.00%` Lost)
+
+![60s 3-Lap Pink Track Demo Preview](docs/media/demo_preview.jpg)
 
 | View | Video Clip (60 s / 3 Laps) | Description |
 | :--- | :--- | :--- |
@@ -33,7 +45,12 @@ flowchart LR
 - **Built for Real `200 ms` Latency:** Smooth geometric Pure Pursuit steering with adaptive corner lookahead, early bend preparation, and blind U-turn recovery (`Wall-Hold`).
 - **Fail-Safe by Default:** Instant motor stop (`0%` throttle) when leaving the track, atomic one-click Emergency Stop, and an automatic `0.5 s` hardware safety watchdog.
 - **Realistic Sim-to-Real Testbench:** Built-in Python simulator matching the real car's `200 ms` delay, asymmetric turning radii, 3 track colors, lighting stress, and camera faults.
-- **Interactive Web Dashboard & Guided Calibration:** Browser control for Live Drive, Simulator, and Recorded Video replay—plus a 4-step `calibrate.py` wizard and `94/94` automated tests.
+- **Interactive Web Dashboard & Guided Calibration:** Browser Pit-Wall control for Live Drive, Simulator, and Recorded Video replay with real-time lap counting—plus a 4-step `calibrate.py` wizard and `99/99` automated tests (`0 skipped`).
+
+### Pit-Wall Web Dashboard (Live Autonomous Run)
+
+![Pit-Wall Web Dashboard — Live Autonomous Run](docs/media/dashboard_live_pitwall.jpg)
+*Live autonomous run on the white track (`Ctrl 24.5 Hz | Cam 25.8 Hz | 34 ms`), showing real-time Pure Pursuit HUD, steering & speed telemetry gauges, automatic lap timing (`LAPS: 2 | 11.6s · ★11.6s`), and one-click E-STOP / artifact export.*
 
 ---
 
@@ -56,7 +73,7 @@ python run_sim.py
 # 4. Calibrate a physical car (4 guided steps; add --dry-run to preview offline)
 python calibrate.py
 
-# 5. Run the automated test suite (94/94 tests)
+# 5. Run the automated test suite (99/99 tests)
 python -m unittest tests/test_system.py -v
 ```
 
@@ -96,10 +113,12 @@ For full engineering specifications, algorithms, and benchmark numbers, see:
 ├── src/
 │   ├── vision_core.py         # Metric BEV vision, Blur Gate, 3-layer control & Wall-Hold
 │   ├── realistic_sim.py       # Unified 3-polarity simulator, 200 ms FIFO, lighting & faults
-│   ├── app.py                 # FastAPI + MJPEG Web Dashboard (Live Control + Logs & Downloads)
+│   ├── lap_counter.py         # Read-only HybridLapCounter (turn-telemetry gate + visual anchor)
+│   ├── app.py                 # FastAPI + MJPEG Pit-Wall Web Server & run artifact exporter
+│   ├── static/                # Pit-Wall dashboard frontend (index.html, styles.css, app.js)
 │   └── hardware/              # car_config.py, calibration.py, car_control.py, video_stream.py
 ├── tests/
-│   └── test_system.py         # 94 automated unit & FastAPI integration tests
+│   └── test_system.py         # 99 automated unit & FastAPI integration tests (0 skipped)
 ├── data/                      # Local recordings & reports (gitignored)
 └── runs/                      # Generated raw.mp4, overlay.mp4, telemetry.csv (gitignored)
 ```

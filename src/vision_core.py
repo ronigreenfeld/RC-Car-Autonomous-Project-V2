@@ -2387,6 +2387,8 @@ class LaneController:
             l_d_sq = max(0.04, x_v * x_v + y_v * y_v)
             delta_rad = math.atan((2.0 * self.cfg.wheelbase_m * x_v) / l_d_sq)
             max_rad = math.radians(self.cfg.max_steer_deg)
+            if max_rad <= 1e-6:
+                return 50.0
             steer_norm = (delta_rad / max_rad) * self.cfg.steer_gain
 
         wheel = float(np.clip(50.0 + steer_norm * 50.0, 0.0, 100.0))
@@ -2591,8 +2593,8 @@ class LaneController:
             bev_curve = [(float(a * (y ** 2) + b * y + c), float(y)) for y in ys]
             fpv_curve = self._project_bev_to_orig(bev_curve, orig_w, orig_h)
 
+            thickness = max(4, int(orig_w * 0.006))
             if len(fpv_curve) >= 2:
-                thickness = max(4, int(orig_w * 0.006))
                 curve_np = np.array(fpv_curve, dtype=np.int32).reshape((-1, 1, 2))
                 cv2.polylines(out, [curve_np], isClosed=False, color=(0, 255, 255), thickness=thickness)
 

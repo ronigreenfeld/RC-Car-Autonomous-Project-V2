@@ -3,8 +3,8 @@
    100% live FastAPI /api/* & /ws/manual wiring (zero mock telemetry)
    ===================================================================== */
 
-let activeMode = 'simulator:pink_realistic';
-let activeCategory = 'sim';
+let activeMode = 'live:auto';
+let activeCategory = 'drive';
 let lastLiveMode = 'live:auto';
 let lastSimMode = 'simulator:pink_realistic';
 let lastVideoMode = '';
@@ -441,8 +441,6 @@ function onFloorInput() {
 }
 
 async function updateOptions() {
-  onCapInput();
-  onFloorInput();
   if (document.activeElement) document.activeElement.blur();
   await fetch('/api/options', {
     method: 'POST',
@@ -982,7 +980,22 @@ async function refreshStatus() {
 
     // LAPS / OFF-TRACK / TIME
     const offVal = data.off_track ?? 0;
-    document.getElementById('vLaps').textContent = data.laps ?? 0;
+    const lapCount = data.lap_count ?? data.laps ?? 0;
+    document.getElementById('vLaps').textContent = lapCount;
+    const lapMetaEl = document.getElementById('vLapMeta');
+    if (lapMetaEl) {
+      if (!data.mode.startsWith('simulator')) {
+        if (typeof data.last_lap_s === 'number' && typeof data.best_lap_s === 'number') {
+          lapMetaEl.textContent = `${data.last_lap_s.toFixed(1)}s · ★${data.best_lap_s.toFixed(1)}s`;
+        } else if (isRunning && typeof data.current_lap_s === 'number' && data.current_lap_s > 0) {
+          lapMetaEl.textContent = `${data.current_lap_s.toFixed(1)}s`;
+        } else {
+          lapMetaEl.textContent = '';
+        }
+      } else {
+        lapMetaEl.textContent = '';
+      }
+    }
     const offEl = document.getElementById('vOffTrack');
     offEl.textContent = offVal;
     offEl.style.color = offVal > 0 ? 'var(--red)' : 'var(--green)';
@@ -1031,7 +1044,9 @@ async function refreshStatus() {
       const timingTxt = (lowFps ? '⚠ ' : '') + 'Ctrl ' + ctrlFps.toFixed(1) + ' Hz | Cam ' + camFps.toFixed(1) + ' | ' + dtMs + 'ms';
       fpsBadge.textContent = timingTxt;
       fpsBadge.className = 'fps-badge tabular visible ' + (lowFps ? 'warn' : 'live');
-      if (data.rtsp_last_error) fpsBadge.title = 'RTSP (' + (data.rtsp_transport || 'udp') + '): ' + data.rtsp_last_error;
+      fpsBadge.title = data.rtsp_last_error
+        ? ('RTSP (' + (data.rtsp_transport || 'udp') + '): ' + data.rtsp_last_error)
+        : '';
       if (diagTiming) diagTiming.textContent = timingTxt;
     } else {
       badge.textContent = 'STANDBY';

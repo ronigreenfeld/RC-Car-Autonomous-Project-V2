@@ -99,7 +99,7 @@ Running deterministic stress tests in `src/realistic_sim.py` directly exposed **
 ## 5. Known Sim-to-Real Limitations
 
 Four real-world hardware phenomena observed on the physical RC car are **not yet modeled** in `src/realistic_sim.py` and remain validated directly on the physical track:
-1. **Discrete UDP PWM Byte Quantization & Gearbox Stiction:** Simulated throttle is continuous rather than quantized to integer UDP bytes (`0x92 = 14.5%`, `0x93 = 14.8–15.3%`, `0x94 = 15.4–16.1%`), and does not model plastic-gearbox static friction / `0.4–0.5 s` restart pauses after brief `0%` pulses.
+1. **Discrete UDP PWM Byte Quantization & Gearbox Stiction:** Simulated throttle is continuous rather than quantized to integer UDP bytes (`0x92 = 13.8–14.5%`, `0x93 = 14.6–15.3%`, `0x94 = 15.4–16.1%`), and does not model plastic-gearbox static friction / `0.4–0.5 s` restart pauses after brief `0%` pulses.
 2. **LiPo Battery Voltage Sag:** Simulated speed stays constant across `60–90 s` rather than gradually sagging as battery voltage drops.
 3. **Stochastic RTSP / Wi-Fi Frame Stalls:** Latency is a fixed `5`-frame (`200 ms`) FIFO without random `100–180 ms` Wi-Fi frame-freeze bursts or variable `dt` jitter.
 4. **Printed Mat Decals & Specular Floor Reflections:** The simulated track does not include printed in-island decals (e.g., red/black yield signs) or glossy floor reflections that can introduce false dark strokes.
@@ -118,4 +118,4 @@ Four real-world hardware phenomena observed on the physical RC car are **not yet
 | `--lighting {normal,dim,uneven}` / `--faults` / `--glare` / `--seed 42` | Configure lighting, deterministic fault injection, glare, and RNG seed |
 | `--headless --duration 60` (`--no-video`) | Run deterministic 60s benchmark and export `raw.mp4`, `overlay.mp4`, `telemetry.csv` |
 
-All 3 realistic tracks, `CW/CCW` direction switching, and `1x/2x` playback controls are also integrated into the **Simulator** tab of the FastAPI Web Dashboard (`src/app.py`).
+All 3 realistic tracks, `CW/CCW` direction switching, and `0.5x/1x/2x` playback controls are also integrated into the **Simulator** tab of the FastAPI Web Dashboard (`src/app.py`).

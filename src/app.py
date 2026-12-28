@@ -6,7 +6,7 @@ Single-command launch:
 
 Architecture (Decoupled Producer-Consumer + Async Disk Writer):
 1. Producer: Dedicated daemon threading.Thread running `run_simulation_loop()`
-   for Simulator (5 tracks: 3 legacy + 2 realistic), Recorded Video, or Live WiFi
+   for Simulator (3 realistic tracks: pink, white, dark), Recorded Video, or Live WiFi
    FPV RC Car (Manual with Watchdog + optional Real-Time Vision Overlay, or
    Autonomous with adjustable Speed Cap [default 17%, max 40%] and Corner Floor [default 14.8%]).
 2. Disk Writer: Dedicated background Queue thread for MP4/CSV logging so
@@ -51,6 +51,7 @@ from src.hardware import (
     load_calibration,
 )
 from src.hardware.car_control import throttle_pct_to_raw
+from src.lap_counter import HybridLapCounter, LapState
 from src.realistic_sim import (
     LatencyQueue,
     RealisticTrackEnvironment,
@@ -144,6 +145,7 @@ _step_cursor: int = -1
 _worker_thread: Optional[threading.Thread] = None
 _raw_copy_thread: Optional[threading.Thread] = None
 _active_car: Optional[CarController] = None
+_lap_counter: HybridLapCounter = HybridLapCounter()
 _active_calibration: CalibrationProfile = load_calibration(enabled=True)
 print(format_calibration_summary(_active_calibration), flush=True)
 _live_vcfg_boot = VisionConfig.for_live_camera(calibration=_active_calibration)
@@ -167,11 +169,16 @@ _last_dispatched_manual: tuple[float, float] = (0.0, 50.0)
 _state: dict = {
     "running": False,
     "paused": False,
-    "mode": "simulator",
+    "mode": "live:auto",
     "wheel": 50.0,
     "speed": 0.0,
     "algo_speed": 0.0,
     "laps": 0,
+    "lap_count": 0,
+    "current_lap_s": 0.0,
+    "last_lap_s": None,
+    "best_lap_s": None,
+    "lap_times": [],
     "off_track": 0,
     "elapsed_s": 0.0,
     "fps": 0.0,
@@ -230,7 +237,7 @@ _publish_jpeg(_make_standby_jpeg())
 
 
 def _list_videos() -> list[str]:
-    """List available .mp4 files in data/."""
+    """List available .mp4 files in the session temporary upload directory."""
     if not DATA_DIR.exists():
         return []
     return sorted(Path(p).name for p in glob.glob(str(DATA_DIR / "*.mp4")))
@@ -411,16 +418,28 @@ def _disk_writer_worker(
     try:
         with open(csv_path, "w", newline="", encoding="utf-8") as f:
             csv_writer = csv.writer(f)
-            csv_writer.writerow(["time", "frame", "wheel", "speed"])
+            csv_writer.writerow(
+                ["time", "frame", "wheel", "speed", "lap_count", "current_lap_s", "last_lap_s", "best_lap_s"]
+            )
             while True:
                 item = q.get()
                 if item is None:
                     break
-                t_val, idx, wheel, speed, raw_f, ov_f = item
+                if len(item) >= 10:
+                    t_val, idx, wheel, speed, raw_f, ov_f, lc, cur_s, last_s, best_s = item[:10]
+                    lap_cols = [
+                        int(lc),
+                        f"{float(cur_s):.2f}",
+                        "" if last_s is None else f"{float(last_s):.2f}",
+                        "" if best_s is None else f"{float(best_s):.2f}",
+                    ]
+                else:
+                    t_val, idx, wheel, speed, raw_f, ov_f = item[:6]
+                    lap_cols = ["", "", "", ""]
                 if raw_writer is not None and raw_f is not None:
                     raw_writer.write(raw_f)
                 overlay_writer.write(ov_f)
-                csv_writer.writerow([f"{t_val:.4f}", idx, f"{wheel:.2f}", f"{speed:.2f}"])
+                csv_writer.writerow([f"{t_val:.4f}", idx, f"{wheel:.2f}", f"{speed:.2f}", *lap_cols])
     finally:
         if raw_writer is not None:
             raw_writer.release()
@@ -783,12 +802,35 @@ def _run_live_car_loop(
                         cv2.LINE_AA,
                     )
 
+                # Read-only hybrid lap counter: strictly AFTER car.drive() and fully isolated
+                elapsed_live_s = now - t_start
+                is_lost_live = bool(res.track_lost) if mode == "live:auto" else False
+                try:
+                    lap_st = _lap_counter.update(
+                        raw_frame, elapsed_live_s, cmd_wheel, cmd_speed, is_lost_live
+                    )
+                except Exception:
+                    lap_st = LapState()
+
                 ok_enc, buf = cv2.imencode(".jpg", vis_frame, [cv2.IMWRITE_JPEG_QUALITY, 68])
                 if ok_enc:
                     _publish_jpeg(buf.tobytes())
 
                 if record_live and not log_q.full():
-                    log_q.put((now - t_start, step, cmd_wheel, cmd_speed, raw_frame, vis_frame.copy()))
+                    log_q.put(
+                        (
+                            elapsed_live_s,
+                            step,
+                            cmd_wheel,
+                            cmd_speed,
+                            raw_frame,
+                            vis_frame.copy(),
+                            lap_st.lap_count,
+                            lap_st.current_lap_s,
+                            lap_st.last_lap_s,
+                            lap_st.best_lap_s,
+                        )
+                    )
 
                 fps_frames += 1
                 if now - fps_t0 >= 0.5:
@@ -803,7 +845,13 @@ def _run_live_car_loop(
                     _state["wheel"] = round(cmd_wheel, 1)
                     _state["speed"] = round(cmd_speed, 1)
                     _state["algo_speed"] = round(algo_speed, 1)
-                    _state["elapsed_s"] = round(now - t_start, 1)
+                    _state["laps"] = lap_st.lap_count
+                    _state["lap_count"] = lap_st.lap_count
+                    _state["current_lap_s"] = lap_st.current_lap_s
+                    _state["last_lap_s"] = lap_st.last_lap_s
+                    _state["best_lap_s"] = lap_st.best_lap_s
+                    _state["lap_times"] = lap_st.lap_times
+                    _state["elapsed_s"] = round(elapsed_live_s, 1)
                     _state["fps"] = ctrl_fps_val
                     _state["ctrl_fps"] = ctrl_fps_val
                     _state["stream_fps"] = stream_fps_val
@@ -1147,7 +1195,7 @@ def run_simulation_loop() -> None:
                 _step_once_event.clear()
 
                 raw_fps = cap.get(cv2.CAP_PROP_FPS)
-                fps = raw_fps if (raw_fps and raw_fps > 1.0) else 25.0
+                fps = raw_fps if (raw_fps and math.isfinite(raw_fps) and 1.0 < raw_fps <= 240.0) else 25.0
                 dt = 1.0 / fps
 
                 overlay_writer = None
@@ -1196,6 +1244,13 @@ def run_simulation_loop() -> None:
                         # Resize once to 640x360 so vision + overlay + streaming stay < 10ms
                         small = cv2.resize(frame, (640, 360), interpolation=cv2.INTER_AREA)
                         res = controller.process_frame(small, dt=dt, draw_overlay=True)
+                        vid_t_s = step * dt
+                        try:
+                            lap_st = _lap_counter.update(
+                                small, vid_t_s, res.wheel, res.speed, res.track_lost
+                            )
+                        except Exception:
+                            lap_st = LapState()
                         display_frame = res.overlay_frame if show_overlay else small
                         ok_enc, buf = cv2.imencode(
                             ".jpg", display_frame, [cv2.IMWRITE_JPEG_QUALITY, 70]
@@ -1205,7 +1260,20 @@ def run_simulation_loop() -> None:
                             _publish_jpeg(jpeg_bytes)
 
                         if record_enabled and not log_q.full():
-                            log_q.put((step * dt, step, res.wheel, res.speed, None, display_frame))
+                            log_q.put(
+                                (
+                                    vid_t_s,
+                                    step,
+                                    res.wheel,
+                                    res.speed,
+                                    None,
+                                    display_frame,
+                                    lap_st.lap_count,
+                                    lap_st.current_lap_s,
+                                    lap_st.last_lap_s,
+                                    lap_st.best_lap_s,
+                                )
+                            )
 
                         if not did_step_once:
                             next_tick += dt / max(0.5, sim_mult)
@@ -1222,9 +1290,14 @@ def run_simulation_loop() -> None:
                             "wheel": round(res.wheel, 1),
                             "speed": round(res.speed, 1),
                             "algo_speed": round(res.speed, 1),
-                            "laps": 0,
+                            "laps": lap_st.lap_count,
+                            "lap_count": lap_st.lap_count,
+                            "current_lap_s": lap_st.current_lap_s,
+                            "last_lap_s": lap_st.last_lap_s,
+                            "best_lap_s": lap_st.best_lap_s,
+                            "lap_times": lap_st.lap_times,
                             "off_track": 0,
-                            "elapsed_s": round(step * dt, 1),
+                            "elapsed_s": round(vid_t_s, 1),
                             "frame": step,
                         }
                         with _state_lock:
@@ -1355,6 +1428,8 @@ async def api_status() -> dict:
     snapshot["corner_floor_raw_hex"] = (
         f"0x{throttle_pct_to_raw(snapshot['corner_floor'], _active_calibration.to_car_config()):02X}"
     )
+    if str(snapshot.get("mode", "")).startswith("simulator"):
+        snapshot["lap_count"] = int(snapshot.get("laps", 0))
     snapshot["artifacts"] = {
         name: (RUN_DIR / name).exists() and (name == "snapshot.jpg" or not snapshot["running"])
         for name in ALLOWED_ARTIFACTS
@@ -1682,6 +1757,7 @@ async def api_start() -> dict:
             if not ok_auth:
                 return {"ok": False, "running": False, "error": auth_msg}
         _clear_run_artifacts()
+        _lap_counter.reset()
         _stop_event.clear()
         _manual_throttle = 0.0
         _manual_steering = 50.0
@@ -1690,6 +1766,11 @@ async def api_start() -> dict:
         _state["running"] = True
         _state["paused"] = False
         _state["laps"] = 0
+        _state["lap_count"] = 0
+        _state["current_lap_s"] = 0.0
+        _state["last_lap_s"] = None
+        _state["best_lap_s"] = None
+        _state["lap_times"] = []
         _state["off_track"] = 0
         _state["elapsed_s"] = 0.0
         _state["frame"] = 0
@@ -1727,9 +1808,9 @@ async def api_stop() -> dict:
             _state["running"] = False
             _state["paused"] = False
             _worker_thread = None
-        _step_buffer.clear()
-        _step_cursor = -1
-    _step_once_event.clear()
+            _step_buffer.clear()
+            _step_cursor = -1
+            _step_once_event.clear()
     auth = get_control_authority()
     auth.release(ControlOwner.FPV_AUTO)
     auth.release(ControlOwner.FPV_MANUAL)

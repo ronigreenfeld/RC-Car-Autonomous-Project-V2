@@ -1,13 +1,11 @@
-"""End-to-end & unit tests for Wave 3 Playmobil Pedestrian Detection & AEB (P1-P8)."""
+"""End-to-end & unit tests for Playmobil Pedestrian Detection & AEB (P1-P12)."""
 
 from __future__ import annotations
 
-import math
 import time
 import unittest
 from pathlib import Path
 
-import cv2
 import numpy as np
 
 from src.overhead_drive.closed_loop_sim import ClosedLoopOverheadSim

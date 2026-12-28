@@ -29,7 +29,6 @@ from pathlib import Path
 import queue
 import re
 import shutil
-import sys
 import tempfile
 import threading
 import time

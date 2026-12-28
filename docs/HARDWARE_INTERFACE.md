@@ -45,7 +45,7 @@ To enable one-click perspective rectification (`Auto 4C`) without manual corner 
 | **`3`** | Bottom-Left (`BL`) | Lower-left homography anchor |
 
 - **Padded Homography (`14%` outer margin):** `compute_padded_homography()` maps the 4 detected marker corners into a padded `640×360` top-down canvas so a car that drifts off-track remains visible inside the warped frame instead of being clipped.
-- **Placement Tips:** Print markers with a crisp white quiet border (`~6–8 cm` square), tape flat outside the painted lane borders so they never occlude the road, and keep them evenly lit. If any marker is obscured, **`Pick 4 Manual`** provides an immediate 4-click fallback (`TL -> TR -> BR -> BL`).
+- **Placement Tips:** Generate printable markers directly with `python tools/generate_aruco_corners.py`, print with a crisp white quiet border (`~6–8 cm` square), tape flat outside the painted lane borders so they never occlude the road, and keep them evenly lit. If any marker is obscured, **`Pick 4 Manual`** provides an immediate 4-click fallback (`TL -> TR -> BR -> BL`).
 
 ### 3.2 4-Step Calibration Wizard (`Smart Referee` Tab)
 1. `Capture Empty Track` — Reference LAB background for `Solo FG-Only` subtraction.

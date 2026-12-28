@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import atexit
 import csv
-from datetime import datetime
 import math
 from pathlib import Path
 import threading

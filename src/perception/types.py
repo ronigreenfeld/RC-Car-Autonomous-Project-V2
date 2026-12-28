@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Literal, Optional
+from typing import Any, Literal
 
 DetectedKind = Literal["pedestrian", "obstacle", "lead_vehicle"]
 DetectionSource = Literal["yolo_person", "yolo_obj", "road_anomaly", "yolo_vehicle", "rear_marker"]

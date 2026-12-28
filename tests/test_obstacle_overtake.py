@@ -1,8 +1,7 @@
-"""Unit & closed-loop benchmark tests for Issue #8 Obstacle Detection & Adaptive Overtaking (O1-O6)."""
+"""Unit & closed-loop benchmark tests for Issue #8 Obstacle Detection & Adaptive Overtaking (O1-O12)."""
 
 from __future__ import annotations
 
-import math
 import time
 import unittest
 

@@ -45,7 +45,6 @@ from src.referee.calibration import (
     warp_topdown,
 )
 from src.referee.camera_discovery import save_last_camera_index
-from src.referee.detector_tracker import OverheadCarTracker
 from src.referee.exporter import RaceArtifactRecorder
 from src.referee.race_engine import RaceEngine
 from src.referee.synthetic_source import SyntheticOverheadSource

@@ -64,28 +64,40 @@ Single Frenet `(s, d)` scenario engine driving **both** `SIM · FPV ONLY` (wrapp
 
 ## Quick Start
 
-### 1. Install Dependencies
+**Prerequisites:** Python `3.10+` (CPU-only; no GPU or PyTorch required at runtime).
+
+### 1. Clone & Install Dependencies
 ```bash
+git clone https://github.com/ronigreenfeld/RC-Car-Autonomous-Project-V2.git
+cd RC-Car-Autonomous-Project-V2
 python -m venv .venv
+# Windows:
 .venv\Scripts\activate
+# macOS / Linux:
+# source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-### 2. Optional: Export `yolo11n-seg-480.onnx` (One-Time Setup)
-Runtime perception uses CPU-only `onnxruntime` (no PyTorch required at runtime). Place `yolo11n-seg-480.onnx` under `models/` or generate it once via:
+### 2. Optional: Export `yolo11n-seg-480.onnx` (One-Time Setup for Pedestrian AEB)
+Runtime perception uses lightweight CPU-only `onnxruntime`. Place `yolo11n-seg-480.onnx` under `models/`, or generate it once (requires a one-time `pip install ultralytics` in your setup environment):
 ```bash
+pip install ultralytics
 python -m src.perception.export_model
 ```
-*(If the ONNX file is absent, the app degrades gracefully with perception marked unavailable.)*
+*(If the ONNX file is absent, the app starts normally and degrades gracefully with YOLO perception marked unavailable.)*
 
 ### 3. Run the Pit-Wall Web Server
 ```bash
 python -m src.app
 ```
-Open **`http://localhost:8000`** to access all three Pit-Wall tabs:
-- **FPV Drive** — Live autonomous/manual control, multi-surface FPV simulator, scenario presets, Pedestrian AEB, Obstacle Overtake, and Lead-Vehicle ACC.
-- **Overhead Drive** — Live overhead camera or closed-loop `SIM · OH+FPV`, mechanical `D`/`R` shifter, FPV PiP, Pedestrian AEB, Obstacle Overtake, and ZIP run export.
-- **Smart Referee** — Passive Solo / Head-to-Head officiating, 4-step ArUco mat calibration, and race archive export.
+Open **`http://localhost:8000`** in your browser:
+
+- **Try Immediately Without Hardware (Simulators):**
+  - **FPV Drive -> Simulator:** Choose a surface (`Pink` / `White` / `Dark`) and a scenario (`Pedestrian Crossing`, `Static Obstacles`, `Lead Vehicle`, or `Mixed Traffic`), then press **`START`** (`Enter`).
+  - **Overhead Drive -> Simulator:** Switch between Drive (**`D`**) and Reverse (**`R`**) gear, pick a scenario, and press **`START`** (`Enter`).
+- **Run on Physical Hardware (Live):**
+  - Connect to the RC car's Wi-Fi network (and plug in the overhead USB camera if using Overhead Drive / Smart Referee).
+  - Print the 4 ArUco corner markers via `python tools/generate_aruco_corners.py` (`DICT_4X4_50`, IDs `0–3`), run the 4-step calibration in the **Smart Referee** tab, then drive autonomously from **FPV Drive** or **Overhead Drive**.
 
 ### 4. Run the Verification Suite
 ```bash

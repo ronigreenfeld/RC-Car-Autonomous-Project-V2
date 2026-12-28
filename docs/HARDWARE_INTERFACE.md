@@ -29,11 +29,28 @@ To prevent two tabs or background threads from ever issuing conflicting commands
 
 ---
 
-## 3. Overhead Camera Calibration & Profiles
+## 3. Overhead Camera Calibration & ArUco Corner Markers
 
-- **4-Step Wizard (`Smart Referee` tab):**
-  1. `Capture Empty Track` — Reference LAB background for `Solo FG-Only` subtraction.
-  2. `Auto 4C` (ArUco markers at mat corners) or `Pick 4 Manual` — Perspective homography to `640×360`.
-  3. `Auto Mask` / `Wand` / `Brush` — Road surface segmentation + automatic centerline extraction.
-  4. `Draw Finish Line` — Shared checkered finish line + auto-placed `S1–S3` sector gates.
-- Profiles are persisted locally under `runs/referee/profiles/` and auto-loaded when connecting `Overhead Drive` in `live` mode.
+### 3.1 Physical ArUco Corner Markers (`Auto 4C`)
+To enable one-click perspective rectification (`Auto 4C`) without manual corner picking, four printed **ArUco fiducial markers** are placed flat at the four outer corners of the track mat:
+
+- **Dictionary:** OpenCV **`DICT_4X4_50`**
+- **Corner Layout (Clockwise from Top-Left):**
+
+| Marker ID | Mat Corner | Role |
+| :---: | :--- | :--- |
+| **`0`** | Top-Left (`TL`) | Upper-left homography anchor |
+| **`1`** | Top-Right (`TR`) | Upper-right homography anchor |
+| **`2`** | Bottom-Right (`BR`) | Lower-right homography anchor |
+| **`3`** | Bottom-Left (`BL`) | Lower-left homography anchor |
+
+- **Padded Homography (`14%` outer margin):** `compute_padded_homography()` maps the 4 detected marker corners into a padded `640×360` top-down canvas so a car that drifts off-track remains visible inside the warped frame instead of being clipped.
+- **Placement Tips:** Print markers with a crisp white quiet border (`~6–8 cm` square), tape flat outside the painted lane borders so they never occlude the road, and keep them evenly lit. If any marker is obscured, **`Pick 4 Manual`** provides an immediate 4-click fallback (`TL -> TR -> BR -> BL`).
+
+### 3.2 4-Step Calibration Wizard (`Smart Referee` Tab)
+1. `Capture Empty Track` — Reference LAB background for `Solo FG-Only` subtraction.
+2. `Auto 4C` (ArUco `DICT_4X4_50`, IDs `0–3`) or `Pick 4 Manual` — Perspective homography to `640×360`.
+3. `Auto Mask` / `Wand` / `Brush` — Road surface segmentation + automatic centerline extraction.
+4. `Draw Finish Line` — Shared checkered finish line + auto-placed `S1–S3` sector gates.
+
+Profiles are persisted locally under `runs/referee/profiles/` and auto-loaded when connecting `Overhead Drive` in `live` mode.

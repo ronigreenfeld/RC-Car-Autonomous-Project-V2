@@ -10,7 +10,7 @@ Real closed-loop autonomous runs on two different physical race tracks (`~200 ms
 
 ### 1. White Track — 5 Laps in 60s (`black_on_white`, `0.00%` Lost)
 
-![60s 5-Lap White Track Demo Preview](docs/media/demo_preview_white.jpg)
+![60s 5-Lap White Track Demo](docs/media/demo_5laps_white_preview.gif)
 
 | View | Video Clip (60 s / 5 Laps) | Description |
 | :--- | :--- | :--- |

@@ -34,7 +34,7 @@ flowchart LR
 
 ### 2.1 Calibrated Metric BEV & Illumination-Adaptive Polarity
 * **Live BEV Geometry (`VisionConfig.for_live_camera()`):**
-  * Input `640×360` -> BEV `400×251` (`bev_fov_scale = 1.25`, `ipm_top_y_ratio = 0.60`, `ipm_bot_y_ratio = 0.96`, `bev_side_margin_px = 25`, `bev_px_to_meters = 1/880 m/px`, `3.91×` A4 perspective ratio).
+  * Input `640×360` -> BEV `400×251` (`bev_fov_scale = 1.25`, `ipm_top_y_ratio = 0.60`, `ipm_bot_y_ratio = 0.96`, `bev_side_margin_px = 25`, `bev_px_to_meters = 1/880 m/px`, `3.91×` A4 reference ratio at `y = 0.90` extended projectively to `4.49×` at `y = 0.96`).
   * Rear-axle offset: `wheelbase_m = 0.040 m`, `camera_blind_spot_m = 0.0755 m` (`0.1155 m` total to BEV bottom).
   * `valid_bev_mask`: eroded warped FOV mask excluding out-of-FOV black triangles from all segmentation, raycasts, and dash checks.
 * **Adaptive CIELAB & Blackhat Formulas (`_resolve_polarity()` & `_lab_masks()`):**
@@ -96,11 +96,11 @@ stateDiagram-v2
 | Method & Path | Purpose |
 |---|---|
 | `GET /`, `/static/*`, `GET /video_feed` | Pit-Wall Web Dashboard (`src/static/{index.html,styles.css,app.js}`, `Cache-Control: no-cache`) & zero-poll MJPEG stream. |
-| `GET /api/status` | Live telemetry (`mode`, `running`, `paused`, `wheel`, `speed`, `laps`, `off_track`, `fps`, `ctrl_fps`, `stream_fps`, `dt_ms`, `rtsp_status`, `speed_cap`, `corner_floor`, `corner_floor_raw_hex`, `available_videos`, `artifacts`). |
-| `POST /api/mode`, `/api/options`, `/api/upload_video` | Switch mode (`live:manual`, `live:auto`, `simulator`, `simulator:*`, `video:<filename>`), update finite-checked options (`show_overlay`, `record_live`, `speed_cap`, `corner_floor`, `manual_speed`, `sim_direction`, `sim_speed_mult` in `{0.5, 1.0, 2.0}`), upload `.mp4` (`<= 500 MB`) into an ephemeral session-only temp directory (auto-cleaned on shutdown). |
-| `POST /api/start`, `/api/stop`, `/api/pause`, `/api/step`, `/api/snapshot` | Session lifecycle (`503` guard if worker thread fails to join in `6.0 s`; joins `_raw_copy_thread` and clears stale run artifacts before starting), plus paused `←`/`→` frame stepping (`delta: -1 | 1`) via a 75-frame display ring buffer in Simulator & Video modes. |
+| `GET /api/status` | Live telemetry (`mode` [default `live:auto`], `running`, `paused`, `wheel`, `speed`, `laps`, `lap_count`, `current_lap_s`, `last_lap_s`, `best_lap_s`, `lap_times`, `off_track`, `fps`, `ctrl_fps`, `stream_fps`, `dt_ms`, `rtsp_status`, `speed_cap`, `corner_floor`, `corner_floor_raw_hex`, `calibration`, `available_videos`, `artifacts`). |
+| `POST /api/mode`, `/api/options`, `/api/upload_video` | Switch mode (`live:auto` [default], `live:manual`, `simulator`, `simulator:*`, `video:<filename>`), update finite-checked options (`show_overlay`, `record_live`, `speed_cap`, `corner_floor`, `manual_speed`, `sim_direction`, `sim_speed_mult` in `{0.5, 1.0, 2.0}`), upload `.mp4` (`<= 500 MB`) into an ephemeral session-only temp directory (auto-cleaned on shutdown). |
+| `POST /api/start`, `/api/stop`, `/api/pause`, `/api/step`, `/api/snapshot` | Session lifecycle (`503` guard if worker thread fails to join in `6.0 s`; joins `_raw_copy_thread`, resets `HybridLapCounter`, and clears stale run artifacts before starting), plus paused `←`/`→` frame stepping (`delta: -1 | 1`) via a 75-frame display ring buffer in Simulator & Video modes. |
 | `POST /api/emergency_stop`, `POST /api/manual`, `WS /ws/manual` | Immediate atomic E-STOP (`0.0%` throttle, `50.0%` steer), NaN-guarded manual control (`503` on UDP `OSError`), and `touch_watchdog()` keepalive. |
-| `GET /download/all.zip`, `GET /download/{filename}` | Joins `_raw_copy_thread`, then downloads `raw.mp4`, `overlay.mp4`, `telemetry.csv`, `snapshot.jpg` (`409` guard on active run except `snapshot.jpg`), or bundled `rc_run_artifacts.zip` (`404` when no run artifacts exist; stale artifacts cleared on startup and run start). |
+| `GET /download/all.zip`, `GET /download/{filename}` | Joins `_raw_copy_thread`, then downloads `raw.mp4`, `overlay.mp4`, `telemetry.csv` (8 columns: `time, frame, wheel, speed, lap_count, current_lap_s, last_lap_s, best_lap_s`; trailing 4 populated in Live/Video), `snapshot.jpg` (`409` guard on active run except `snapshot.jpg`), or bundled `rc_run_artifacts.zip` (`404` when no run artifacts exist; stale artifacts cleared on startup and run start). |
 
 ### 3.2 Calibration Profile Schema (`src/hardware/calibration.py` -> `car_calibration.json`)
 | Field | Default | Clamped Bounds | Module |

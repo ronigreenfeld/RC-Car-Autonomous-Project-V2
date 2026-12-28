@@ -438,8 +438,6 @@ function onFloorInput() {
 }
 
 async function updateOptions() {
-  onCapInput();
-  onFloorInput();
   if (document.activeElement) document.activeElement.blur();
   await fetch('/api/options', {
     method: 'POST',
@@ -1041,7 +1039,9 @@ async function refreshStatus() {
       const timingTxt = (lowFps ? '⚠ ' : '') + 'Ctrl ' + ctrlFps.toFixed(1) + ' Hz | Cam ' + camFps.toFixed(1) + ' | ' + dtMs + 'ms';
       fpsBadge.textContent = timingTxt;
       fpsBadge.className = 'fps-badge tabular visible ' + (lowFps ? 'warn' : 'live');
-      if (data.rtsp_last_error) fpsBadge.title = 'RTSP (' + (data.rtsp_transport || 'udp') + '): ' + data.rtsp_last_error;
+      fpsBadge.title = data.rtsp_last_error
+        ? ('RTSP (' + (data.rtsp_transport || 'udp') + '): ' + data.rtsp_last_error)
+        : '';
       if (diagTiming) diagTiming.textContent = timingTxt;
     } else {
       badge.textContent = 'STANDBY';

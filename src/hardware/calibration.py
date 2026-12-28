@@ -43,6 +43,8 @@ BLIND_SPOT_M_BOUNDS = (0.02, 0.30)
 
 def _clamp_int(val: object, lo: int, hi: int, default: int, name: str) -> int:
     try:
+        if isinstance(val, bool):
+            raise TypeError("bool not allowed for int field")
         fv = float(val)
         if not math.isfinite(fv):
             raise ValueError("non-finite")
@@ -59,6 +61,8 @@ def _clamp_int(val: object, lo: int, hi: int, default: int, name: str) -> int:
 
 def _clamp_float(val: object, lo: float, hi: float, default: float, name: str) -> float:
     try:
+        if isinstance(val, bool):
+            raise TypeError("bool not allowed for float field")
         v = float(val)
         if not math.isfinite(v):
             raise ValueError("non-finite")
@@ -136,13 +140,19 @@ def validate_profile(profile: CalibrationProfile, source: Optional[str] = None) 
     defaults = CalibrationProfile()
     clean_name = re.sub(r"[^a-zA-Z0-9_\-]", "_", str(profile.profile_name or "default")).strip("_") or "default"
     def _opt_float(val: object) -> Optional[float]:
-        if val is None:
+        if val is None or isinstance(val, bool):
             return None
         try:
             fv = float(val)
             return round(fv, 2) if math.isfinite(fv) else None
         except (TypeError, ValueError, OverflowError):
             return None
+
+    raw_custom_ipm = profile.use_custom_ipm
+    if isinstance(raw_custom_ipm, str):
+        parsed_custom_ipm = raw_custom_ipm.strip().lower() in ("true", "1", "yes")
+    else:
+        parsed_custom_ipm = bool(raw_custom_ipm)
 
     return CalibrationProfile(
         profile_name=clean_name,
@@ -171,7 +181,7 @@ def validate_profile(profile: CalibrationProfile, source: Optional[str] = None) 
             defaults.live_corner_floor,
             "live_corner_floor",
         ),
-        use_custom_ipm=bool(profile.use_custom_ipm),
+        use_custom_ipm=parsed_custom_ipm,
         ipm_top_cx_ratio=_clamp_float(
             profile.ipm_top_cx_ratio, *IPM_CX_BOUNDS, defaults.ipm_top_cx_ratio, "ipm_top_cx_ratio"
         ),

@@ -41,7 +41,7 @@ flowchart LR
 ### Key Runtime Characteristics
 - **Processing budget:** `~4–7 ms/frame` on CPU (`> 140 FPS` capacity vs. `25 FPS` camera rate).
 - **End-to-end live latency:** `~200 ms` (`~5` frames at `25 FPS`) dominated by camera H.264 encoding, RTSP transport, and servo actuation.
-- **Deterministic test isolation:** `tests/test_system.py`, `run_sim.py`, and `run_video.py` never load local `car_calibration.json` files on disk.
+- **Deterministic test isolation:** `tests/test_system.py`, `run_video.py`, and `run_sim.py` bypass local `car_calibration.json` files by default (`run_sim.py` supports explicit opt-in via `--use-calibration`).
 
 ---
 

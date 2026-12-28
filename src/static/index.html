@@ -18,7 +18,7 @@
       <span class="brand-title">Autonomous RC Control</span>
       <span class="header-mode-pill">
         <span class="dot"></span>
-        <span id="vpModeText">SIM · PINK-REAL CW</span>
+        <span id="vpModeText">LIVE · AUTONOMOUS</span>
       </span>
     </div>
     <div class="header-right">
@@ -349,7 +349,7 @@
             <span>⬇ Download Run (.zip)</span>
             <span id="exportTag" class="export-tag">ZIP</span>
           </button>
-          <button class="btn-export-caret" onclick="toggleExportMenu(event)" title="Individual files">▾</button>
+          <button class="btn-export-caret" disabled onclick="toggleExportMenu(event)" title="Individual files">▾</button>
         </div>
         <div id="exportPopover" class="export-popover">
           <button id="dlCsv" class="popover-item" disabled onclick="downloadArtifact('/download/telemetry.csv', 'telemetry.csv')">

@@ -369,11 +369,12 @@ class VideoStream:
 
             if not cap.isOpened():
                 cap.release()
-                if not self.auto_reconnect:
+                if not self.auto_reconnect or self._stop_event.is_set():
                     break
-                self._stop_event.wait(self.reconnect_delay_s)
                 with self._lock:
                     self._reconnects += 1
+                    self._status = "RECONNECTING"
+                self._stop_event.wait(self.reconnect_delay_s)
                 continue
 
             try:

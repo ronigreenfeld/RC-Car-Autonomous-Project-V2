@@ -6,7 +6,7 @@ Single-command launch:
 
 Architecture (Decoupled Producer-Consumer + Async Disk Writer):
 1. Producer: Dedicated daemon threading.Thread running `run_simulation_loop()`
-   for Simulator (5 tracks: 3 legacy + 2 realistic), Recorded Video, or Live WiFi
+   for Simulator (3 realistic tracks: pink, white, dark), Recorded Video, or Live WiFi
    FPV RC Car (Manual with Watchdog + optional Real-Time Vision Overlay, or
    Autonomous with adjustable Speed Cap [default 17%, max 40%] and Corner Floor [default 14.8%]).
 2. Disk Writer: Dedicated background Queue thread for MP4/CSV logging so
@@ -218,7 +218,7 @@ _publish_jpeg(_make_standby_jpeg())
 
 
 def _list_videos() -> list[str]:
-    """List available .mp4 files in data/."""
+    """List available .mp4 files in the session temporary upload directory."""
     if not DATA_DIR.exists():
         return []
     return sorted(Path(p).name for p in glob.glob(str(DATA_DIR / "*.mp4")))
@@ -934,7 +934,7 @@ def run_simulation_loop() -> None:
                 _step_once_event.clear()
 
                 raw_fps = cap.get(cv2.CAP_PROP_FPS)
-                fps = raw_fps if (raw_fps and raw_fps > 1.0) else 25.0
+                fps = raw_fps if (raw_fps and math.isfinite(raw_fps) and 1.0 < raw_fps <= 240.0) else 25.0
                 dt = 1.0 / fps
 
                 overlay_writer = None
@@ -1496,9 +1496,9 @@ async def api_stop() -> dict:
             _state["running"] = False
             _state["paused"] = False
             _worker_thread = None
-        _step_buffer.clear()
-        _step_cursor = -1
-    _step_once_event.clear()
+            _step_buffer.clear()
+            _step_cursor = -1
+            _step_once_event.clear()
     return {"ok": True, "running": False}
 
 

@@ -62,19 +62,6 @@ class LeadVehicleDetectorConfig:
             enable_red_taillights=False,
         )
 
-    @classmethod
-    def for_overhead_sim(cls) -> "LeadVehicleDetectorConfig":
-        """Calibrated to ClosedLoopOverheadSim nose FPV PiP (horizon_y=115)."""
-        return cls(
-            horizon_y=115.0,
-            corridor_top_y_offset_px=-2.0,
-            corridor_top_half_w_frac=0.08,
-            corridor_bot_half_w_frac=0.34,
-            min_pair_sep_px=7,
-            max_pair_sep_px=360,
-            max_pair_dy_px=12,
-        )
-
 
 def _corridor_x_bounds(y: float, frame_w: int, frame_h: int, cfg: LeadVehicleDetectorConfig) -> tuple[float, float]:
     y_top = float(cfg.horizon_y) + float(cfg.corridor_top_y_offset_px)

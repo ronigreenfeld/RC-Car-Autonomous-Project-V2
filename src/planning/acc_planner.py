@@ -62,25 +62,6 @@ class AccConfig:
             max_scale_rate_per_s=2.60,
         )
 
-    @classmethod
-    def for_overhead_sim(cls, enabled: bool = True) -> "AccConfig":
-        """Calibrated to ClosedLoopOverheadSim nose FPV PiP (horizon_y=115)."""
-        return cls(
-            enabled=enabled,
-            entry_confirm_ticks=2,
-            follow_depth_norm=0.46,
-            target_depth_norm=0.66,
-            stop_depth_norm=0.84,
-            resume_depth_norm=0.76,
-            min_follow_speed_scale=0.05,
-            kp_gap=2.8,
-            ki_gap=1.6,
-            kd_rate=0.55,
-            stop_hold_s=0.45,
-            loss_ramp_s=0.60,
-            max_scale_rate_per_s=1.20,
-        )
-
 
 @dataclass
 class AccDecision:

@@ -384,7 +384,7 @@ class TestUnifiedScenarioSimulator(unittest.TestCase):
                 # Start driving -> changing scenario mid-drive MUST be rejected
                 client.post("/api/overhead_drive/start")
                 time.sleep(0.25)
-                r_rej = client.post("/api/overhead_drive/config", json={"config": {"scenario_id": "lead_vehicle"}})
+                r_rej = client.post("/api/overhead_drive/config", json={"config": {"scenario_id": "pedestrian_crossing"}})
                 self.assertTrue(r_rej.json().get("rejected"))
 
                 # Finish run -> verify summary.json & summary.csv append scenario fields backward-compatibly
@@ -450,8 +450,12 @@ class TestUnifiedScenarioSimulator(unittest.TestCase):
                 self.assertEqual(st_r["aeb_state"], "BYPASSED_R")
                 self.assertEqual(len((st_r.get("scenario_metrics") or {}).get("entities", [])), 0)
 
+                # lead_vehicle is FPV-only and must be rejected in Overhead Drive even in D
+                r_lv = client.post("/api/overhead_drive/config", json={"config": {"gear": "D", "scenario_id": "lead_vehicle"}}).json()
+                self.assertTrue(r_lv.get("rejected"), "lead_vehicle must be rejected in Overhead Drive")
+
                 # Forward-only scenarios must be rejected while in R
-                for fwd_sc in ("pedestrian_crossing", "static_obstacles", "lead_vehicle", "mixed_traffic"):
+                for fwd_sc in ("pedestrian_crossing", "static_obstacles", "mixed_traffic"):
                     r_bad = client.post("/api/overhead_drive/config", json={"config": {"scenario_id": fwd_sc}}).json()
                     self.assertTrue(r_bad.get("rejected"), f"{fwd_sc} must be rejected in R gear")
                     self.assertIn("Drive (D)", r_bad.get("message", ""))

@@ -1613,7 +1613,6 @@ function showRefSubtab(name, btn) {
       const fpvStream = !!(document.getElementById('odChkFpvStream') && document.getElementById('odChkFpvStream').checked);
       const aebOn = !!(document.getElementById('odChkAeb') ? document.getElementById('odChkAeb').checked : true);
       const ovtOn = !!(document.getElementById('odChkOvt') ? document.getElementById('odChkOvt').checked : true);
-      const accOn = !!(document.getElementById('odChkAcc') ? document.getElementById('odChkAcc').checked : true);
       if (odGear === 'D') {
         odUserFpvPrefInD = fpvStream;
       }
@@ -1641,7 +1640,6 @@ function showRefSubtab(name, btn) {
           fpv_stream_enabled: fpvStream,
           aeb_enabled: aebOn,
           overtake_enabled: ovtOn,
-          acc_enabled: accOn,
         },
       });
     }
@@ -1726,11 +1724,6 @@ function showRefSubtab(name, btn) {
           odOvtChk.checked = st.overtake_enabled;
         }
         _v2FormatOvtPill(document.getElementById('odOvtPill'), st.overtake_enabled !== false, st.overtake_state, st.overtake_side);
-        const odAccChk = document.getElementById('odChkAcc');
-        if (odAccChk && typeof st.acc_enabled === 'boolean' && document.activeElement !== odAccChk) {
-          odAccChk.checked = st.acc_enabled;
-        }
-        _v2FormatAccPill(document.getElementById('odAccPill'), st.acc_enabled !== false, st.acc_state);
 
         const hint = document.getElementById('odStageHint');
         if (hint) {

@@ -4,7 +4,9 @@
 **GitHub Issue**: `#9` (Simulator verification under master testbed Issue `#6`; Issue `#9` stays OPEN until live hardware validation; Issue `#6` stays OPEN until all scenarios pass)  
 **Created**: 2026-12-27  
 **Status**: Draft  
-**Input**: Standalone specification for **Issue #9: Lead-Vehicle Detection & Adaptive Cruise Control (ACC / Stop-and-Go)** across both `FPV Drive` (`SIM · FPV ONLY` and Live FPV) and `Overhead Drive` (`SIM · OH+FPV` and Live Overhead, `gear == "D"` only), with strictly zero ground-truth cheating and `0` diff in protected `main` files.
+**Input**: Standalone specification for **Issue #9: Lead-Vehicle Detection & Adaptive Cruise Control (ACC / Stop-and-Go)** scoped to **`FPV Drive`** (`SIM · FPV ONLY` and Live FPV), with strictly zero ground-truth cheating and `0` diff in protected `main` files.
+
+> **Scope Update (2026-12-28):** `Lead ACC` and the `lead_vehicle` scenario have been scoped exclusively to **`FPV Drive`** (`SIM · FPV ONLY` and Live FPV) and removed from `Overhead Drive` (runtime, REST API, Pit-Wall UI, `SIM · OH+FPV`, and Overhead-only tests). User Story 2 below is retained for historical context only and is out of active scope.
 
 ---
 

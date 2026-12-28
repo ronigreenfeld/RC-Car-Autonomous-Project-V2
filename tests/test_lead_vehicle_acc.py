@@ -8,7 +8,6 @@ import unittest
 import cv2
 import numpy as np
 
-from src.overhead_drive.closed_loop_sim import ClosedLoopOverheadSim
 from src.perception import (
     DEFAULT_ONNX_MODEL_PATH,
     DetectedObject,
@@ -61,21 +60,7 @@ class TestLeadVehicleAccWave1(unittest.TestCase):
                 )
                 self.assertEqual(dets[0].source, "rear_marker")
 
-        # 2. Overhead Drive white-black mat (horizon_y=115)
-        sim = ClosedLoopOverheadSim(direction="cw", gear="D", scenario_id="lead_vehicle")
-        det_oh = LeadVehicleDetector(LeadVehicleDetectorConfig.for_overhead_sim())
-        lead_oh = [e for e in sim.scenario_engine.entities if e.kind == "lead_vehicle"][0]
-        for ds in (0.032, 0.045, 0.060):
-            ex, ey, et = sim._scenario_adapter.frenet_to_world((lead_oh.s - ds) % 1.0, 0.0)
-            sim.car.x, sim.car.y, sim.car.theta = ex, ey, et
-            fpv_oh = sim.render_fpv()
-            dets_oh = det_oh.detect(fpv_oh, now_s=1.0)
-            recall_total += 1
-            if dets_oh and dets_oh[0].kind == "lead_vehicle" and dets_oh[0].in_corridor:
-                recall_hits += 1
-            self.assertGreaterEqual(len(dets_oh), 1, f"Missed lead car on Overhead Drive at ds={ds}")
-
-        # 3. CPU latency budget (< 2.5 ms/frame average on 640x360)
+        # 2. CPU latency budget (< 2.5 ms/frame average on 640x360)
         assert sample_frame is not None
         t0 = time.perf_counter()
         for _ in range(30):
@@ -480,19 +465,6 @@ class TestLeadVehicleAccWave1(unittest.TestCase):
                     f"Phantom ACC activation on clean {theme} at s={s_val:.2f}: {leads}",
                 )
 
-        # Overhead Drive clean mat
-        sim = ClosedLoopOverheadSim(direction="cw", gear="D", scenario_id="clean")
-        det_oh = LeadVehicleDetector(LeadVehicleDetectorConfig.for_overhead_sim())
-        planner_oh = AccPlanner(AccConfig.for_overhead_sim())
-        for idx in range(40):
-            s_val = (idx / 40.0) % 1.0
-            ex, ey, et = sim._scenario_adapter.frenet_to_world(s_val, 0.0)
-            sim.car.x, sim.car.y, sim.car.theta = ex, ey, et
-            fpv_oh = sim.render_fpv()
-            leads = det_oh.detect(fpv_oh, now_s=idx * 0.05)
-            dec = planner_oh.update(leads, now_s=idx * 0.05, gear="D", is_new_frame=True)
-            self.assertEqual(dec.state, "CRUISE", f"Phantom ACC activation on clean Overhead at s={s_val:.2f}")
-
     # ------------------------------------------------------------------
     # A5: YoloSegOnnxDetector(include_vehicles=True) contract (0 extra ONNX pass, backward-compatible default)
     # ------------------------------------------------------------------
@@ -725,106 +697,6 @@ class TestLeadVehicleAccWave1(unittest.TestCase):
             self.assertTrue(saw_follow, f"FPV Drive ({theme}/{sim_dir}) never entered FOLLOW!")
 
     # ------------------------------------------------------------------
-    # A8: E2E SIM · OVERHEAD + FPV lead_vehicle Pass Gate (D) + R Bypass
-    # ------------------------------------------------------------------
-    def test_a8_e2e_overhead_drive_lead_vehicle_and_reverse_bypass(self) -> None:
-        from src.overhead_drive.controller import OverheadPurePursuitController
-        from src.overhead_drive.types import OverheadDriveConfig
-        from src.perception import AebConfig, PedestrianAebGate, PerceptionWorker
-        from src.planning import AdaptiveOvertakePlanner, OvertakeConfig
-
-        sim = ClosedLoopOverheadSim(direction="cw", gear="D", scenario_id="lead_vehicle", latency_ms=150)
-        cfg = OverheadDriveConfig(
-            live_mode=False,
-            wheelbase_px=sim.wheelbase_td_px,
-            speed_cap=56.0,
-            corner_speed_floor=11.0,
-            lookahead_px=44.0,
-            min_lookahead_px=24.0,
-            steering_gain=1.70,
-            direction="cw",
-            gear="D",
-            latency_comp_s=0.15,
-        )
-        ctrl = OverheadPurePursuitController(cfg)
-        ws = sim.last_world_state
-        ctrl.start(ws)
-
-        worker = PerceptionWorker(include_obstacles=True, include_vehicles=True)
-        lead_det = LeadVehicleDetector(LeadVehicleDetectorConfig.for_overhead_sim())
-        acc_planner = AccPlanner(AccConfig.for_overhead_sim(enabled=True))
-        obs_det = HybridObstacleDetector(ObstacleDetectorConfig.for_overhead_sim())
-        ovt_planner = AdaptiveOvertakePlanner(OvertakeConfig.for_overhead_sim(enabled=True))
-        aeb_gate = PedestrianAebGate(AebConfig.for_overhead_sim(enabled=True))
-
-        dt = 1.0 / 22.0
-        follow_ticks = 0
-        stop_entries = 0
-        prev_acc_state = "CRUISE"
-        false_aeb_stops = 0
-        yolo_dets: list[DetectedObject] = []
-        yolo_ts = 0.0
-
-        # 240 steps (~10.9s) covers approach and sustained smooth PI/PD following without stop-sprint-stop cycling
-        for step in range(240):
-            t_s = sim.sim_time_s
-            fpv = sim.render_fpv()
-            if step % 3 == 0:
-                yolo_dets = worker.infer_sync(fpv, timestamp_s=t_s)
-                yolo_ts = t_s
-
-            leads = lead_det.detect(fpv, yolo_detections=yolo_dets, now_s=t_s)
-            acc = acc_planner.update(leads, now_s=t_s, gear="D", is_new_frame=True)
-            lead_excl = lead_det.get_obstacle_exclusions(now_s=t_s)
-            if bool(leads) or bool(lead_excl) or acc.state in ("FOLLOW", "STOP_AND_GO"):
-                ovt_planner.reset()
-                obs = []
-            else:
-                obs = obs_det.detect(fpv, yolo_detections=yolo_dets, exclude_detections=lead_excl)
-            ovt = ovt_planner.update(obs, now_s=t_s, gear="D", is_new_frame=True)
-            aeb = aeb_gate.update(yolo_dets, 640, 360, now_s=t_s, gear="D", result_ts_s=yolo_ts)
-
-            if acc.state == "FOLLOW":
-                follow_ticks += 1
-            if acc.state == "STOP_AND_GO" and prev_acc_state != "STOP_AND_GO":
-                stop_entries += 1
-            prev_acc_state = acc.state
-
-            lat_off = ovt.overhead_lateral_offset_px if (aeb.state != "YIELD_STOP" and acc.state != "STOP_AND_GO") else 0.0
-            out = ctrl.step(ws, now_s=t_s, lateral_offset_px=lat_off)
-            aw, asp = out.wheel_pct, out.speed_pct
-            if aeb.state == "YIELD_STOP":
-                false_aeb_stops += 1
-                aw, asp = 50.0, 0.0
-            elif acc.state == "STOP_AND_GO":
-                asp = 0.0
-            else:
-                if ovt.state == "BLOCKED":
-                    aw, asp = 50.0, 0.0
-                elif ovt.speed_cap_scale < 1.0:
-                    asp *= ovt.speed_cap_scale
-                if acc.state == "FOLLOW":
-                    asp *= acc.speed_scale
-
-            ws = sim.step(aw, asp, dt=dt)
-
-        col = sim.scenario_engine.last_metrics.collisions_by_kind["lead_vehicle"]
-        print(
-            f"[A8-OH] lead_col={col} off_track={sim.off_track_events} "
-            f"false_aeb={false_aeb_stops} follow_ticks={follow_ticks} stop_entries={stop_entries}"
-        )
-        self.assertEqual(col, 0, "Overhead Drive rear-ended lead vehicle!")
-        self.assertEqual(sim.off_track_events, 0, "Overhead Drive went off-track during ACC!")
-        self.assertEqual(false_aeb_stops, 0, "Overhead Drive had false Pedestrian AEB stop!")
-        self.assertGreaterEqual(follow_ticks, 80, "Overhead Drive must sustain continuous smooth FOLLOW!")
-        self.assertLessEqual(stop_entries, 1, f"Accordion stop-sprint-stop detected: stop_entries={stop_entries}")
-
-        # Reverse bypass check
-        acc_r = acc_planner.update(leads, now_s=15.0, gear="R", is_new_frame=True)
-        self.assertEqual(acc_r.state, "BYPASSED_R")
-        self.assertEqual(acc_r.speed_scale, 1.0)
-
-    # ------------------------------------------------------------------
     # A9: Strict Safety Priority — Pedestrian AEB Preempts FOLLOW & Lead Excluded From Overtaking
     # ------------------------------------------------------------------
     def test_a9_pedestrian_aeb_preempts_acc_follow_and_lead_excluded_from_overtake(self) -> None:
@@ -883,12 +755,14 @@ class TestLeadVehicleAccWave1(unittest.TestCase):
                 html = client.get("/").text
                 v2_js = client.get("/static/v2_tabs.js").text
                 v2_css = client.get("/static/v2_tabs.css").text
-                for dom_id in ("chkFpvAcc", "fpvAccPill", "odChkAcc", "odAccPill"):
+                for dom_id in ("chkFpvAcc", "fpvAccPill"):
                     self.assertIn(dom_id, html, f"Missing Pit-Wall DOM ID {dom_id} in index.html")
                     self.assertIn(dom_id, v2_js, f"Missing Pit-Wall DOM wiring {dom_id} in v2_tabs.js")
+                for removed_id in ("odChkAcc", "odAccPill"):
+                    self.assertNotIn(removed_id, html, f"Overhead ACC DOM ID {removed_id} must be removed from index.html")
+                    self.assertNotIn(removed_id, v2_js, f"Overhead ACC DOM wiring {removed_id} must be removed from v2_tabs.js")
                 self.assertIn("v2-safety-stack", html)
                 self.assertIn(".v2-safety-stack", v2_css)
-                self.assertIn("ACC: BYPASSED (R)", v2_js)
 
                 # FPV Drive options/status toggle contract
                 r_off = client.post("/api/options", json={"acc_enabled": False})
@@ -903,22 +777,11 @@ class TestLeadVehicleAccWave1(unittest.TestCase):
                 st_on = client.get("/api/status").json()
                 self.assertTrue(st_on["acc_enabled"])
 
-                # Overhead Drive config/status toggle + Reverse bypass contract
-                client.post("/api/overhead_drive/connect", json={"mode": "sim"})
-                r_od_off = client.post("/api/overhead_drive/config", json={"config": {"acc_enabled": False}})
-                self.assertEqual(r_od_off.status_code, 200)
+                # Overhead Drive must NOT expose ACC fields or accept lead_vehicle scenario
                 od_st = client.get("/api/overhead_drive/status").json()
-                self.assertFalse(od_st["acc_enabled"])
-                self.assertEqual(od_st["acc_state"], "CRUISE")
-
-                client.post("/api/overhead_drive/config", json={"config": {"acc_enabled": True, "gear": "R"}})
-                od_rev = client.get("/api/overhead_drive/status").json()
-                self.assertTrue(od_rev["acc_enabled"])
-                self.assertEqual(od_rev["acc_state"], "BYPASSED_R")
-
-                client.post("/api/overhead_drive/config", json={"config": {"gear": "D"}})
-                od_d = client.get("/api/overhead_drive/status").json()
-                self.assertEqual(od_d["acc_state"], "CRUISE")
+                self.assertNotIn("acc_enabled", od_st)
+                self.assertNotIn("acc_state", od_st)
+                self.assertNotIn("acc_gap_depth", od_st)
             finally:
                 client.post("/api/options", json={"acc_enabled": True})
                 client.post("/api/overhead_drive/disconnect")

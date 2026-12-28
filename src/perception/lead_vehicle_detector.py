@@ -45,6 +45,7 @@ class LeadVehicleDetectorConfig:
     yolo_vehicle_min_conf: float = 0.30
     max_yolo_vehicle_width_frac: float = 0.65  # Reject full-frame wall/mat false positives (e.g., 636px wide)
     enable_rear_marker_fallback: bool = True  # Temporary sim/miniature fallback; toggle off for pure Layer 1
+    enable_red_taillights: bool = True  # Keep True in sim; False in Live FPV so red/orange cones never trigger ACC
     person_pad_px: int = 10  # Safety padding excluding YOLO person masks/bboxes
     min_pair_sep_px: int = 8  # Far-range paired taillight separation
     max_pair_sep_px: int = 480  # Generous close-range separation (~0.75 * 640) right before bumper contact
@@ -52,6 +53,14 @@ class LeadVehicleDetectorConfig:
     dedup_iou_thresh: float = 0.35
     exclusion_grace_s: float = 0.35  # Hold last confirmed lead bbox briefly to prevent flicker swerves
     exclusion_grace_ticks: int = 4
+
+    @classmethod
+    def for_live_fpv(cls) -> "LeadVehicleDetectorConfig":
+        """Live physical FPV profile: YOLO vehicle + royal-blue underglow LEDs (red taillights disabled)."""
+        return cls(
+            horizon_y=202.0,
+            enable_red_taillights=False,
+        )
 
     @classmethod
     def for_overhead_sim(cls) -> "LeadVehicleDetectorConfig":
@@ -169,40 +178,43 @@ class LeadVehicleDetector:
         b_ch = roi_bgr[:, :, 0].astype(np.int16)
         g_ch = roi_bgr[:, :, 1].astype(np.int16)
         r_ch = roi_bgr[:, :, 2].astype(np.int16)
-        red_mask = (
-            (r_ch >= 145)
-            & (g_ch <= 95)
-            & (b_ch <= 85)
-            & ((r_ch - np.maximum(g_ch, b_ch)) >= 75)
-            & (r_ch * 10 >= g_ch * 19)
-        )
+        candidates: list[DetectedObject] = []
 
-        # Strictly exclude padded YOLO person regions
-        if ped_boxes or person_contours:
-            for px1, py1, px2, py2 in ped_boxes:
-                rx1 = max(0, px1 - x0)
-                ry1 = max(0, py1 - y0)
-                rx2 = min(roi_w, px2 - x0)
-                ry2 = min(roi_h, py2 - y0)
-                if rx2 > rx1 and ry2 > ry1:
-                    red_mask[ry1:ry2, rx1:rx2] = False
-            for contour in person_contours:
-                if len(contour) >= 3:
-                    pts = np.array([[p[0] - x0, p[1] - y0] for p in contour], dtype=np.int32)
-                    p_u8 = np.zeros((roi_h, roi_w), dtype=np.uint8)
-                    cv2.fillPoly(p_u8, [pts], 255)
-                    red_mask[p_u8 > 0] = False
+        if cfg.enable_red_taillights:
+            red_mask = (
+                (r_ch >= 145)
+                & (g_ch <= 95)
+                & (b_ch <= 85)
+                & ((r_ch - np.maximum(g_ch, b_ch)) >= 75)
+                & (r_ch * 10 >= g_ch * 19)
+            )
 
-        # Collect compact candidate taillight blobs (down to 2px far-range, up to large close-range lights)
-        candidates = self._pair_marker_mask(
-            red_mask=red_mask,
-            x0=x0,
-            y0=y0,
-            frame_w=frame_w,
-            frame_h=frame_h,
-            ped_boxes=ped_boxes,
-            is_ground_underglow=False,
-        )
+            # Strictly exclude padded YOLO person regions
+            if ped_boxes or person_contours:
+                for px1, py1, px2, py2 in ped_boxes:
+                    rx1 = max(0, px1 - x0)
+                    ry1 = max(0, py1 - y0)
+                    rx2 = min(roi_w, px2 - x0)
+                    ry2 = min(roi_h, py2 - y0)
+                    if rx2 > rx1 and ry2 > ry1:
+                        red_mask[ry1:ry2, rx1:rx2] = False
+                for contour in person_contours:
+                    if len(contour) >= 3:
+                        pts = np.array([[p[0] - x0, p[1] - y0] for p in contour], dtype=np.int32)
+                        p_u8 = np.zeros((roi_h, roi_w), dtype=np.uint8)
+                        cv2.fillPoly(p_u8, [pts], 255)
+                        red_mask[p_u8 > 0] = False
+
+            # Collect compact candidate taillight blobs (down to 2px far-range, up to large close-range lights)
+            candidates = self._pair_marker_mask(
+                red_mask=red_mask,
+                x0=x0,
+                y0=y0,
+                frame_w=frame_w,
+                frame_h=frame_h,
+                ped_boxes=ped_boxes,
+                is_ground_underglow=False,
+            )
 
         # Secondary physical-RC signature: paired royal-blue underglow LEDs strictly on the track mat (below horizon)
         # (B >= 175, B - R >= 75, B - G >= 65, G <= 165 -> cleanly rejects cyan lines & pink/white/dark mats)

@@ -808,7 +808,7 @@ class OverheadDriveService:
             self._lead_det.cfg = (
                 LeadVehicleDetectorConfig.for_overhead_sim()
                 if target_mode == "sim"
-                else LeadVehicleDetectorConfig(horizon_y=202.0)
+                else LeadVehicleDetectorConfig.for_live_fpv()
             )
             self._acc_planner.cfg = (
                 AccConfig.for_overhead_sim(enabled=bool(self._cfg.acc_enabled))

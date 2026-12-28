@@ -25,8 +25,8 @@ class ObstacleDetectorConfig:
 
     horizon_y: float = 202.0  # 202.0 for FPV Drive / live camera; 115.0 for Overhead FPV PiP
     corridor_top_y_offset_px: float = 12.0  # Stay below horizon wall pillars
-    corridor_top_half_w_frac: float = 0.075
-    corridor_bot_half_w_frac: float = 0.400
+    corridor_top_half_w_frac: float = 0.11
+    corridor_bot_half_w_frac: float = 0.440
     corridor_edge_margin_px: int = 8  # Inward margin to suppress outer road curbs on curves
     person_pad_px: int = 10  # Safety padding around YOLO person masks/bboxes
     lab_chroma_thresh: float = 26.0  # Minimum Lab chroma delta vs sampled road (color-agnostic)
@@ -36,7 +36,7 @@ class ObstacleDetectorConfig:
     min_area_px: int = 125
     min_width_px: int = 11
     min_height_px: int = 14
-    min_aspect_ratio: float = 0.42  # Reject flat horizontal floor-edge / mat-border strips on curves
+    min_aspect_ratio: float = 0.56  # Reject flat horizontal floor-edge / racing-curb strips on curves
     min_extent: float = 0.34  # Reject thin diagonal curved road-edge ribbons
     max_area_frac: float = 0.30
     yolo_obj_min_conf: float = 0.30

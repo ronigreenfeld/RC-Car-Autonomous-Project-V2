@@ -543,7 +543,7 @@ def _run_live_car_loop(
             )
             _live_aeb_gate = PedestrianAebGate(AebConfig(enabled=True, horizon_y=202.0))
             _live_perc_worker = PerceptionWorker(include_obstacles=True, include_vehicles=True)
-            _live_lead_det = LeadVehicleDetector(LeadVehicleDetectorConfig(horizon_y=202.0))
+            _live_lead_det = LeadVehicleDetector(LeadVehicleDetectorConfig.for_live_fpv())
             _live_obs_det = HybridObstacleDetector(ObstacleDetectorConfig())
             _live_ovt_planner = AdaptiveOvertakePlanner(OvertakeConfig())
             _live_acc_planner = AccPlanner(AccConfig.for_live_fpv())

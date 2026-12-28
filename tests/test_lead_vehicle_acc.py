@@ -180,6 +180,13 @@ class TestLeadVehicleAccWave1(unittest.TestCase):
         cv2.rectangle(pink_mat, (335, 220), (350, 232), (101, 82, 172), -1)
         self.assertEqual(len(det_fpv.detect(pink_mat, yolo_detections=[wide_wall_car], now_s=6.0)), 0)
 
+        # 9. Live FPV profile disables red taillights (red/orange cones never trigger ACC) while keeping royal-blue LEDs
+        live_cfg = LeadVehicleDetectorConfig.for_live_fpv()
+        self.assertFalse(live_cfg.enable_red_taillights)
+        det_live = LeadVehicleDetector(live_cfg)
+        self.assertEqual(len(det_live.detect(close_frame, now_s=7.0)), 0, "Live FPV must ignore red taillight/cone pairs")
+        self.assertEqual(len(det_live.detect(ug_frame, now_s=8.0)), 1, "Live FPV must still lock royal-blue underglow LEDs")
+
     # ------------------------------------------------------------------
     # A2: Strict separation from pedestrians & static_obstacles + grace-window obstacle exclusion
     # ------------------------------------------------------------------

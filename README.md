@@ -11,34 +11,38 @@
 ## Live Demonstrations (V2 Capabilities)
 
 ### 1. Autonomous Overhead Driving — Forward (`D`) & Reverse (`R`)
-External overhead USB camera with ArUco homography, Solo FG-Only tracking, mechanical `D`/`R` gear shifting, and an independent 20 ms safety watchdog.
+External overhead USB camera with ArUco homography, Solo FG-Only tracking, mechanical `D`/`R` gear shifting, and an independent 20 ms safety watchdog. All clips below play at **true 1.0× real-time speed**.
 
-![Overhead Autonomous Drive Forward D and Reverse R](docs/media/v2_overhead_drive_d_r.gif)
+![Overhead Autonomous Drive Forward D (1.0x Real-Time)](docs/media/v2_overhead_forward_d.gif)
 
-- **Forward (`D`):** 4 consecutive autonomous laps with **0 off-track fouls** on the physical track mat.
-- **Reverse (`R`):** 3 consecutive autonomous reverse laps with **0 off-track fouls** using Ackermann reverse steering inversion, distance-anchored heading fusion, and speed-gated steering-drag compensation.
+- **Forward (`D`) — 4 consecutive laps, 0 off-track fouls:** [Watch real-time MP4 (`v2_overhead_forward_d.mp4`)](docs/media/v2_overhead_forward_d.mp4)
+- **Reverse (`R`) — 3 consecutive reverse laps, 0 off-track fouls:** [Watch real-time MP4 (`v2_overhead_reverse_r.mp4`)](docs/media/v2_overhead_reverse_r.mp4) — Ackermann reverse steering inversion, distance-anchored heading fusion, and speed-gated steering-drag compensation.
 
 ### 2. Playmobil Pedestrian Detection & Yield-to-Pedestrian AEB
 Real CPU-only **`yolo11n-seg-480.onnx`** instance segmentation running asynchronously on the FPV feed with feet-in-corridor BEV projection and strict safety priority (`E-STOP > AEB > Overtake > ACC > Lane Keeping`).
 
-| Live Pedestrian AEB Run (`SLOWING -> YIELD STOP 0%`) | Peak Detection Frame (`PED 0.84` + `AEB STOP: 0%`) |
+| Live Pedestrian AEB Run (`SLOWING -> YIELD STOP 0%`) | Peak Detection Frame (`PED 0.84` + `SIDE` Awareness) |
 | :---: | :---: |
 | ![Live Pedestrian AEB GIF](docs/media/v2_pedestrian_aeb_live.gif) | ![Live Pedestrian AEB Still](docs/media/v2_pedestrian_aeb_live.jpg) |
+
+- **Corridor-Aware Gating (No False Braking on Off-Track Figures):** Notice in the right frame how **`PED 0.84`** (Playmobil figure standing inside the forward red corridor) triggers an immediate **`YIELD: PEDESTRIAN | AEB STOP: 0%`**, whereas off-corridor figures — **`PED 0.45 (SIDE)`** on the right and **`PED 0.87 (SIDE)`** beside the mat — are still detected and rendered in muted cyan for awareness **without** causing false stops.
 
 ### 3. Hybrid Obstacle Detection & Adaptive Overtaking
 2-layer CPU-only obstacle detector (zero-extra-cost YOLO non-person classes + color-agnostic `CIE Lab` road-anomaly segmentation with strict `person`/`lead_vehicle` mask exclusion) paired with a 1D multi-obstacle free-space gap planner (`LEFT` / `RIGHT` / internal-gap threading / `BLOCKED`).
 
-![Live Hybrid Obstacle Overtaking](docs/media/v2_obstacle_overtake_live.gif)
+| 1. Cone Detection & Pass Decision (`OBS` + `OVT: PASS LEFT`) | 2. Cleared Cones & Re-Centering (`OVT: RETURN TO CENTER`) |
+| :---: | :---: |
+| ![Live Obstacle Detection and Shift](docs/media/v2_obstacle_detect_shift.jpg) | ![Live Obstacle Return to Center](docs/media/v2_obstacle_return_center.jpg) |
 
 ### 4. Lead-Vehicle Detection & Adaptive Cruise Control (ACC)
-Zero-extra-cost YOLO vehicle detection + rear-marker lock (red taillights in sim, royal-blue underglow LED pair on the physical lead car) feeding a smooth continuous PI gap controller (`CRUISE` / `FOLLOW` / `STOP_AND_GO`).
+Zero-extra-cost YOLO vehicle detection + rear-marker lock (red taillights in sim, royal-blue underglow LED pair on the physical lead car) feeding a smooth continuous PI gap controller (`CRUISE` / `FOLLOW` / `STOP_AND_GO`). The live frame below shows both the **`LEAD 0.53`** lock overlay on the lead RC car and the active **`ACC: FOLLOW 83%`** speed modulation banner.
 
-![Live Lead-Vehicle ACC](docs/media/v2_lead_acc_live.jpg)
+![Live Lead-Vehicle ACC with LEAD Overlay](docs/media/v2_lead_acc_live.jpg)
 
 ### 5. Unified Dual-Pipeline Scenario Simulator
-Single Frenet `(s, d)` scenario engine driving **both** `SIM · FPV ONLY` (wrapping V1's `realistic_sim.py` externally with `0` diff) and `SIM · OVERHEAD + FPV` (synchronized top-down + nose-mounted FPV PiP at `~0.33 ms/frame` CPU).
+Single Frenet `(s, d)` scenario engine driving **both** `SIM · FPV ONLY` (wrapping V1's `realistic_sim.py` externally with `0` diff) and `SIM · OVERHEAD + FPV` (synchronized top-down + nose-mounted FPV PiP at `~0.33 ms/frame` CPU). Each panel below shows the simulator running live with our real perception & planning overlays active — zero ground-truth cheating:
 
-![Unified Dual-Pipeline Scenario Simulator](docs/media/v2_unified_simulator.jpg)
+![Unified Dual-Pipeline Scenario Simulator with Live Overlays](docs/media/v2_unified_simulator.jpg)
 
 ---
 

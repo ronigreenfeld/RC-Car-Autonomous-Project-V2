@@ -794,7 +794,26 @@ class TestObstacleDetectionAndOvertaking(unittest.TestCase):
         d_hold = gate.update([close_dip], 640, 360, now_s=3.5, gear="D", result_ts_s=3.5)
         self.assertEqual(d_hold.state, "YIELD_STOP", "Ultra-close Playmobil conf dip (0.26) must hold YIELD_STOP")
 
-        # 5. Optional reproducible offline replay check if recorded live raw.mp4 is cached locally
+        # 5. Road-anchored clearance: when exiting a turn shifts the road right (x=320..560),
+        #    a cone at x=365..395 sits on the LEFT of the lane -> right_clearance > left_clearance (PASS RIGHT)
+        #    and an off-track blob left of road_left (x=250..275) is excluded cleanly.
+        curve_frame = pink_frame.copy()
+        cv2.rectangle(curve_frame, (365, 225), (395, 255), (20, 105, 225), -1)  # Orange cone on left side of right-shifted road
+        cv2.rectangle(curve_frame, (250, 225), (275, 255), (20, 105, 225), -1)  # Off-track orange blob outside left border
+        shifted_road = {
+            "left": [(320.0, 215.0), (260.0, 355.0)],
+            "right": [(560.0, 215.0), (620.0, 355.0)],
+        }
+        rb_dets = obs_det.detect(curve_frame, road_bounds=shifted_road)
+        self.assertEqual(len(rb_dets), 1, "Off-track blob left of road border must be rejected")
+        self.assertEqual(rb_dets[0].lateral_zone, "left")
+        self.assertGreater(
+            rb_dets[0].right_clearance_frac,
+            rb_dets[0].left_clearance_frac + 0.30,
+            "Cone on left side of right-shifted road must report wider right clearance (PASS RIGHT)",
+        )
+
+        # 6. Optional reproducible offline replay check if recorded live raw.mp4 is cached locally
         replay_raw = Path.home() / "AppData" / "Local" / "Temp" / "live_run_21" / "raw.mp4"
         if replay_raw.is_file():
             cap = cv2.VideoCapture(str(replay_raw))
@@ -807,6 +826,226 @@ class TestObstacleDetectionAndOvertaking(unittest.TestCase):
                         self.assertEqual(obs_det.detect(fr), [], f"Recorded live frame f={fi} must have 0 false obstacles")
             finally:
                 cap.release()
+
+    # ------------------------------------------------------------------
+    # O12: Live Overhead Drive FPV Perception (Overtake, AEB Stop, Reverse Bypass & Stale Degradation)
+    # ------------------------------------------------------------------
+    def test_o12_live_overhead_drive_fpv_aeb_overtake_reverse_and_stale_degradation(self) -> None:
+        from src.overhead_drive.service import OverheadDriveService
+        from src.referee.types import CarPose, OverheadWorldState, TrackGeometry
+
+        class _StubCar:
+            def __init__(self) -> None:
+                self.cmds: list[tuple[float, float]] = []
+
+            def drive(self, throttle_pct: float, steering_pct: float) -> None:
+                self.cmds.append((float(throttle_pct), float(steering_pct)))
+
+            def stop(self) -> None:
+                self.cmds.append((0.0, 50.0))
+
+            def clear_estop(self) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+        # Circular track centered at (320, 180) r=100; car at (320, 80) heading east (+x, CW)
+        angles = np.linspace(0.0, 2.0 * np.pi, 72, endpoint=False)
+        wps = [(float(320.0 + 100.0 * np.cos(a)), float(180.0 + 100.0 * np.sin(a))) for a in angles]
+        frame_counter = {"id": 1}
+
+        def _make_ws() -> OverheadWorldState:
+            frame_counter["id"] += 1
+            return OverheadWorldState(
+                frame_id=frame_counter["id"],
+                timestamp_s=time.perf_counter(),
+                source="usb:0",
+                cars={
+                    "Car A": CarPose(
+                        car_id="Car A",
+                        x=320.0,
+                        y=80.0,
+                        heading_rad=0.0,
+                        heading_valid=True,
+                        vx=25.0,
+                        vy=0.0,
+                        confidence=0.95,
+                        status="TRACKING",
+                        is_moving=True,
+                        off_track_pct=0.0,
+                        is_off_track=False,
+                        off_track_event=False,
+                    )
+                },
+                track=TrackGeometry(centerline_waypoints=wps),
+            )
+
+        stub_car = _StubCar()
+        svc = OverheadDriveService()
+        svc._world_state_provider = _make_ws
+        svc._car_hw_factory = lambda: stub_car
+        svc._auto_start_live_camera = lambda: "Mock Live Camera"  # type: ignore[method-assign]
+        svc.update_config({"fpv_stream_enabled": False, "record_fpv_video": False})
+
+        try:
+            ok, _ = svc.connect(mode="live")
+            self.assertTrue(ok)
+            ok_start, _ = svc.start_driving()
+            self.assertTrue(ok_start)
+
+            # 1. Missing/stale FPV frame -> degrades gracefully, keeps driving cleanly
+            time.sleep(0.15)
+            st_no_fpv = svc.get_status()
+            self.assertEqual(st_no_fpv["fsm_state"], "DRIVING")
+            self.assertEqual(st_no_fpv["aeb_state"], "CLEAR")
+            self.assertEqual(st_no_fpv["overtake_state"], "LANE_KEEP")
+            self.assertGreater(st_no_fpv["commanded_speed"], 0.0)
+
+            # 2. Inject fresh FPV frames with an orange cone on the RIGHT -> triggers SHIFT_OUT(left) + PiP overlay
+            cone_fpv = np.full((360, 640, 3), (185, 130, 200), dtype=np.uint8)
+            cv2.rectangle(cone_fpv, (370, 235), (410, 290), (20, 105, 225), -1)  # Bright orange cone on right
+            for _ in range(4):
+                svc._fpv_recorder.inject_frame(cone_fpv)
+                time.sleep(0.06)
+            st_ovt = svc.get_status()
+            self.assertIn(st_ovt["overtake_state"], ("SHIFT_OUT", "PASS_HOLD"))
+            self.assertEqual(st_ovt["overtake_side"], "left")
+            self.assertLess(svc._last_ovt_decision.overhead_lateral_offset_px, 0.0)
+            pip_seq, pip_jpg = svc.get_latest_fpv_pip_jpeg()
+            self.assertGreater(pip_seq, 0)
+            self.assertIsNotNone(pip_jpg)
+
+            # 3. Inject fresh Pedestrian detection -> AEB YIELD_STOP immediately preempts overtake & stops car
+            ped = DetectedObject(
+                kind="pedestrian",
+                label="person",
+                confidence=0.90,
+                bbox=(290, 150, 350, 275),
+                mask_bottom_xy=(320.0, 275.0),
+            )
+            svc._aeb_gate.cfg.entry_confirm_ticks = 1
+            for _ in range(3):
+                with svc._perception_worker._lock:
+                    svc._perception_worker._latest_dets = [ped]
+                    svc._perception_worker._latest_ts = time.perf_counter()
+                svc._fpv_recorder.inject_frame(cone_fpv)
+                time.sleep(0.05)
+            st_aeb = svc.get_status()
+            self.assertEqual(st_aeb["aeb_state"], "YIELD_STOP")
+            self.assertEqual(st_aeb["commanded_speed"], 0.0)
+            self.assertEqual(st_aeb["commanded_wheel"], 50.0)
+            self.assertEqual(st_aeb["overtake_state"], "LANE_KEEP")
+
+            # 4. Stop and shift to Reverse (R) -> cleanly bypasses AEB & Overtake
+            svc.reset()
+            svc.update_config({"gear": "R"})
+            time.sleep(0.08)
+            st_rev = svc.get_status()
+            self.assertEqual(st_rev["aeb_state"], "BYPASSED_R")
+            self.assertEqual(st_rev["overtake_state"], "BYPASSED_R")
+        finally:
+            svc.disconnect()
+
+        # 5. Two-cone gate center-pass vs too-narrow BLOCKED (4cm physical car + safety margins)
+        gate_planner = AdaptiveOvertakePlanner(OvertakeConfig(enabled=True, entry_confirm_ticks=1))
+        # Wide gate: left cone [0.06..0.20], right cone [0.80..0.94] -> center gap 0.60 >= 0.46 -> thread center!
+        wide_left = DetectedObject(
+            kind="obstacle", label="obstacle", confidence=0.8, bbox=(120, 230, 170, 290),
+            mask_bottom_xy=(145.0, 290.0), in_corridor=True, corridor_depth_norm=0.45,
+            left_clearance_frac=0.06, right_clearance_frac=0.80,
+        )
+        wide_right = DetectedObject(
+            kind="obstacle", label="obstacle", confidence=0.8, bbox=(470, 230, 520, 290),
+            mask_bottom_xy=(495.0, 290.0), in_corridor=True, corridor_depth_norm=0.45,
+            left_clearance_frac=0.80, right_clearance_frac=0.06,
+        )
+        d_gate = gate_planner.update([wide_left, wide_right], now_s=1.0, gear="D", is_new_frame=True)
+        self.assertEqual(d_gate.state, "LANE_KEEP")
+        self.assertEqual(d_gate.side_reason, "center_gap_clear")
+        self.assertEqual(d_gate.fpv_steer_bias, 0.0)
+        self.assertEqual(d_gate.overhead_lateral_offset_px, 0.0)
+        self.assertLess(d_gate.speed_cap_scale, 1.0)
+
+        # Verify FPV command path applies center_gap_clear slowdown (with 11.5% live floor) & ignores normal LANE_KEEP
+        from src.app import _apply_fpv_overtake_cmd
+        w_cg, s_cg, _ = _apply_fpv_overtake_cmd(52.0, 17.0, 60.0, d_gate, speed_cap=17.0, min_moving_floor=11.5)
+        self.assertEqual(w_cg, 52.0, "Centered gate must not inject lateral steering bias")
+        self.assertAlmostEqual(s_cg, 17.0 * 0.72, places=2, msg="center_gap_clear must slow down cleanly")
+
+        # Off-center passable internal gap [0.22..0.64] (width=0.42 >= 0.40, center=0.43) -> gentle proportional bias, NOT +-28% swerve
+        off_l = DetectedObject(
+            kind="obstacle", label="obstacle", confidence=0.8, bbox=(110, 230, 180, 290),
+            mask_bottom_xy=(145.0, 290.0), in_corridor=True, corridor_depth_norm=0.45,
+            left_clearance_frac=0.08, right_clearance_frac=0.78,
+        )
+        off_r = DetectedObject(
+            kind="obstacle", label="obstacle", confidence=0.8, bbox=(400, 230, 480, 290),
+            mask_bottom_xy=(440.0, 290.0), in_corridor=True, corridor_depth_norm=0.45,
+            left_clearance_frac=0.64, right_clearance_frac=0.14,
+        )
+        d_off_gate = gate_planner.update([off_l, off_r], now_s=1.02, gear="D", is_new_frame=True)
+        self.assertEqual(d_off_gate.state, "LANE_KEEP")
+        self.assertEqual(d_off_gate.side_reason, "center_gap_clear")
+        self.assertLess(d_off_gate.fpv_steer_bias, 0.0, "Off-center left internal gap must gently bias left")
+        self.assertGreaterEqual(d_off_gate.fpv_steer_bias, -16.0, "Internal gap bias must stay gently bounded (not -28%)")
+        w_og, s_og, _ = _apply_fpv_overtake_cmd(50.0, 17.0, 60.0, d_off_gate, speed_cap=17.0, min_moving_floor=11.5)
+        self.assertLess(w_og, 50.0)
+        self.assertGreaterEqual(w_og, 34.0)
+        self.assertAlmostEqual(s_og, 17.0 * 0.72, places=2)
+
+        # Side-by-side obstacles with narrow internal gap (< 0.40) + wide outer side -> selects outer side cleanly
+        sb_c = DetectedObject(
+            kind="obstacle", label="obstacle", confidence=0.8, bbox=(290, 230, 350, 290),
+            mask_bottom_xy=(320.0, 290.0), in_corridor=True, corridor_depth_norm=0.45,
+            left_clearance_frac=0.48, right_clearance_frac=0.38,
+        )
+        sb_r = DetectedObject(
+            kind="obstacle", label="obstacle", confidence=0.8, bbox=(450, 230, 510, 290),
+            mask_bottom_xy=(480.0, 290.0), in_corridor=True, corridor_depth_norm=0.45,
+            left_clearance_frac=0.82, right_clearance_frac=0.06,
+        )
+        d_outer = gate_planner.update([sb_c, sb_r], now_s=1.04, gear="D", is_new_frame=True)
+        self.assertEqual(d_outer.state, "SHIFT_OUT")
+        self.assertEqual(d_outer.pass_side, "left")
+        self.assertAlmostEqual(d_outer.fpv_steer_bias, -28.0, places=1)
+
+        # Early approach slowdown: depth >= 0.14 before SHIFT_OUT trigger -> speed_cap_scale < 1.0, never 0%
+        approach_planner = AdaptiveOvertakePlanner(OvertakeConfig(enabled=True, entry_confirm_ticks=2, trigger_depth_norm=0.30))
+        far_obs = DetectedObject(
+            kind="obstacle", label="obstacle", confidence=0.8, bbox=(350, 220, 385, 250),
+            mask_bottom_xy=(368.0, 250.0), in_corridor=True, corridor_depth_norm=0.18,
+            left_clearance_frac=0.60, right_clearance_frac=0.25,
+        )
+        d_app = approach_planner.update([far_obs], now_s=2.0, gear="D", is_new_frame=True)
+        self.assertEqual(d_app.state, "LANE_KEEP")
+        self.assertLess(d_app.speed_cap_scale, 1.0)
+        self.assertGreater(d_app.speed_cap_scale, 0.0)
+        w_ap, s_ap, _ = _apply_fpv_overtake_cmd(50.0, 16.0, 60.0, d_app, speed_cap=16.0, min_moving_floor=11.5)
+        self.assertEqual(w_ap, 50.0)
+        self.assertAlmostEqual(s_ap, 11.52, places=2)
+
+        d_clear = approach_planner.update([], now_s=2.05, gear="D", is_new_frame=True)
+        self.assertEqual(d_clear.state, "LANE_KEEP")
+        self.assertEqual(d_clear.speed_cap_scale, 1.0)
+        w_cl, s_cl, _ = _apply_fpv_overtake_cmd(52.0, 17.0, 60.0, d_clear, speed_cap=17.0, min_moving_floor=11.5)
+        self.assertEqual(w_cl, 52.0)
+        self.assertEqual(s_cl, 17.0, "Normal LANE_KEEP must keep full speed untouched")
+
+        # Too-narrow gate for 4cm car: left cone [0.10..0.38], right cone [0.66..0.92] -> gap 0.28 < 0.46 -> BLOCKED!
+        narrow_left = DetectedObject(
+            kind="obstacle", label="obstacle", confidence=0.8, bbox=(150, 230, 250, 290),
+            mask_bottom_xy=(200.0, 290.0), in_corridor=True, corridor_depth_norm=0.45,
+            left_clearance_frac=0.10, right_clearance_frac=0.62,
+        )
+        narrow_right = DetectedObject(
+            kind="obstacle", label="obstacle", confidence=0.8, bbox=(390, 230, 490, 290),
+            mask_bottom_xy=(440.0, 290.0), in_corridor=True, corridor_depth_norm=0.45,
+            left_clearance_frac=0.66, right_clearance_frac=0.08,
+        )
+        d_narrow = gate_planner.update([narrow_left, narrow_right], now_s=1.1, gear="D", is_new_frame=True)
+        self.assertEqual(d_narrow.state, "BLOCKED")
+        self.assertEqual(d_narrow.speed_cap_scale, 0.0)
 
 
 if __name__ == "__main__":

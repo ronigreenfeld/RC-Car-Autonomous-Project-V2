@@ -283,6 +283,8 @@ class OverheadDriveService:
         self._obs_det = HybridObstacleDetector(ObstacleDetectorConfig.for_overhead_sim())
         self._ovt_planner = AdaptiveOvertakePlanner(OvertakeConfig.for_overhead_sim(enabled=True))
         self._last_ovt_decision = OvertakeDecision(state="LANE_KEEP")
+        self._live_fpv_last_seq: int = -1
+        self._last_live_safety_sig: tuple[str, str] = ("CLEAR", "LANE_KEEP")
 
         self._run_started_wall_s: Optional[float] = None
         self._elapsed_s: float = 0.0
@@ -793,12 +795,31 @@ class OverheadDriveService:
                 if target_mode == "sim"
                 else AebConfig(enabled=bool(self._cfg.aeb_enabled), horizon_y=202.0)
             )
+            self._obs_det.cfg = (
+                ObstacleDetectorConfig.for_overhead_sim()
+                if target_mode == "sim"
+                else ObstacleDetectorConfig(horizon_y=202.0)
+            )
+            self._ovt_planner.cfg = (
+                OvertakeConfig.for_overhead_sim(enabled=bool(self._cfg.overtake_enabled))
+                if target_mode == "sim"
+                else OvertakeConfig(
+                    enabled=bool(self._cfg.overtake_enabled),
+                    overhead_offset_px=12.0,
+                    overhead_offset_rate_px_s=45.0,
+                )
+            )
             self._aeb_gate.reset()
+            self._ovt_planner.reset()
+            self._obs_det.reset()
             self._sim_aeb_dets = []
             self._sim_aeb_ts = 0.0
             self._sim_aeb_step = 0
+            self._live_fpv_last_seq = -1
+            self._last_live_safety_sig = ("CLEAR", "LANE_KEEP")
             self._last_aeb_decision = AebDecision(state="BYPASSED_R" if self._cfg.gear == "R" else "CLEAR")
-            if target_mode == "live" and self._cfg.aeb_enabled and self._perception_worker.available:
+            self._last_ovt_decision = OvertakeDecision(state="BYPASSED_R" if self._cfg.gear == "R" else "LANE_KEEP")
+            if target_mode == "live" and (self._cfg.aeb_enabled or self._cfg.overtake_enabled) and self._perception_worker.available:
                 self._perception_worker.start()
             self._ctrl_thread = threading.Thread(
                 target=self._control_loop,
@@ -1466,23 +1487,114 @@ class OverheadDriveService:
                     self._publish_sim_fpv_pip(fpv_vis)
                     target_dt = sim_dt
                 else:
-                    # Live mode: 50 Hz control tick consuming non-blocking OverheadWorldState
+                    # Live mode: 50 Hz control tick consuming non-blocking OverheadWorldState + Live FPV perception
                     ws = self._fetch_live_world_state()
                     if ws is not None:
                         if self._last_world_state is None or ws.frame_id != self._last_world_state.frame_id:
                             self._last_ws_recv_s = loop_t0
                         self._last_world_state = ws
 
-                    out = self._ctrl.step(ws, now_s=loop_t0)
+                    # Non-blocking Live FPV perception (AEB + Obstacle Overtake in D; auto-bypassed in R;
+                    # degrades gracefully if FPV stream is offline or stale > 0.5s).
+                    fpv_seq, fpv_fr, fpv_ts = self._fpv_recorder.get_latest_frame()
+                    fpv_fresh = (fpv_fr is not None) and ((loop_t0 - fpv_ts) <= 0.50)
+                    is_driving_live = self._ctrl.fsm_state == "DRIVING"
+
+                    if self._cfg.gear == "R":
+                        self._aeb_gate.reset()
+                        self._ovt_planner.reset()
+                        aeb_dec = AebDecision(state="BYPASSED_R", reason="Bypassed in Reverse (R)")
+                        ovt_dec = OvertakeDecision(state="BYPASSED_R", reason="Bypassed in Reverse (R)")
+                    elif not fpv_fresh:
+                        self._aeb_gate.reset()
+                        self._ovt_planner.reset()
+                        aeb_dec = AebDecision(state="CLEAR", reason="FPV unavailable")
+                        ovt_dec = OvertakeDecision(state="LANE_KEEP", reason="FPV unavailable")
+                    else:
+                        assert fpv_fr is not None
+                        is_new_fpv = fpv_seq != self._live_fpv_last_seq
+                        if is_new_fpv:
+                            self._live_fpv_last_seq = fpv_seq
+                            if (self._cfg.aeb_enabled or self._cfg.overtake_enabled) and self._perception_worker.available:
+                                if self._perception_worker._thread is None:
+                                    self._perception_worker.start()
+                                self._perception_worker.submit_frame(fpv_fr, timestamp_s=loop_t0)
+
+                        live_dets, live_dets_ts, _ = self._perception_worker.get_latest()
+                        if is_driving_live and self._cfg.aeb_enabled:
+                            aeb_dec = self._aeb_gate.update(
+                                live_dets,
+                                fpv_fr.shape[1],
+                                fpv_fr.shape[0],
+                                now_s=loop_t0,
+                                gear="D",
+                                result_ts_s=live_dets_ts,
+                            )
+                        else:
+                            self._aeb_gate.reset()
+                            aeb_dec = AebDecision(state="CLEAR", reason="Parked" if not is_driving_live else "AEB disabled")
+
+                        if is_driving_live and self._cfg.overtake_enabled and aeb_dec.state != "YIELD_STOP":
+                            if is_new_fpv:
+                                live_obs = self._obs_det.detect(
+                                    fpv_fr,
+                                    yolo_detections=live_dets,
+                                    now_s=loop_t0,
+                                )
+                                ovt_dec = self._ovt_planner.update(
+                                    live_obs,
+                                    now_s=loop_t0,
+                                    gear="D",
+                                    is_new_frame=True,
+                                )
+                            else:
+                                ovt_dec = self._ovt_planner.last_decision
+                        else:
+                            self._ovt_planner.reset()
+                            ovt_dec = OvertakeDecision(
+                                state="LANE_KEEP",
+                                reason=(
+                                    "Muted during AEB"
+                                    if aeb_dec.state == "YIELD_STOP"
+                                    else ("Overtake disabled" if not self._cfg.overtake_enabled else "Parked")
+                                ),
+                            )
+
+                        if is_new_fpv:
+                            fpv_vis = render_obstacle_overtake_overlay(fpv_fr, ovt_dec, aeb_state=aeb_dec.state)
+                            fpv_vis = render_pedestrian_overlay(fpv_vis, aeb_dec, self._aeb_gate.cfg)
+                            self._fpv_recorder.publish_overlay_pip(fpv_vis)
+
+                    self._last_aeb_decision = aeb_dec
+                    self._last_ovt_decision = ovt_dec
+
+                    lat_off = (
+                        ovt_dec.overhead_lateral_offset_px
+                        if (self._cfg.gear == "D" and aeb_dec.state != "YIELD_STOP")
+                        else 0.0
+                    )
+                    out = self._ctrl.step(ws, now_s=loop_t0, lateral_offset_px=lat_off)
+                    if out.fsm_state == "DRIVING":
+                        # Strict Priority: Pedestrian AEB > Obstacle Overtake > Pure Pursuit
+                        if aeb_dec.state == "YIELD_STOP":
+                            out.wheel_pct, out.speed_pct = 50.0, 0.0
+                        elif aeb_dec.state == "SLOWING":
+                            out.speed_pct = out.speed_pct * aeb_dec.speed_scale
+                        elif ovt_dec.state == "BLOCKED":
+                            out.wheel_pct, out.speed_pct = 50.0, 0.0
+                        elif ovt_dec.speed_cap_scale < 1.0:
+                            out.speed_pct = out.speed_pct * ovt_dec.speed_cap_scale
                     self._last_output = out
 
                     is_new_ws_frame = ws is not None and ws.frame_id != self._last_dispatched_frame_id
                     fsm_changed = out.fsm_state != self._last_dispatched_fsm
+                    safety_sig = (aeb_dec.state, ovt_dec.state)
+                    safety_changed = safety_sig != self._last_live_safety_sig
+                    self._last_live_safety_sig = safety_sig
 
                     if out.fsm_state == "DRIVING":
-                        # Dispatch UDP ONLY on new distinct vision frame (~22 Hz) or state transition
-                        # (matches Live Control; eliminates 90-140 Hz UDP flood to the RC car's Wi-Fi MCU).
-                        if is_new_ws_frame or fsm_changed:
+                        # Dispatch UDP on new distinct vision frame (~22 Hz), FSM transition, or AEB/Overtake transition
+                        if is_new_ws_frame or fsm_changed or safety_changed:
                             self._send_actuator(out.wheel_pct, out.speed_pct)
                             if ws is not None:
                                 self._last_dispatched_frame_id = ws.frame_id

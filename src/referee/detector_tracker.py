@@ -448,6 +448,15 @@ class OverheadCarTracker:
                         raw_area = float(np.count_nonzero(raw_fg_roi))
                         if raw_area < min_area or raw_area > max_raw_area:
                             continue
+                        # True local stroke-thickness check (before dilation) via Euclidean distance transform:
+                        # rejects thin 2-4px straight OR curved/diagonal misaligned track-border strips whose
+                        # bounding boxes are large, while real RC car blobs (half-thickness ~6.5-9px) survive.
+                        raw_u8 = np.zeros((bh + 2, bw + 2), dtype=np.uint8)
+                        raw_u8[1:-1, 1:-1] = raw_fg_roi.astype(np.uint8) * 255
+                        max_half_thick = float(cv2.distanceTransform(raw_u8, cv2.DIST_L2, 3).max())
+                        min_half_thick = max(3.5, 0.25 * float(min(self.cfg.car_length_px, self.cfg.car_width_px)))
+                        if max_half_thick < min_half_thick:
+                            continue
                         eval_mask = raw_fg_roi
                     else:
                         eval_mask = roi_lbl

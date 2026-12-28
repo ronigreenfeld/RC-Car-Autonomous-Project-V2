@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 import time
-from typing import Optional, Sequence
+from typing import Any, Optional, Sequence
 
 import cv2
 import numpy as np
@@ -93,6 +93,82 @@ def _bbox_overlaps_excl(cand: tuple[int, int, int, int], excl: tuple[int, int, i
     return (iou > 0.15) or (contain >= 0.45)
 
 
+def _interp_x_at_y(pts: Sequence[tuple[float, float]], fy: float) -> Optional[float]:
+    """Interpolate (or gently extrapolate near top/bottom) polyline x at image row fy."""
+    if not pts or len(pts) < 2:
+        return None
+    # Sort ascending by y
+    ordered = sorted(pts, key=lambda p: p[1])
+    y0, y1 = ordered[0][1], ordered[-1][1]
+    if fy < y0 - 24.0 or fy > y1 + 30.0:
+        return None
+    if fy <= y0:
+        # Gentle linear extrapolation from top two distinct points
+        p0, p1 = ordered[0], ordered[1]
+        dy = p1[1] - p0[1]
+        if abs(dy) < 1e-3:
+            return float(p0[0])
+        return float(p0[0] + (p1[0] - p0[0]) * ((fy - p0[1]) / dy))
+    if fy >= y1:
+        p0, p1 = ordered[-2], ordered[-1]
+        dy = p1[1] - p0[1]
+        if abs(dy) < 1e-3:
+            return float(p1[0])
+        return float(p1[0] + (p1[0] - p0[0]) * ((fy - p1[1]) / dy))
+    for i in range(len(ordered) - 1):
+        ya, yb = ordered[i][1], ordered[i + 1][1]
+        if ya <= fy <= yb:
+            dy = yb - ya
+            t = 0.0 if abs(dy) < 1e-3 else (fy - ya) / dy
+            return float(ordered[i][0] + t * (ordered[i + 1][0] - ordered[i][0]))
+    return None
+
+
+def extract_fpv_road_bounds(
+    vision_controller: Any,
+    frame_w: int,
+    frame_h: int,
+) -> Optional[dict[str, list[tuple[float, float]]]]:
+    """Read-only extraction of projected FPV left/right road border polylines from VisionCore.
+
+    Uses VisionCore's already-computed BEV road geometry (`_last_overlay_ctx`) without modifying
+    `src/vision_core.py`. Returns `{"left": [(x, y), ...], "right": [(x, y), ...]}` in FPV pixels,
+    or `None` when track is lost or unavailable.
+    """
+    ctx = getattr(vision_controller, "_last_overlay_ctx", None)
+    proj_fn = getattr(vision_controller, "_project_bev_to_orig", None)
+    if not isinstance(ctx, dict) or proj_fn is None or bool(ctx.get("track_lost", False)):
+        return None
+
+    left_bev = ctx.get("left_edge_bev")
+    right_bev = ctx.get("right_edge_bev")
+    poly = ctx.get("poly_coeffs")
+
+    if (not left_bev or not right_bev) and poly is not None:
+        hw = float(getattr(vision_controller, "_lane_half_width_ema", 68.0))
+        cfg_vc = getattr(vision_controller, "cfg", None)
+        bev_h = int(getattr(cfg_vc, "bev_height", 251))
+        ys = np.linspace(18.0, float(bev_h - 10), 14)
+        cxs = np.polyval(poly, ys)
+        if not left_bev:
+            left_bev = [(float(cx - hw), float(y)) for cx, y in zip(cxs, ys)]
+        if not right_bev:
+            right_bev = [(float(cx + hw), float(y)) for cx, y in zip(cxs, ys)]
+
+    if not left_bev or not right_bev:
+        return None
+
+    try:
+        left_fpv = [(float(p[0]), float(p[1])) for p in proj_fn(left_bev, frame_w, frame_h)]
+        right_fpv = [(float(p[0]), float(p[1])) for p in proj_fn(right_bev, frame_w, frame_h)]
+    except Exception:
+        return None
+
+    if len(left_fpv) < 2 or len(right_fpv) < 2:
+        return None
+    return {"left": left_fpv, "right": right_fpv}
+
+
 class HybridObstacleDetector:
     """CPU-only 2-layer hybrid obstacle detector returning dual-side clearance metrics."""
 
@@ -169,6 +245,7 @@ class HybridObstacleDetector:
         feet_xy: tuple[float, float],
         frame_w: int,
         frame_h: int,
+        road_bounds: Optional[dict[str, list[tuple[float, float]]]] = None,
     ) -> tuple[bool, float, LateralZone, float, float]:
         cfg = self.cfg
         fx, fy = float(feet_xy[0]), float(feet_xy[1])
@@ -178,10 +255,23 @@ class HybridObstacleDetector:
             return False, depth_norm, "unknown", 0.0, 0.0
 
         x_l, x_r = _corridor_x_bounds(fy, frame_w, frame_h, cfg)
-        corr_w = max(8.0, x_r - x_l)
         in_corr = (x_l <= fx <= x_r)
-        left_cl = float(np.clip((float(bbox[0]) - x_l) / corr_w, 0.0, 1.0))
-        right_cl = float(np.clip((x_r - float(bbox[2])) / corr_w, 0.0, 1.0))
+
+        # Anchor lateral clearance to the real detected road borders when available
+        # so off-track floor outside a curve border is NEVER counted as passing space.
+        ref_l, ref_r = x_l, x_r
+        if road_bounds is not None:
+            rx_l = _interp_x_at_y(road_bounds.get("left", ()), fy)
+            rx_r = _interp_x_at_y(road_bounds.get("right", ()), fy)
+            if rx_l is not None and rx_r is not None and (rx_r - rx_l) >= 32.0:
+                ref_l, ref_r = rx_l, rx_r
+                # Require obstacle ground-contact to actually sit inside the detected road lane
+                if fx < (rx_l - 8.0) or fx > (rx_r + 8.0):
+                    in_corr = False
+
+        corr_w = max(8.0, ref_r - ref_l)
+        left_cl = float(np.clip((float(bbox[0]) - ref_l) / corr_w, 0.0, 1.0))
+        right_cl = float(np.clip((ref_r - float(bbox[2])) / corr_w, 0.0, 1.0))
 
         if right_cl + 0.08 < left_cl:
             zone: LateralZone = "right"
@@ -197,6 +287,7 @@ class HybridObstacleDetector:
         yolo_detections: Sequence[DetectedObject] = (),
         exclude_detections: Sequence[DetectedObject] = (),
         now_s: Optional[float] = None,
+        road_bounds: Optional[dict[str, list[tuple[float, float]]]] = None,
     ) -> list[DetectedObject]:
         """Run 2-layer hybrid obstacle detection strictly from pixels + optional YOLO/exclusion output."""
         if frame_bgr is None or frame_bgr.size == 0:
@@ -267,7 +358,9 @@ class HybridObstacleDetector:
                 continue
             if (yd.bbox[0] <= 2 or yd.bbox[2] >= frame_w - 2) and yd.mask_bottom_xy[1] <= cfg.horizon_y + 40.0:
                 continue
-            in_c, depth, zone, l_cl, r_cl = self._annotate_clearance(yd.bbox, yd.mask_bottom_xy, frame_w, frame_h)
+            in_c, depth, zone, l_cl, r_cl = self._annotate_clearance(
+                yd.bbox, yd.mask_bottom_xy, frame_w, frame_h, road_bounds=road_bounds
+            )
             if not in_c or depth < 0.14:
                 continue
             merged.append(
@@ -365,7 +458,9 @@ class HybridObstacleDetector:
                 bot_xs = pts_flat[pts_flat[:, 1] >= max_ry - 2, 0]
                 feet_xy = (float(x0) + float(np.mean(bot_xs)), float(y0 + max_ry))
 
-                in_c, depth, zone, l_cl, r_cl = self._annotate_clearance(bbox, feet_xy, frame_w, frame_h)
+                in_c, depth, zone, l_cl, r_cl = self._annotate_clearance(
+                    bbox, feet_xy, frame_w, frame_h, road_bounds=road_bounds
+                )
                 if not in_c:
                     continue
                 # Reject off-road floor wedges sliced by the bottom/outer trapezoid corner on sharp curves

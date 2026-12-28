@@ -496,6 +496,34 @@ class _ActiveCarGuard:
                     _active_car = None
 
 
+def _apply_fpv_overtake_cmd(
+    cmd_wheel: float,
+    cmd_speed: float,
+    algo_speed: float,
+    ovt_dec: object,
+    speed_cap: float,
+    min_moving_floor: float = 0.0,
+) -> tuple[float, float, float]:
+    """Apply AdaptiveOvertakePlanner decision (including center_gap_clear slowdown) to FPV command."""
+    state = getattr(ovt_dec, "state", "LANE_KEEP")
+    if state == "BLOCKED":
+        return 50.0, 0.0, 0.0
+    scale = float(getattr(ovt_dec, "speed_cap_scale", 1.0))
+    if state in ("SHIFT_OUT", "PASS_HOLD", "RETURN_CENTER"):
+        bias = float(getattr(ovt_dec, "fpv_steer_bias", 0.0))
+        if state == "PASS_HOLD" and ((bias < 0.0 and cmd_wheel >= 75.0) or (bias > 0.0 and cmd_wheel <= 25.0)):
+            bias = 0.0
+        cmd_wheel = float(np.clip(cmd_wheel + bias, 10.0, 90.0))
+        cmd_speed = min(cmd_speed, max(min_moving_floor, speed_cap * scale))
+    elif scale < 1.0:
+        # LANE_KEEP with center_gap_clear (optional gentle proportional bias) or early approach slowdown
+        bias = float(getattr(ovt_dec, "fpv_steer_bias", 0.0))
+        if bias != 0.0:
+            cmd_wheel = float(np.clip(cmd_wheel + bias, 10.0, 90.0))
+        cmd_speed = min(cmd_speed, max(min_moving_floor, speed_cap * scale))
+    return cmd_wheel, cmd_speed, algo_speed
+
+
 def _run_live_car_loop(
     mode: str,
     controller: LaneController,
@@ -550,6 +578,7 @@ def _run_live_car_loop(
                 ObstacleDetectorConfig,
                 PedestrianAebGate,
                 PerceptionWorker,
+                extract_fpv_road_bounds,
                 render_pedestrian_overlay,
             )
             from src.planning import (
@@ -701,22 +730,28 @@ def _run_live_car_loop(
                     _l_leads = _live_lead_det.detect(raw_frame, yolo_detections=_l_dets, now_s=now) if _live_acc_on_now else []
                     _l_acc_dec = _live_acc_planner.update(_l_leads, now_s=now, gear="D", is_new_frame=True)
                     _l_lead_excl = _live_lead_det.get_obstacle_exclusions(now_s=now) if _live_acc_on_now else []
-                    # Mute/reset overtaking during Pedestrian YIELD_STOP OR whenever any lead vehicle is detected
-                    if _l_aeb_dec.state == "YIELD_STOP" or (_live_acc_on_now and (bool(_l_leads) or bool(_l_lead_excl) or _l_acc_dec.state in ("FOLLOW", "STOP_AND_GO"))):
+                    # Mute/reset overtaking during Pedestrian YIELD_STOP, track_lost, OR whenever any lead vehicle is detected
+                    if res.track_lost or _l_aeb_dec.state == "YIELD_STOP" or (_live_acc_on_now and (bool(_l_leads) or bool(_l_lead_excl) or _l_acc_dec.state in ("FOLLOW", "STOP_AND_GO"))):
                         _live_ovt_planner.reset()
                         _l_obs = []
                     else:
+                        _l_road_bounds = extract_fpv_road_bounds(controller, raw_frame.shape[1], raw_frame.shape[0])
                         _l_obs = (
-                            _live_obs_det.detect(raw_frame, yolo_detections=_l_dets, exclude_detections=_l_lead_excl, now_s=now)
+                            _live_obs_det.detect(
+                                raw_frame,
+                                yolo_detections=_l_dets,
+                                exclude_detections=_l_lead_excl,
+                                now_s=now,
+                                road_bounds=_l_road_bounds,
+                            )
                             if _live_ovt_planner.cfg.enabled
                             else []
                         )
                     _l_ovt_dec = _live_ovt_planner.update(_l_obs, now_s=now, gear="D", is_new_frame=True)
-                    if _l_ovt_dec.state == "BLOCKED":
-                        cmd_speed, cmd_wheel, algo_speed = 0.0, 50.0, 0.0
-                    elif _l_ovt_dec.state in ("SHIFT_OUT", "PASS_HOLD", "RETURN_CENTER"):
-                        cmd_wheel = float(np.clip(cmd_wheel + _l_ovt_dec.fpv_steer_bias, 10.0, 90.0))
-                        cmd_speed = min(cmd_speed, speed_cap * _l_ovt_dec.speed_cap_scale)
+                    _live_ovt_floor = min(cmd_speed, 11.5)
+                    cmd_wheel, cmd_speed, algo_speed = _apply_fpv_overtake_cmd(
+                        cmd_wheel, cmd_speed, algo_speed, _l_ovt_dec, speed_cap, min_moving_floor=_live_ovt_floor
+                    )
                     # [V2 HOOK] External Lead-Vehicle ACC (modulates speed only; strictly before AEB)
                     # Enforce a live moving floor during FOLLOW so physical motors never stall; only STOP_AND_GO outputs 0%.
                     if _l_acc_dec.state == "STOP_AND_GO":
@@ -937,6 +972,7 @@ def run_simulation_loop() -> None:
                 ObstacleDetectorConfig,
                 PedestrianAebGate,
                 PerceptionWorker,
+                extract_fpv_road_bounds,
                 render_pedestrian_overlay,
             )
             from src.planning import (
@@ -1061,22 +1097,27 @@ def run_simulation_loop() -> None:
                     _sim_leads = _lead_det.detect(fpv, yolo_detections=_sim_dets, now_s=sim_time_s) if acc_enabled_sim else []
                     _acc_dec = _acc_planner.update(_sim_leads, now_s=sim_time_s, gear="D", is_new_frame=True)
                     _sim_lead_excl = _lead_det.get_obstacle_exclusions(now_s=sim_time_s) if acc_enabled_sim else []
-                    # Mute/reset overtaking during Pedestrian YIELD_STOP OR whenever any lead vehicle is detected
-                    if _aeb_dec.state == "YIELD_STOP" or (acc_enabled_sim and (bool(_sim_leads) or bool(_sim_lead_excl) or _acc_dec.state in ("FOLLOW", "STOP_AND_GO"))):
+                    # Mute/reset overtaking during Pedestrian YIELD_STOP, track_lost, OR whenever any lead vehicle is detected
+                    if res.track_lost or _aeb_dec.state == "YIELD_STOP" or (acc_enabled_sim and (bool(_sim_leads) or bool(_sim_lead_excl) or _acc_dec.state in ("FOLLOW", "STOP_AND_GO"))):
                         _ovt_planner.reset()
                         _sim_obs = []
                     else:
+                        _s_road_bounds = extract_fpv_road_bounds(controller, fpv.shape[1], fpv.shape[0])
                         _sim_obs = (
-                            _obs_det.detect(fpv, yolo_detections=_sim_dets, exclude_detections=_sim_lead_excl, now_s=sim_time_s)
+                            _obs_det.detect(
+                                fpv,
+                                yolo_detections=_sim_dets,
+                                exclude_detections=_sim_lead_excl,
+                                now_s=sim_time_s,
+                                road_bounds=_s_road_bounds,
+                            )
                             if ovt_enabled_sim
                             else []
                         )
                     _ovt_dec = _ovt_planner.update(_sim_obs, now_s=sim_time_s, gear="D", is_new_frame=True)
-                    if _ovt_dec.state == "BLOCKED":
-                        cmd_speed, cmd_wheel, algo_spd = 0.0, 50.0, 0.0
-                    elif _ovt_dec.state in ("SHIFT_OUT", "PASS_HOLD", "RETURN_CENTER"):
-                        cmd_wheel = float(np.clip(cmd_wheel + _ovt_dec.fpv_steer_bias, 10.0, 90.0))
-                        cmd_speed = min(cmd_speed, speed_cap_sim * _ovt_dec.speed_cap_scale)
+                    cmd_wheel, cmd_speed, algo_spd = _apply_fpv_overtake_cmd(
+                        cmd_wheel, cmd_speed, algo_spd, _ovt_dec, speed_cap_sim
+                    )
                     # [V2 HOOK] External Lead-Vehicle ACC (modulates speed only; strictly before AEB)
                     if _acc_dec.state == "STOP_AND_GO":
                         cmd_speed, algo_spd = 0.0, 0.0

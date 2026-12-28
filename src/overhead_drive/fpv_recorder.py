@@ -98,6 +98,9 @@ class PassiveFpvRecorder:
         self._pip_jpeg: Optional[bytes] = None
         self._pip_seq: int = 0
         self._last_pip_ts: float = 0.0
+        self._latest_frame: Optional[np.ndarray] = None
+        self._latest_frame_seq: int = 0
+        self._latest_frame_ts: float = 0.0
         self._preview_only: bool = False
 
     @property
@@ -134,9 +137,28 @@ class PassiveFpvRecorder:
         with self._lock:
             return self._pip_seq, self._pip_jpeg
 
-    def _update_pip_unlocked(self, frame: np.ndarray) -> None:
+    def get_latest_frame(self) -> tuple[int, Optional[np.ndarray], float]:
+        """Non-blocking snapshot of the latest raw FPV BGR frame, sequence ID, and perf_counter timestamp."""
+        with self._lock:
+            return self._latest_frame_seq, self._latest_frame, self._latest_frame_ts
+
+    def inject_frame(self, frame: np.ndarray, ts_s: Optional[float] = None) -> None:
+        """Store a raw FPV frame directly (used for deterministic testing or external frame sources)."""
+        now = time.perf_counter() if ts_s is None else float(ts_s)
+        with self._lock:
+            self._latest_frame = frame
+            self._latest_frame_seq += 1
+            self._latest_frame_ts = now
+            self._update_pip_unlocked(frame)
+
+    def publish_overlay_pip(self, frame: np.ndarray, force: bool = False) -> None:
+        """Publish an annotated FPV frame (e.g., AEB/Overtake overlay) to the live PiP JPEG stream."""
+        with self._lock:
+            self._update_pip_unlocked(frame, force=force)
+
+    def _update_pip_unlocked(self, frame: np.ndarray, force: bool = False) -> None:
         now = time.perf_counter()
-        if (now - self._last_pip_ts) < 0.095:  # ~10 FPS PiP cap
+        if not force and (now - self._last_pip_ts) < 0.095:  # ~10 FPS PiP cap
             return
         self._last_pip_ts = now
         small = cv2.resize(frame, (PIP_W, PIP_H), interpolation=cv2.INTER_AREA)
@@ -285,6 +307,12 @@ class PassiveFpvRecorder:
                             self._status_note = "FPV stream unavailable (no frames)"
                     break
 
+                now_f = time.perf_counter()
+                with self._lock:
+                    self._latest_frame = frame
+                    self._latest_frame_seq += 1
+                    self._latest_frame_ts = now_f
+
                 if out_path is not None:
                     now_w = time.perf_counter()
                     if min_write_dt > 0.0 and (now_w - last_write_ts) < min_write_dt:
@@ -361,6 +389,8 @@ class PassiveFpvRecorder:
             self._thread = None
             self._recording = False
             self._active = False
+            self._latest_frame = None
+            self._latest_frame_ts = 0.0
             path = self._output_path
             frames = self._frames_written
             if frames > 0 and path is not None and path.exists():

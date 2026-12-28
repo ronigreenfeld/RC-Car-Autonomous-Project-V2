@@ -26,6 +26,10 @@ class OvertakeConfig:
     entry_confirm_ticks: int = 2  # Require >=2 distinct ticks to prevent phantom swerves on clean tracks
     trigger_depth_norm: float = 0.08  # Start shifting slightly earlier before cone reaches bumper (0.60 in OverheadSim)
     min_pass_clearance_frac: float = 0.34  # Minimum free corridor fraction on chosen passing side
+    approach_slowdown_depth_norm: float = 0.14  # Early approach slowdown before SHIFT_OUT (bleeds inertia without 0% pulse)
+    internal_gap_min_width_frac: float = 0.40  # Min internal gap between 2 obstacles (~6cm on 15cm lane for 4cm car + margin)
+    internal_gap_max_bias_pct: float = 16.0  # Gentle proportional steering cap when threading an off-center internal gap
+    internal_gap_bias_gain: float = 70.0  # Proportional wheel_pct gain on (gap_center - 0.50)
     side_tie_margin: float = 0.06  # Prefer LEFT when left/right clearance are nearly equal
     fpv_steer_bias_pct: float = 28.0  # Bounded wheel_pct delta during SHIFT_OUT
     fpv_hold_bias_frac: float = 0.45  # Softer hold fraction during PASS_HOLD to avoid outer-wall exit drift
@@ -97,6 +101,7 @@ class AdaptiveOvertakePlanner:
         self._blocked_clear_since_s: Optional[float] = None
         self._last_update_s: Optional[float] = None
         self._cur_offset_px: float = 0.0
+        self._internal_gap_center: float = 0.5
         self._last_decision = OvertakeDecision()
 
     @property
@@ -119,6 +124,7 @@ class AdaptiveOvertakePlanner:
         self._blocked_clear_since_s = None
         self._last_update_s = None
         self._cur_offset_px = 0.0
+        self._internal_gap_center = 0.5
         self._last_decision = OvertakeDecision()
 
     def _active_threat_slice(self, threats: Sequence[DetectedObject]) -> list[DetectedObject]:
@@ -178,9 +184,30 @@ class AdaptiveOvertakePlanner:
         return best_left, best_right, free_gaps
 
     def _choose_pass_side(self, active_threats: Sequence[DetectedObject]) -> tuple[PassSide, bool, str]:
-        """Select widest safe passing side across all obstacles in the active longitudinal slice."""
+        """Select widest safe passing side across all obstacles in the active longitudinal slice.
+
+        Returns `(pass_side, is_blocked, reason)`. Prioritizes a passable internal gap (`>= 0.40`
+        between two obstacles) so the car threads cleanly between cones with gentle proportional
+        steering instead of veering toward an outer track border.
+        """
         min_cl = float(self.cfg.min_pass_clearance_frac)
-        l_cl, r_cl, _ = self._analyze_corridor_gaps(active_threats)
+        l_cl, r_cl, free_gaps = self._analyze_corridor_gaps(active_threats)
+
+        # Prioritize widest passable internal gap strictly between two obstacles (g0 > 0 and g1 < 1)
+        min_ig_w = float(self.cfg.internal_gap_min_width_frac)
+        best_ig: Optional[tuple[float, float]] = None
+        best_ig_w = 0.0
+        for g0, g1 in free_gaps:
+            if g0 > 0.0 and g1 < 1.0:
+                gw = g1 - g0
+                if gw >= min_ig_w and gw > best_ig_w:
+                    best_ig = (g0, g1)
+                    best_ig_w = gw
+        if best_ig is not None:
+            self._internal_gap_center = 0.5 * (best_ig[0] + best_ig[1])
+            return None, False, "center_gap_clear"
+
+        self._internal_gap_center = 0.5
         left_ok = l_cl >= min_cl
         right_ok = r_cl >= min_cl
         if not left_ok and not right_ok:
@@ -244,7 +271,11 @@ class AdaptiveOvertakePlanner:
         dt = 0.04 if self._last_update_s is None else max(0.005, min(0.25, float(now_s) - self._last_update_s))
         self._last_update_s = float(now_s)
 
-        # Find closest threatening obstacle inside trigger depth
+        # Find closest threatening obstacle inside trigger depth (+ early approach slowdown check)
+        has_approach_obs = any(
+            d.in_corridor and float(d.corridor_depth_norm) >= float(self.cfg.approach_slowdown_depth_norm)
+            for d in obs_list
+        )
         threats = [
             d for d in obs_list
             if d.in_corridor and float(d.corridor_depth_norm) >= float(self.cfg.trigger_depth_norm)
@@ -274,6 +305,10 @@ class AdaptiveOvertakePlanner:
                     self._pass_side = None
                     self._state_enter_s = float(now_s)
                     self._blocked_clear_since_s = None
+                elif side is None:
+                    # Safe center gate between 2 obstacles -> hold LANE_KEEP with zero lateral bias
+                    self._state = "LANE_KEEP"
+                    self._pass_side = None
                 else:
                     self._state = "SHIFT_OUT"
                     self._pass_side = side
@@ -287,6 +322,10 @@ class AdaptiveOvertakePlanner:
                     self._state = "SHIFT_OUT"
                     self._pass_side = side
                     self._state_enter_s = float(now_s)
+                    self._blocked_clear_since_s = None
+                elif not still_blocked and side is None:
+                    self._state = "LANE_KEEP"
+                    self._pass_side = None
                     self._blocked_clear_since_s = None
                 else:
                     self._blocked_clear_since_s = None
@@ -370,6 +409,10 @@ class AdaptiveOvertakePlanner:
                     self._pass_side = None
                     self._state_enter_s = float(now_s)
                     self._blocked_clear_since_s = None
+                elif side is None:
+                    # Safe center gate between 2 obstacles -> hold LANE_KEEP with zero lateral bias
+                    self._state = "LANE_KEEP"
+                    self._pass_side = None
                 else:
                     self._state = "SHIFT_OUT"
                     self._pass_side = side
@@ -405,10 +448,28 @@ class AdaptiveOvertakePlanner:
             oh_off = self._ramp_offset(0.0, dt)
             reason = "RETURNING TO CENTER"
         else:
-            fpv_bias = 0.0
-            spd_scale = 1.0
-            oh_off = self._ramp_offset(0.0, dt)
-            reason = "Lane clear"
+            if self._side_reason == "center_gap_clear":
+                err = self._internal_gap_center - 0.5
+                if abs(err) <= 0.04:
+                    fpv_bias = 0.0
+                    oh_off = self._ramp_offset(0.0, dt)
+                else:
+                    max_b = float(self.cfg.internal_gap_max_bias_pct)
+                    fpv_bias = float(np.clip(err * float(self.cfg.internal_gap_bias_gain), -max_b, max_b))
+                    max_oh = float(self.cfg.overhead_offset_px)
+                    oh_off = self._ramp_offset(float(np.clip(err * 2.0 * max_oh, -max_oh, max_oh)), dt)
+                spd_scale = float(self.cfg.pass_speed_scale)
+                reason = "CENTER GAP CLEAR — PASSING BETWEEN"
+            elif has_approach_obs:
+                fpv_bias = 0.0
+                oh_off = self._ramp_offset(0.0, dt)
+                spd_scale = float(self.cfg.pass_speed_scale)
+                reason = "APPROACHING OBSTACLE — SLOWING"
+            else:
+                fpv_bias = 0.0
+                oh_off = self._ramp_offset(0.0, dt)
+                spd_scale = 1.0
+                reason = "Lane clear"
 
         dec = OvertakeDecision(
             state=self._state,

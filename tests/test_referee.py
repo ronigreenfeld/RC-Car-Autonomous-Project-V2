@@ -1300,6 +1300,42 @@ class TestOverheadSmartReferee(unittest.TestCase):
         self.assertIsNotNone(tel["Car A"].personal_line)
         self.assertIsNotNone(tel["Car B"].personal_line)
 
+    # ------------------------------------------------------------------
+    # R26: Solo FG-Only True Stroke-Thickness Filter (Curved 3px Border Strip vs Real Car)
+    # ------------------------------------------------------------------
+    def test_r26_solo_fg_thickness_filter_rejects_curved_border_strip_keeps_car(self) -> None:
+        cfg = RefereeConfig(
+            participant_mode="solo",
+            fg_only_single_car=True,
+            car_length_px=34,
+            car_width_px=18,
+            fg_delta_e_thresh=18.0,
+        )
+        tracker = OverheadCarTracker(cfg)
+        bg = np.full((360, 640, 3), 235, dtype=np.uint8)  # Bright white mat
+        track_mask = np.zeros((360, 640), dtype=np.uint8)
+        cv2.rectangle(track_mask, (80, 60), (560, 300), 255, -1)
+        tracker.set_background(bg)
+        tracker.set_track_mask(track_mask)
+
+        # 1. Curved/diagonal 3px high-contrast black border misalignment strip (large bbox ~90x55, area > min_area)
+        strip_frame = bg.copy()
+        pts = np.array([[180, 120], [215, 130], [245, 150], [265, 175]], dtype=np.int32)
+        cv2.polylines(strip_frame, [pts], isClosed=False, color=(15, 15, 15), thickness=3)
+        dets_strip = tracker.process_frame(strip_frame, dt=0.05)
+        self.assertFalse(
+            dets_strip["Car A"].detected,
+            "Thin 3px curved high-contrast border shift strip must be rejected by stroke-thickness filter",
+        )
+
+        # 2. Real RC car-sized blob (34x18) on the same mat must be detected accurately
+        car_frame = bg.copy()
+        cv2.rectangle(car_frame, (300, 170), (334, 188), (25, 40, 210), -1)
+        dets_car = tracker.process_frame(car_frame, dt=0.05)
+        self.assertTrue(dets_car["Car A"].detected, "Real 34x18 car blob must survive stroke-thickness filter")
+        self.assertAlmostEqual(dets_car["Car A"].x, 317.0, delta=4.0)
+        self.assertAlmostEqual(dets_car["Car A"].y, 179.0, delta=4.0)
+
 
 if __name__ == "__main__":
     unittest.main()

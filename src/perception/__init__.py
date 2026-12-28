@@ -6,7 +6,7 @@ from src.perception.lead_vehicle_detector import (
     LeadVehicleDetectorConfig,
     LeadVehicleDetectorProtocol,
 )
-from src.perception.obstacle_detector import HybridObstacleDetector, ObstacleDetectorConfig
+from src.perception.obstacle_detector import HybridObstacleDetector, ObstacleDetectorConfig, extract_fpv_road_bounds
 from src.perception.types import (
     AebConfig,
     AebDecision,
@@ -38,5 +38,6 @@ __all__ = [
     "YoloSegOnnxDetector",
     "corridor_polygon",
     "evaluate_feet_in_corridor",
+    "extract_fpv_road_bounds",
     "render_pedestrian_overlay",
 ]

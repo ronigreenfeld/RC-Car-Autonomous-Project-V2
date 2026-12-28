@@ -164,7 +164,7 @@ _last_dispatched_manual: tuple[float, float] = (0.0, 50.0)
 _state: dict = {
     "running": False,
     "paused": False,
-    "mode": "simulator",
+    "mode": "live:auto",
     "wheel": 50.0,
     "speed": 0.0,
     "algo_speed": 0.0,

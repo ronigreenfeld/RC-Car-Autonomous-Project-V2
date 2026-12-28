@@ -3,8 +3,8 @@
    100% live FastAPI /api/* & /ws/manual wiring (zero mock telemetry)
    ===================================================================== */
 
-let activeMode = 'simulator:pink_realistic';
-let activeCategory = 'sim';
+let activeMode = 'live:auto';
+let activeCategory = 'drive';
 let lastLiveMode = 'live:auto';
 let lastSimMode = 'simulator:pink_realistic';
 let lastVideoMode = '';

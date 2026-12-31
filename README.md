@@ -56,7 +56,7 @@ Single Frenet `(s, d)` scenario engine driving **both** `SIM · FPV ONLY` (wrapp
 | Pit-Wall Dark Theme (`src/static/styles.css`) | **Inherited (V1)** | Unmodified (`0` diff); extended cleanly by `src/static/v2_tabs.css` across 3 unified tabs. |
 | **Smart Referee (`src/referee/*`)** | **New in V2** | Multiprocessing overhead officiating for Solo & Head-to-Head races, 4-step ArUco calibration, Solo FG-Only distance-transform tracking, lap/sector timing, foul detection, and ZIP exports. |
 | **Overhead Drive `D`/`R` (`src/overhead_drive/*`)** | **New in V2** | Closed-loop overhead Pure Pursuit in Drive (`D`) and Reverse (`R`), mechanical gear shifter, 20 ms watchdog, passive FPV PiP + live FPV AEB/Overtake integration. |
-| **Unified Scenario Simulator (`src/sim_scenarios/*`)** | **New in V2** | 6 deterministic presets (`clean`, `pedestrian_crossing`, `static_obstacles`, `lead_vehicle`, `parking_bay`, `mixed_traffic`) with real Playmobil/cone/car RGBA sprites. |
+| **Unified Scenario Simulator (`src/sim_scenarios/*`)** | **New in V2** | 6 deterministic presets (`clean`, `pedestrian_crossing`, `static_obstacles`, `lead_vehicle`, static `parking_bay` geometry marker, `mixed_traffic`) with real Playmobil/cone/car RGBA sprites. |
 | **Perception (`src/perception/*`)** | **New in V2** | Async ONNX `yolo11n-seg-480.onnx` worker, `PedestrianAebGate`, `HybridObstacleDetector`, and `LeadVehicleDetector`. |
 | **Planning (`src/planning/*`)** | **New in V2** | `AdaptiveOvertakePlanner` (1D free-space gap analysis + road-anchored clearance) and `AccPlanner` (continuous PI gap control + stop-and-go). |
 

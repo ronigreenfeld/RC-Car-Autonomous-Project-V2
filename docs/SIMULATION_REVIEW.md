@@ -35,7 +35,7 @@ V2 unifies scenario simulation across both camera modalities without duplicating
 | `pedestrian_crossing` | Proximity-triggered adult & child Playmobil pedestrians crossing the lane. | `FPV Drive`, `Overhead Drive` (`D`) |
 | `static_obstacles` | Alternating right & left orange cones / blocks for dual-side overtake verification. | `FPV Drive`, `Overhead Drive` (`D`) |
 | `lead_vehicle` | Dynamic lead RC car with periodic slowdown and stop-and-go phases. | `FPV Drive` |
-| `parking_bay` | Marked roadside stall for containment & heading alignment checks. | `Overhead Drive` (`D` & `R`) |
+| `parking_bay` | Static marked roadside stall for simulator geometry & heading-alignment visualization (no autonomous parking controller). | `Overhead Drive` (`D` & `R`) |
 | `mixed_traffic` | Combined pedestrians + static obstacles stress test. | `FPV Drive`, `Overhead Drive` (`D`) |
 
 ---

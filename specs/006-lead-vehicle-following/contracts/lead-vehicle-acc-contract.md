@@ -3,6 +3,8 @@
 **Feature**: `specs/006-lead-vehicle-following/spec.md`  
 **Date**: 2026-12-27
 
+> **Post-Implementation Scope Update (2026-12-28):** `Lead ACC` (`chkFpvAcc`, `fpvAccPill`, and the `lead_vehicle` scenario) was finalized exclusively for **`FPV Drive`** (`SIM · FPV ONLY` and Live FPV). All `Overhead Drive` ACC fields (`OverheadDriveConfig.acc_enabled`, `acc_state`, `acc_gap_depth`, `odChkAcc`, `odAccPill`, and `ACC: BYPASSED (R)`) were intentionally removed from the codebase (`492fd89`); Overhead rows in Sections 2–3 below are retained for historical design traceability only.
+
 ---
 
 ## 1. Python Module Contracts

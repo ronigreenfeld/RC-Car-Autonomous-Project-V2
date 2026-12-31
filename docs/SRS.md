@@ -12,7 +12,7 @@
 
 ---
 
-## 2. Smart Referee (`src/referee/`, Issue #2)
+## 2. Smart Referee (`src/referee/`, `specs/001-overhead-smart-referee/`)
 
 - **REQ-REF-001 (Process Isolation):** Overhead camera capture and computer vision MUST run in an isolated child process (`RefereeProcessManager`) to prevent GIL contention with FastAPI/actuation.
 - **REQ-REF-002 (4-Step Mat Calibration):** Support empty-track background capture, ArUco `Auto 4C` (plus manual 4-corner fallback) homography to `640×360` top-down space, `Auto Mask` / Magic Wand / Brush road segmentation, and shared finish line + auto-generated `S1–S3` sector gates with persistent named profiles.
@@ -20,7 +20,7 @@
 
 ---
 
-## 3. Overhead Autonomous Driving (`src/overhead_drive/`, Issues #3 & #4)
+## 3. Overhead Autonomous Driving (`src/overhead_drive/`, `specs/002-overhead-autonomous-driving/` & `specs/003-overhead-reverse-driving/`)
 
 - **REQ-OD-001 (Shared Overhead Vision):** In `live` mode, `OverheadDriveService` MUST consume read-only `OverheadWorldState` from `RefereeProcessManager` without opening a second USB camera handle.
 - **REQ-OD-002 (Forward `D` & Reverse `R` Pure Pursuit):** Support closed-loop autonomous driving in both Drive (`D`) and Reverse (`R`) across `CW`/`CCW` directions, restricting gear shifts and direction flips strictly to stopped states (`IDLE`/`E_STOP`).
@@ -29,16 +29,16 @@
 
 ---
 
-## 4. Unified Dual-Pipeline Scenario Simulator (`src/sim_scenarios/`, Issue #6)
+## 4. Unified Dual-Pipeline Scenario Simulator (`src/sim_scenarios/`, `specs/004-unified-scenario-simulator/`)
 
 - **REQ-SIM-001 (Dual Pipeline Parity):** Provide a single Frenet `(s, d)` `ScenarioEngine` driving both `SIM · FPV ONLY` (`RealisticSimAdapter`) and `SIM · OVERHEAD + FPV` (`OverheadSimAdapter`).
-- **REQ-SIM-002 (Deterministic Presets):** Support `clean` (strict zero-overhead no-op), `pedestrian_crossing`, `static_obstacles`, `lead_vehicle` (`FPV Drive`), `parking_bay`, and `mixed_traffic`, allowing scenario changes only while stopped.
+- **REQ-SIM-002 (Deterministic Presets):** Support `clean` (strict zero-overhead no-op), `pedestrian_crossing`, `static_obstacles`, `lead_vehicle` (`FPV Drive` only), `parking_bay` (static marked roadside stall for simulator geometry/heading-alignment evaluation — no autonomous parking controller), and `mixed_traffic`, allowing scenario changes only while stopped.
 - **REQ-SIM-003 (Zero Ground-Truth Cheating):** Perception and planning algorithms MUST NEVER read `ScenarioTickMetrics` or simulator entity ground truth.
 - **REQ-SIM-004 (Real-Time CPU Budget):** Scenario stepping + FPV sprite compositing MUST average `< 2.0 ms/frame` on CPU (measured: `~0.33 ms/frame`).
 
 ---
 
-## 5. Pedestrian Detection & Yield AEB (`src/perception/`, Issue #5)
+## 5. Pedestrian Detection & Yield AEB (`src/perception/`, `specs/004-unified-scenario-simulator/`)
 
 - **REQ-AEB-001 (CPU-Only ONNX Inference):** Detect Playmobil pedestrians strictly from FPV BGR frames using `yolo11n-seg-480.onnx` via `onnxruntime` (no PyTorch runtime dependency), with graceful `available=False` fallback if the model file is absent.
 - **REQ-AEB-002 (BEV Corridor & Background Rejection):** Trigger `SLOWING` / `YIELD_STOP` (`0%` speed, `50%` steer, opaque `Speed: 0% (AEB)` HUD override) only when the pedestrian's ground-contact point sits inside the calibrated forward corridor, rejecting background people above the mat horizon.
@@ -46,7 +46,7 @@
 
 ---
 
-## 6. Hybrid Obstacle Detection & Adaptive Overtaking (`src/perception/`, `src/planning/`, Issue #8)
+## 6. Hybrid Obstacle Detection & Adaptive Overtaking (`src/perception/`, `src/planning/`, `specs/005-obstacle-detection-overtaking/`)
 
 - **REQ-OVT-001 (2-Layer Hybrid Detection):** Combine zero-extra-cost YOLO non-person/non-vehicle classes with a color-agnostic `CIE Lab` road-anomaly detector (`< 3.0 ms/frame` CPU), strictly excluding `person` and `lead_vehicle` masks and suppressing dark lane dashes/borders.
 - **REQ-OVT-002 (1D Free-Space Gap Planner):** Evaluate all in-corridor obstacles in the active longitudinal slice to choose the widest passable gap (`LEFT`, `RIGHT`, or internal gap `>= 0.40` between dual cones), commanding `BLOCKED` (`0%` speed) when no gap is passable.
@@ -54,14 +54,14 @@
 
 ---
 
-## 7. Lead-Vehicle Following / ACC (`src/perception/`, `src/planning/`, Issue #9)
+## 7. Lead-Vehicle Following / ACC (`FPV Drive` Only — `src/perception/`, `src/planning/`, `specs/006-lead-vehicle-following/`)
 
-- **REQ-ACC-001 (Swappable Hybrid Lead Detection):** Detect lead vehicles via Layer 1 (YOLO COCO vehicle classes) and Layer 2 (red taillights in sim; royal-blue underglow LED pair in live), rejecting overly wide background boxes.
-- **REQ-ACC-002 (Continuous Gap Control):** Modulate speed smoothly via `AccPlanner` (`CRUISE` / `FOLLOW` / `STOP_AND_GO`) with instant deceleration, rate-limited acceleration recovery, fast integral bleed-off, and `Speed: 0% (ACC)` HUD override on full stop.
-- **REQ-ACC-003 (Pure Following Isolation):** Exclude confirmed `lead_vehicle` boxes (with grace window) from `HybridObstacleDetector` and suppress `AdaptiveOvertakePlanner` while following so the ego car never attempts to overtake the lead vehicle.
+- **REQ-ACC-001 (Swappable Hybrid Lead Detection — `FPV Drive`):** Detect lead vehicles on the `FPV Drive` pipeline via Layer 1 (YOLO COCO vehicle classes) and Layer 2 (red taillights in sim; royal-blue underglow LED pair in live), rejecting overly wide background boxes.
+- **REQ-ACC-002 (Continuous Gap Control — `FPV Drive`):** Modulate `FPV Drive` speed smoothly via `AccPlanner` (`CRUISE` / `FOLLOW` / `STOP_AND_GO`) with instant deceleration, rate-limited acceleration recovery, fast integral bleed-off, and `Speed: 0% (ACC)` HUD override on full stop.
+- **REQ-ACC-003 (Pure Following Isolation — `FPV Drive`):** Exclude confirmed `lead_vehicle` boxes (with grace window) from `HybridObstacleDetector` and suppress `AdaptiveOvertakePlanner` while following so the ego car never attempts to overtake the lead vehicle.
 
 ---
 
 ## 8. Out-of-Scope / Deferred Features
 
-- **Autonomous Reverse Parking (Issue #7):** Explored and removed as `not planned` for V2 due to physical steering-radius vs. track-geometry constraints on the compact indoor mat; tracked cleanly as future work.
+- **Autonomous Reverse Parking:** Prototyped and intentionally removed (`not planned`) for V2 due to physical steering-radius vs. compact indoor mat geometry constraints; tracked cleanly as future work. *(Note: the `parking_bay` simulator preset in `Overhead Drive` provides static stall markings for geometry/alignment visualization only, without an autonomous parking controller.)*

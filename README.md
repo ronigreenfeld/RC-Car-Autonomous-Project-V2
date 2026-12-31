@@ -19,7 +19,7 @@ External overhead USB camera with ArUco homography, Solo FG-Only tracking, mecha
 - **Reverse (`R`) — 3 consecutive reverse laps, 0 off-track fouls:** [Watch real-time MP4 (`v2_overhead_reverse_r.mp4`)](docs/media/v2_overhead_reverse_r.mp4) — Ackermann reverse steering inversion, distance-anchored heading fusion, and speed-gated steering-drag compensation.
 
 ### 2. Playmobil Pedestrian Detection & Yield-to-Pedestrian AEB
-Real CPU-only **`yolo11n-seg-480.onnx`** instance segmentation running asynchronously on the FPV feed with feet-in-corridor BEV projection and strict safety priority (`E-STOP > AEB > Overtake > ACC > Lane Keeping`).
+Real CPU-only **`yolo11n-seg-480.onnx`** instance segmentation running asynchronously on the FPV feed with feet-in-corridor BEV projection and strict safety priority (`E-STOP > AEB > ACC > Overtake > Lane Keeping`).
 
 | Live Pedestrian AEB Run (`SLOWING -> YIELD STOP 0%`) | Peak Detection Frame (`PED 0.84` + `SIDE` Awareness) |
 | :---: | :---: |

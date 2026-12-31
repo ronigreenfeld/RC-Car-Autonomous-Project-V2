@@ -24,7 +24,7 @@ flowchart TB
     subgraph PERC["Perception & Planning (CPU-Only, New in V2)"]
         YOLO["Async ONNX Worker<br/>yolo11n-seg-480.onnx"]
         AEB["PedestrianAebGate"]
-        LEAD["LeadVehicleDetector<br/>+ AccPlanner"]
+        LEAD["LeadVehicleDetector + AccPlanner<br/>(FPV Drive Only)"]
         OBS["HybridObstacleDetector<br/>+ AdaptiveOvertakePlanner"]
     end
 
@@ -42,13 +42,18 @@ flowchart TB
 
     T1 & T2 & T3 <--> API
     FPV_LOOP --> PERC
-    OD_SVC --> PERC
-    FPV_LOOP & OD_SVC --> AUTH --> CAR
+    OD_SVC --> YOLO
+    OD_SVC --> AEB
+    OD_SVC --> OBS
+    FPV_LOOP --> AUTH
+    OD_SVC --> AUTH
+    AUTH --> CAR
     REF_MGR <--> USB
     OD_SVC -. "Read-only OverheadWorldState" .-> REF_MGR
     FPV_LOOP <--> RTSP
     OD_SVC -. "PassiveFpvRecorder" .-> RTSP
-    ENG --> AD1 & AD2
+    ENG --> AD1
+    ENG --> AD2
 ```
 
 ---
@@ -71,7 +76,7 @@ Only one subsystem may command the physical RC car at any instant (`src/overhead
 ### 2.3 Multiprocessing Overhead Vision Isolation
 `Smart Referee` (`src/referee/worker.py`) runs in a dedicated child process managed by `RefereeProcessManager`:
 - Owns the overhead USB webcam exclusively (zero duplicate camera opens).
-- Publishes read-only `OverheadWorldState` snapshots (car poses, track mask, centerline, off-track status, frame IDs) and MJPEG frames to `OverheadDriveService` over lock-free IPC.
+- Publishes read-only `OverheadWorldState` snapshots (car poses, track mask, centerline, off-track status, frame IDs) and MJPEG frames to `OverheadDriveService` over non-blocking multiprocessing IPC.
 - Solo FG-Only tracking (`src/referee/detector_tracker.py`) uses background subtraction + Euclidean distance-transform stroke-thickness filtering (`>= 3.5 px`) to reject thin curved border-shift artifacts while tracking stickerless cars reliably.
 
 ---

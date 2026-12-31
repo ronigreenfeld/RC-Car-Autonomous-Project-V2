@@ -26,6 +26,9 @@ from src.sim_scenarios import RealisticSimAdapter, ScenarioEngine
 from src.vision_core import LaneController, VisionConfig
 
 
+_ONNX_SKIP_MSG = "Requires models/yolo11n-seg-480.onnx (run python -m src.perception.export_model)"
+
+
 class TestPedestrianDetectionAndAeb(unittest.TestCase):
     """Wave 3 verification gate P1-P8 (zero ground-truth cheating, real yolo11n-seg-480.onnx)."""
 
@@ -40,6 +43,8 @@ class TestPedestrianDetectionAndAeb(unittest.TestCase):
         self.assertEqual(missing.detect(dummy), [])
 
         # Real ONNX model must be present and detect Playmobil with 0 FP on cone
+        if not DEFAULT_ONNX_MODEL_PATH.is_file():
+            self.skipTest(_ONNX_SKIP_MSG)
         det = YoloSegOnnxDetector(model_path=DEFAULT_ONNX_MODEL_PATH, conf_thresh=0.35)
         self.assertTrue(det.available, f"Expected ONNX model ready, got: {det.status_note}")
 
@@ -141,6 +146,7 @@ class TestPedestrianDetectionAndAeb(unittest.TestCase):
     # ------------------------------------------------------------------
     # P4: Non-blocking PerceptionWorker latest-frame-wins & clean shutdown
     # ------------------------------------------------------------------
+    @unittest.skipUnless(DEFAULT_ONNX_MODEL_PATH.is_file(), _ONNX_SKIP_MSG)
     def test_p4_perception_worker_non_blocking_and_clean_shutdown(self) -> None:
         worker = PerceptionWorker()
         self.assertTrue(worker.available)
@@ -163,6 +169,7 @@ class TestPedestrianDetectionAndAeb(unittest.TestCase):
     # ------------------------------------------------------------------
     # P5: End-to-End SIM · FPV ONLY pedestrian_crossing Pass Gate (0 collisions + auto-resume)
     # ------------------------------------------------------------------
+    @unittest.skipUnless(DEFAULT_ONNX_MODEL_PATH.is_file(), _ONNX_SKIP_MSG)
     def test_p5_e2e_fpv_only_pedestrian_crossing_zero_collisions_and_resume(self) -> None:
         env = RealisticTrackEnvironment(theme="pink_realistic", direction="cw")
         adapter = RealisticSimAdapter(env)
@@ -233,6 +240,7 @@ class TestPedestrianDetectionAndAeb(unittest.TestCase):
     # ------------------------------------------------------------------
     # P6: End-to-End SIM · OVERHEAD + FPV pedestrian_crossing Pass Gate (0 collisions + R bypass)
     # ------------------------------------------------------------------
+    @unittest.skipUnless(DEFAULT_ONNX_MODEL_PATH.is_file(), _ONNX_SKIP_MSG)
     def test_p6_e2e_overhead_fpv_pedestrian_crossing_zero_collisions_and_r_bypass(self) -> None:
         sim = ClosedLoopOverheadSim(direction="cw", gear="D", scenario_id="pedestrian_crossing", latency_ms=150)
         cfg = OverheadDriveConfig(
@@ -297,6 +305,7 @@ class TestPedestrianDetectionAndAeb(unittest.TestCase):
     # ------------------------------------------------------------------
     # P7: Negative Test — 0 False AEB Stops on static_obstacles (Orange Cones & Blocks)
     # ------------------------------------------------------------------
+    @unittest.skipUnless(DEFAULT_ONNX_MODEL_PATH.is_file(), _ONNX_SKIP_MSG)
     def test_p7_zero_false_aeb_stops_on_static_obstacles_both_simulators(self) -> None:
         worker = PerceptionWorker()
 
@@ -363,6 +372,7 @@ class TestPedestrianDetectionAndAeb(unittest.TestCase):
     # ------------------------------------------------------------------
     # P9: Live src/app.py Simulator AEB Loop (Speed=0 on YIELD, 0 Collisions) + Static IoU
     # ------------------------------------------------------------------
+    @unittest.skipUnless(DEFAULT_ONNX_MODEL_PATH.is_file(), _ONNX_SKIP_MSG)
     def test_p9_live_app_loop_speed_zero_on_yield_and_static_iou(self) -> None:
         from fastapi.testclient import TestClient
         from src.app import app
@@ -435,6 +445,7 @@ class TestPedestrianDetectionAndAeb(unittest.TestCase):
     # ------------------------------------------------------------------
     # P10: Both Pedestrians Cross & Clear (Zero Deadlock) + Awareness Boxes + Post-AEB HUD Override
     # ------------------------------------------------------------------
+    @unittest.skipUnless(DEFAULT_ONNX_MODEL_PATH.is_file(), _ONNX_SKIP_MSG)
     def test_p10_both_pedestrians_cross_and_clear_awareness_and_hud_override(self) -> None:
         # 1. Both pedestrians in pedestrian_crossing must be triggered_crossing and finish off-road (|d_end| >= 1.15)
         env = RealisticTrackEnvironment(theme="pink_realistic", direction="cw")
@@ -521,6 +532,7 @@ class TestPedestrianDetectionAndAeb(unittest.TestCase):
     # ------------------------------------------------------------------
     # P11: Zero Phantom AEB Stops on scenario="clean" (All 3 FPV Themes + Overhead)
     # ------------------------------------------------------------------
+    @unittest.skipUnless(DEFAULT_ONNX_MODEL_PATH.is_file(), _ONNX_SKIP_MSG)
     def test_p11_zero_phantom_aeb_stops_on_clean_all_themes_and_overhead(self) -> None:
         worker = PerceptionWorker()
         self.assertTrue(worker.available)
@@ -597,6 +609,7 @@ class TestPedestrianDetectionAndAeb(unittest.TestCase):
     # ------------------------------------------------------------------
     # P12: Overhead Close-Mid Stop Distance (<=190px), Clearing & FPV Child Recall
     # ------------------------------------------------------------------
+    @unittest.skipUnless(DEFAULT_ONNX_MODEL_PATH.is_file(), _ONNX_SKIP_MSG)
     def test_p12_overhead_close_stop_clearing_and_fpv_child_recall(self) -> None:
         worker = PerceptionWorker()
         self.assertTrue(worker.available)

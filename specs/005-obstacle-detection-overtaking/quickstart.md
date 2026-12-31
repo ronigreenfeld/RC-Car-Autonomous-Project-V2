@@ -12,10 +12,10 @@ Run the dedicated obstacle-overtaking test suite:
 python -m unittest tests.test_obstacle_overtake -v
 ```
 
-Run the full regression suite + JS syntax + protected-file `0` diff gate:
+Run the full regression suite + JS syntax + protected-file `0` diff gate (against V1 upstream `v1/main`):
 ```powershell
 node --check src/static/v2_tabs.js; node --check src/static/app.js
-git diff origin/main -- src/vision_core.py src/hardware src/realistic_sim.py src/static/styles.css
+git diff v1/main -- src/vision_core.py src/hardware src/realistic_sim.py src/static/styles.css
 python -m unittest discover -s tests -v
 ```
 

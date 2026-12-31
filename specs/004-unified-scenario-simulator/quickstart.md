@@ -2,7 +2,7 @@
 
 ## Prerequisites
 - Active Git branch: `v2-platform`
-- Protected baseline files untouched (`git diff origin/main -- src/vision_core.py src/hardware src/realistic_sim.py src/static/styles.css` is empty).
+- Protected baseline files untouched (`git diff v1/main -- src/vision_core.py src/hardware src/realistic_sim.py src/static/styles.css` is empty against the V1 upstream baseline).
 
 ## 1. Run Scenario Simulator Unit & Integration Suite
 ```powershell

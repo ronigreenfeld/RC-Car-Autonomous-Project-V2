@@ -28,6 +28,9 @@ from src.sim_scenarios import RealisticSimAdapter, ScenarioEngine
 from src.vision_core import LaneController, VisionConfig
 
 
+_ONNX_SKIP_MSG = "Requires models/yolo11n-seg-480.onnx (run python -m src.perception.export_model)"
+
+
 class TestObstacleDetectionAndOvertaking(unittest.TestCase):
     """Wave 1 verification gate (O1-O6): zero ground-truth cheating, <3ms/frame, dual-side & zero-phantom."""
 
@@ -97,6 +100,7 @@ class TestObstacleDetectionAndOvertaking(unittest.TestCase):
     # ------------------------------------------------------------------
     # O2: Strict Pedestrian Exclusion (including orange #1 shirt ped_child_2)
     # ------------------------------------------------------------------
+    @unittest.skipUnless(DEFAULT_ONNX_MODEL_PATH.is_file(), _ONNX_SKIP_MSG)
     def test_o2_strict_pedestrian_exclusion_including_orange_child(self) -> None:
         yolo = YoloSegOnnxDetector(DEFAULT_ONNX_MODEL_PATH, conf_thresh=0.22)
         self.assertTrue(yolo.available)
@@ -484,6 +488,7 @@ class TestObstacleDetectionAndOvertaking(unittest.TestCase):
     # O7: E2E SIM · FPV ONLY static_obstacles Pass Gate (pink, white, dark)
     #     0 obstacle collisions, 0 off-track exits, 0 false AEB stops, BOTH PASS LEFT & PASS RIGHT
     # ------------------------------------------------------------------
+    @unittest.skipUnless(DEFAULT_ONNX_MODEL_PATH.is_file(), _ONNX_SKIP_MSG)
     def test_o7_e2e_fpv_drive_static_obstacles_all_themes_zero_collisions(self) -> None:
         from src.perception import AebConfig, PedestrianAebGate, PerceptionWorker
         from src.realistic_sim import LatencyQueue
@@ -573,6 +578,7 @@ class TestObstacleDetectionAndOvertaking(unittest.TestCase):
     # ------------------------------------------------------------------
     # O8: E2E SIM · OVERHEAD + FPV static_obstacles Pass Gate (D) + R Bypass
     # ------------------------------------------------------------------
+    @unittest.skipUnless(DEFAULT_ONNX_MODEL_PATH.is_file(), _ONNX_SKIP_MSG)
     def test_o8_e2e_overhead_drive_static_obstacles_and_reverse_bypass(self) -> None:
         from src.perception import AebConfig, PedestrianAebGate, PerceptionWorker
 

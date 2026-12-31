@@ -1,7 +1,9 @@
 # Implementation Plan: Lead-Vehicle Detection & Adaptive Cruise Control (ACC / Stop-and-Go)
 
-**Branch**: `v2-platform` | **Date**: 2026-12-27 | **Spec**: [spec.md](file:///c:/Users/ronig/Desktop/RC-Car-Platform-V2/specs/006-lead-vehicle-following/spec.md)  
-**GitHub Issues**: `#9` (sim verification under master `#6`; both remain OPEN until live hardware validation / all scenarios pass)
+**Branch**: `v2-platform` | **Date**: 2026-12-27 | **Spec**: [spec.md](spec.md)  
+**GitHub Issues**: `#9` (sim verification under master `#6`)
+
+> **Post-Implementation Scope Update (2026-12-28):** `Lead ACC` and the `lead_vehicle` scenario were finalized exclusively for **`FPV Drive`** (`SIM · FPV ONLY` and Live FPV) and removed from `Overhead Drive` (`492fd89`, including `odChkAcc`, `odAccPill`, `OverheadDriveConfig.acc_enabled`, and `A8`). Historical Overhead ACC references below are retained for design traceability only; see `ARCHITECTURE.md` and `docs/SRS.md` for the final V2 build.
 
 ## Summary
 

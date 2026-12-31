@@ -1,6 +1,6 @@
 # Implementation Plan: Overhead Autonomous Driving in Reverse
 
-**Branch**: `v2-platform` (`specs/003-overhead-reverse-driving`, GitHub Issue `#4`) | **Date**: 2026-12-24 | **Spec**: [spec.md](file:///c:/Users/ronig/Desktop/RC-Car-Platform-V2/specs/003-overhead-reverse-driving/spec.md)
+**Branch**: `v2-platform` (`specs/003-overhead-reverse-driving`, GitHub Issue `#4`) | **Date**: 2026-12-24 | **Spec**: [spec.md](spec.md)
 
 **Input**: Feature specification from `specs/003-overhead-reverse-driving/spec.md`
 

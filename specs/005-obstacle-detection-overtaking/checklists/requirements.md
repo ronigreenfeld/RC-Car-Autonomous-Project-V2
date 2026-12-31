@@ -2,7 +2,7 @@
 
 **Purpose**: Validate specification completeness and quality before proceeding to planning  
 **Created**: 2026-12-26  
-**Feature**: [spec.md](file:///c:/Users/ronig/Desktop/RC-Car-Platform-V2/specs/005-obstacle-detection-overtaking/spec.md)
+**Feature**: [spec.md](../spec.md)
 
 ## Content Quality
 

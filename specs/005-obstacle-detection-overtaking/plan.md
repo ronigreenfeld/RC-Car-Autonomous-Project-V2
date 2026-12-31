@@ -1,6 +1,6 @@
 # Implementation Plan: Non-Pedestrian Obstacle Detection & Adaptive Obstacle Overtaking
 
-**Branch**: `v2-platform` | **Date**: 2026-12-26 | **Spec**: [spec.md](file:///c:/Users/ronig/Desktop/RC-Car-Platform-V2/specs/005-obstacle-detection-overtaking/spec.md)  
+**Branch**: `v2-platform` | **Date**: 2026-12-26 | **Spec**: [spec.md](spec.md)  
 **GitHub Issues**: `#8` (sim verification under master `#6`; both remain OPEN until live hardware validation / all scenarios pass)
 
 ## Summary

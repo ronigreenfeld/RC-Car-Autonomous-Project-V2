@@ -2,7 +2,7 @@
 
 **Purpose**: Validate specification completeness and quality before proceeding to `/speckit-plan`  
 **Created**: 2026-12-26  
-**Feature**: [spec.md](file:///c:/Users/ronig/Desktop/RC-Car-Platform-V2/specs/004-unified-scenario-simulator/spec.md)
+**Feature**: [spec.md](../spec.md)
 
 ## Content Quality
 

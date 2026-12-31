@@ -6,7 +6,9 @@ description: "Wave-ordered implementation tasks for Lead-Vehicle Detection & Ada
 
 **Input**: Design documents from `specs/006-lead-vehicle-following/`  
 **Prerequisites**: `spec.md`, `plan.md`, `research.md`, `data-model.md`, `contracts/lead-vehicle-acc-contract.md`, `quickstart.md`  
-**Branch**: `v2-platform` (GitHub Issue `#9`, sim-verified under master Issue `#6`; strictly **`0` diff** vs `origin/main` in `src/vision_core.py`, `src/hardware/*`, `src/realistic_sim.py`, and `src/static/styles.css`)
+**Branch**: `v2-platform` (GitHub Issue `#9`, sim-verified under master Issue `#6`; strictly **`0` diff** vs V1 upstream `v1/main` in `src/vision_core.py`, `src/hardware/*`, `src/realistic_sim.py`, and `src/static/styles.css`)
+
+> **Post-Implementation Scope Update (2026-12-28):** `Lead ACC` was finalized exclusively for **`FPV Drive`**; Overhead Drive ACC (`T009`, `T012` / `A8`, `odChkAcc`, `odAccPill`) was intentionally removed in `492fd89`. The Wave 2 checklist below is retained as historical execution log (`9` active ACC tests: `A1–A7, A9–A10`).
 
 ---
 

@@ -1,7 +1,7 @@
 # Tasks: Incremental Unified Scenario Simulator (FPV-Only & Overhead+FPV)
 
 **Feature Directory**: `specs/004-unified-scenario-simulator` | **GitHub Issue**: `#6` | **Branch**: `v2-platform`  
-**Input**: [plan.md](file:///c:/Users/ronig/Desktop/RC-Car-Platform-V2/specs/004-unified-scenario-simulator/plan.md), [spec.md](file:///c:/Users/ronig/Desktop/RC-Car-Platform-V2/specs/004-unified-scenario-simulator/spec.md), [research.md](file:///c:/Users/ronig/Desktop/RC-Car-Platform-V2/specs/004-unified-scenario-simulator/research.md), [data-model.md](file:///c:/Users/ronig/Desktop/RC-Car-Platform-V2/specs/004-unified-scenario-simulator/data-model.md), [contracts/scenario-sim-contract.md](file:///c:/Users/ronig/Desktop/RC-Car-Platform-V2/specs/004-unified-scenario-simulator/contracts/scenario-sim-contract.md)
+**Input**: [plan.md](plan.md), [spec.md](spec.md), [research.md](research.md), [data-model.md](data-model.md), [contracts/scenario-sim-contract.md](contracts/scenario-sim-contract.md)
 
 **Strict Invariants**:
 - Strictly **`0` diff** vs `origin/main` in `src/vision_core.py`, `src/hardware/*`, `src/realistic_sim.py`, and `src/static/styles.css`.
@@ -127,6 +127,6 @@
 ## Standalone Follow-Up Specs (1 SPEC = 1 Capability)
 
 All Wave 1–3 tasks under `004` are complete (`185 / 185` green). **Issue `#5`** remains open pending live physical RC car & mat validation, and **Issue `#6`** remains open until all scenario capabilities pass end-to-end in their own standalone specs:
-- **`005` (Issue `#8`):** Non-Pedestrian Obstacle Detection & Left-Side Overtaking (`static_obstacles`)
-- **`006` (Issue `#9`):** Lead-Vehicle Following / Adaptive Cruise Control (`lead_vehicle`)
-- **`007` (Issue `#7`):** Autonomous Reverse Parking & Mixed Traffic (`parking_bay`, `mixed_traffic`)
+- **`005` (Issue `#8`):** Non-Pedestrian Obstacle Detection & Adaptive Overtaking (`static_obstacles`) — **Implemented**
+- **`006` (Issue `#9`):** Lead-Vehicle Following / Adaptive Cruise Control (`lead_vehicle`, `FPV Drive` only) — **Implemented**
+- **`007` (Issue `#7`):** Autonomous Reverse Parking — **Deferred / `not planned` for V2** (`parking_bay` remains a static simulator geometry preset only)

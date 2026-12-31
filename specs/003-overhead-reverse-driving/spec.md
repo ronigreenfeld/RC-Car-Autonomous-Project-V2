@@ -8,6 +8,8 @@
 
 **Input**: User description: "Issue #4: Overhead Autonomous Driving in Reverse on branch v2-platform — mechanical-style D/R gear shifter in Overhead Drive tab, physically accurate reverse kinematics and anti-jackknife control in CW and CCW, conservative live-hardware reverse safety defaults, closed-loop tight-hairpin reverse simulator (>= 2.5 LPM, 0 off-track in both CW and CCW), and zero regression to Forward D mode or protected main files."
 
+> **Post-Implementation Scope Update (2026-12-28):** Verified in both closed-loop simulation and live physical runs (`3` consecutive reverse laps, `0` off-track fouls). Autonomous reverse parking remains out of scope (`not planned` for V2). In the standalone V2 repository, the protected-file zero-diff gate compares against the V1 upstream baseline (`v1/main`, see `docs/TESTING_STRATEGY.md`).
+
 ## User Scenarios & Testing *(mandatory)*
 
 ### User Story 1 - Closed-Loop Reverse Driving in Tight-Hairpin Simulator (Priority: P1)

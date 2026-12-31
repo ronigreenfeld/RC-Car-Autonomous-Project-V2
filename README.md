@@ -103,7 +103,7 @@ Open **`http://localhost:8000`** in your browser:
 ```bash
 python -m unittest discover -s tests -v
 ```
-Current verification status: **`210 / 210` tests passing** (`test_system.py`, `test_referee.py`, `test_overhead_drive.py`, `test_sim_scenarios.py`, `test_pedestrian_aeb.py`, `test_obstacle_overtake.py`, `test_lead_vehicle_acc.py`).
+Current verification status: **`210 / 210` tests passing** (`test_system.py`, `test_referee.py`, `test_overhead_drive.py`, `test_sim_scenarios.py`, `test_pedestrian_aeb.py`, `test_obstacle_overtake.py`, `test_lead_vehicle_acc.py`). *(ONNX-backed perception tests skip cleanly if `models/yolo11n-seg-480.onnx` has not been exported yet.)*
 
 ---
 

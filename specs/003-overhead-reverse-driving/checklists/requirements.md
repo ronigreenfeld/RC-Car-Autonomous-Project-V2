@@ -2,7 +2,7 @@
 
 **Purpose**: Validate specification completeness and quality before proceeding to planning
 **Created**: 2026-12-24
-**Feature**: [spec.md](file:///c:/Users/ronig/Desktop/RC-Car-Platform-V2/specs/003-overhead-reverse-driving/spec.md)
+**Feature**: [spec.md](../spec.md)
 
 ## Content Quality
 

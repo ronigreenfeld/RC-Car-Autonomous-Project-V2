@@ -27,6 +27,9 @@ from src.realistic_sim import RealisticTrackEnvironment
 from src.sim_scenarios import RealisticSimAdapter, ScenarioEngine
 
 
+_ONNX_SKIP_MSG = "Requires models/yolo11n-seg-480.onnx (run python -m src.perception.export_model)"
+
+
 class TestLeadVehicleAccWave1(unittest.TestCase):
     """Wave 1 verification gate (A1-A6): swappable detector, <2.5ms/frame, separation, FSM & zero-phantom."""
 
@@ -175,6 +178,7 @@ class TestLeadVehicleAccWave1(unittest.TestCase):
     # ------------------------------------------------------------------
     # A2: Strict separation from pedestrians & static_obstacles + grace-window obstacle exclusion
     # ------------------------------------------------------------------
+    @unittest.skipUnless(DEFAULT_ONNX_MODEL_PATH.is_file(), _ONNX_SKIP_MSG)
     def test_a2_strict_separation_pedestrians_static_obstacles_and_grace_exclusion(self) -> None:
         yolo = YoloSegOnnxDetector(DEFAULT_ONNX_MODEL_PATH, conf_thresh=0.22)
         self.assertTrue(yolo.available)
@@ -468,6 +472,7 @@ class TestLeadVehicleAccWave1(unittest.TestCase):
     # ------------------------------------------------------------------
     # A5: YoloSegOnnxDetector(include_vehicles=True) contract (0 extra ONNX pass, backward-compatible default)
     # ------------------------------------------------------------------
+    @unittest.skipUnless(DEFAULT_ONNX_MODEL_PATH.is_file(), _ONNX_SKIP_MSG)
     def test_a5_yolo_include_vehicles_contract_and_backward_compatibility(self) -> None:
         yolo = YoloSegOnnxDetector(DEFAULT_ONNX_MODEL_PATH, conf_thresh=0.22)
         self.assertTrue(yolo.available)
@@ -575,6 +580,7 @@ class TestLeadVehicleAccWave1(unittest.TestCase):
     # ------------------------------------------------------------------
     # A7: E2E SIM · FPV ONLY lead_vehicle Pass Gate (pink, white, dark; periodic_slowdown & stop_and_go)
     # ------------------------------------------------------------------
+    @unittest.skipUnless(DEFAULT_ONNX_MODEL_PATH.is_file(), _ONNX_SKIP_MSG)
     def test_a7_e2e_fpv_drive_lead_vehicle_all_themes_and_stop_and_go(self) -> None:
         from src.perception import AebConfig, PedestrianAebGate, PerceptionWorker
         from src.planning import AdaptiveOvertakePlanner, OvertakeConfig

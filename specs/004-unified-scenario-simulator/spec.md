@@ -6,6 +6,8 @@
 **Status**: Draft  
 **Input**: Incremental Unified Scenario Simulator bridging both `SIM · FPV ONLY` (Live Control / FPV Drive Simulator) and `SIM · OVERHEAD + FPV` (Overhead Drive Simulator) as the shared simulation testbed for upcoming Issues #5 (Playmobil Pedestrian AEB), #7 (Reverse Parking), #8 (Left-Side Overtaking), and #9 (Lead-Vehicle Following).
 
+> **Post-Implementation Scope Update (2026-12-28):** In the final V2 build: (1) `lead_vehicle` / `Lead ACC` is scoped exclusively to **`FPV Drive`** (`SIM · FPV ONLY` and Live FPV) and removed from `Overhead Drive`; (2) Autonomous Reverse Parking (`#7` / `007`) was deferred as `not planned`, so `parking_bay` remains a **static marked roadside stall preset for simulator geometry & heading-alignment visualization only** (no autonomous parking controller); (3) zero-diff verification compares against the V1 upstream baseline (`v1/main`).
+
 ---
 
 ## Read-Only Architecture Audit Summary (Existing Simulators)

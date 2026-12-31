@@ -1,6 +1,6 @@
 # Implementation Plan: Incremental Unified Scenario Simulator (FPV-Only & Overhead+FPV)
 
-**Branch**: `v2-platform` (Spec Directory: `specs/004-unified-scenario-simulator`) | **Date**: 2026-12-26 | **Spec**: [spec.md](file:///c:/Users/ronig/Desktop/RC-Car-Platform-V2/specs/004-unified-scenario-simulator/spec.md)  
+**Branch**: `v2-platform` (Spec Directory: `specs/004-unified-scenario-simulator`) | **Date**: 2026-12-26 | **Spec**: [spec.md](spec.md)  
 **GitHub Issue**: `#6`  
 **Input**: Feature specification from `specs/004-unified-scenario-simulator/spec.md`
 
@@ -143,6 +143,6 @@ tests/
 ## Standalone Follow-Up Specs (Out of Scope for `004`)
 
 To keep every spec clean and focused (**1 SPEC = 1 capability**), upcoming autonomous scenario algorithms are implemented in dedicated standalone specs while **Issue `#5`** (pending live hardware validation) and **Issue `#6`** (master simulator testbed) remain open:
-- **`005` (Issue `#8`):** Non-Pedestrian Obstacle Detection & Left-Side Overtaking (`static_obstacles`)
-- **`006` (Issue `#9`):** Lead-Vehicle Following / Adaptive Cruise Control (`lead_vehicle`)
-- **`007` (Issue `#7`):** Autonomous Reverse Parking & Mixed Traffic (`parking_bay`, `mixed_traffic`)
+- **`005` (Issue `#8`):** Non-Pedestrian Obstacle Detection & Adaptive Overtaking (`static_obstacles`) — **Implemented**
+- **`006` (Issue `#9`):** Lead-Vehicle Following / Adaptive Cruise Control (`lead_vehicle`, `FPV Drive` only) — **Implemented**
+- **`007` (Issue `#7`):** Autonomous Reverse Parking — **Deferred / `not planned` for V2** (`parking_bay` remains a static simulator geometry preset only)
